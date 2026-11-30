@@ -139,9 +139,12 @@ func newLocate(e env) *cobra.Command {
 			}
 			res := workflow.Endpoints(fleet).Lookup(args[0])
 			if asJSON {
-				return writeJSON(e, res)
+				if err := writeJSON(e, res); err != nil {
+					return err
+				}
+			} else {
+				printLocate(e, res)
 			}
-			printLocate(e, res)
 			if len(res.Attached)+len(res.Remote) == 0 {
 				return exit(ExitFindings, "")
 			}

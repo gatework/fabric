@@ -1,7 +1,8 @@
 package cli
 
 import (
-	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/gatework/netops/authz"
 	"github.com/gatework/netops/store"
 	njournal "github.com/gatework/netops/store/journal"
+	"github.com/gatework/netops/term"
 
 	"github.com/gatework/fabric/internal/bootstrap"
 	"github.com/gatework/fabric/internal/workflow"
@@ -39,7 +41,7 @@ func newDeploy(e env) *cobra.Command {
 				_, _ = fmt.Fprintln(e.stdout, "\n预览模式：未连接设备。确认无误后加 --apply --confirm "+b.ID+" 执行。")
 				return nil
 			}
-			if err := confirmed(e, b.ID, confirm); err != nil {
+			if err := confirmed(cmd.Context(), e, b.ID, confirm); err != nil {
 				return err
 			}
 			creds, err := bootstrap.CredentialsFromEnv(e.lookup)
@@ -93,7 +95,7 @@ func newDeploy(e env) *cobra.Command {
 
 // confirmed requires the operator to name the plan: by flag, or by typing
 // it on a terminal.
-func confirmed(e env, id, flag string) error {
+func confirmed(ctx context.Context, e env, id, flag string) error {
 	if flag != "" {
 		if flag != id {
 			return exit(ExitError, "--confirm %s 与计划 ID %s 不一致", flag, id)
@@ -103,12 +105,12 @@ func confirmed(e env, id, flag string) error {
 	if !e.tty {
 		return exit(ExitError, "非交互执行需要 --confirm %s", id)
 	}
-	_, _ = fmt.Fprintf(e.stdout, "\n将写入设备。输入计划 ID %s 确认：", id)
-	line, _ := bufio.NewReader(e.stdin).ReadString('\n')
-	if strings.TrimSpace(line) != id {
+	p := term.Prompt{In: e.stdin, Out: e.stderr, Interactive: e.tty}
+	err := p.ConfirmContext(ctx, "将写入设备。输入计划或 checkpoint ID 确认", id, false)
+	if errors.Is(err, term.ErrAborted) {
 		return exit(ExitError, "未确认，已取消")
 	}
-	return nil
+	return err
 }
 
 func outcomeText(o workflow.Outcome) string {
@@ -172,7 +174,7 @@ func newRollback(e env) *cobra.Command {
 			if err != nil {
 				return exit(ExitError, "管理地址 %q 无效", mgmt)
 			}
-			if err := confirmed(e, checkpoint, confirm); err != nil {
+			if err := confirmed(cmd.Context(), e, checkpoint, confirm); err != nil {
 				return err
 			}
 			creds, err := bootstrap.CredentialsFromEnv(e.lookup)

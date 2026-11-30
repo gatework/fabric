@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## [0.5.1] - 2026-11-30
+
+- locate 无匹配时文本与 JSON 均返回 3。部署确认写入 stderr，支持在等待输入时取消。
+- NetOps v0.7.0, Net Connector v0.13.0.
+
 ## [0.5.0] - 2026-11-30
 
 - 统一运行设置入口 `--settings FILE` 和版本查询 `--version`。拒绝多余的位置参数，JSON 使用公共终端编码器。
