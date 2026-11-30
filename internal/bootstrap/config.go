@@ -41,11 +41,14 @@ type Config struct {
 // (.env beside it, ~/.gatework/.env by default). A discovered file that does
 // not exist is not an error; an explicit $FABRIC_CONFIG that does not exist
 // is.
-func LoadConfig(ctx context.Context, environ map[string]string, home string) (Config, error) {
+func LoadConfig(ctx context.Context, environ map[string]string, home, settings string) (Config, error) {
 	e := nbootstrap.Env{App: App, Environ: environ, Home: home}
 	var c Config
-	path := e.Discover()
-	explicit := environ["FABRIC_CONFIG"] != ""
+	path := settings
+	if path == "" {
+		path = e.Discover()
+	}
+	explicit := settings != "" || environ["FABRIC_CONFIG"] != ""
 	if path == "" {
 		path = e.ConfigPath()
 	}

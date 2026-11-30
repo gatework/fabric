@@ -22,7 +22,7 @@ func TestLoadConfig(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("NC_DEVICE_USERNAME=ops\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c, err := bootstrap.LoadConfig(t.Context(), map[string]string{"NC_DEVICE_PASSWORD": "x"}, home)
+	c, err := bootstrap.LoadConfig(t.Context(), map[string]string{"NC_DEVICE_PASSWORD": "x"}, home, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,11 +52,11 @@ func TestLoadConfig(t *testing.T) {
 
 func TestLoadConfig_missing(t *testing.T) {
 	t.Parallel()
-	if _, err := bootstrap.LoadConfig(t.Context(), map[string]string{}, t.TempDir()); err != nil {
+	if _, err := bootstrap.LoadConfig(t.Context(), map[string]string{}, t.TempDir(), ""); err != nil {
 		t.Fatalf("missing discovered file: %v", err)
 	}
 	env := map[string]string{"FABRIC_CONFIG": filepath.Join(t.TempDir(), "none.yml")}
-	if _, err := bootstrap.LoadConfig(t.Context(), env, t.TempDir()); err == nil {
+	if _, err := bootstrap.LoadConfig(t.Context(), env, t.TempDir(), ""); err == nil {
 		t.Fatal("missing explicit file accepted")
 	}
 }

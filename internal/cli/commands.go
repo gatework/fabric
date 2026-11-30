@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/netip"
 	"os"
@@ -14,6 +13,7 @@ import (
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/term"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/adapter/snapshot"
@@ -28,12 +28,7 @@ import (
 )
 
 func writeJSON(e env, v any) error {
-	enc := json.NewEncoder(e.stdout)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(v); err != nil {
-		return fmt.Errorf("cli: %w", err)
-	}
-	return nil
+	return term.WriteJSON(e.stdout, v)
 }
 
 func newParse(e env) *cobra.Command {

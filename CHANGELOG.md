@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## [0.5.0] - 2026-11-30
+
+- 统一运行设置入口 `--settings FILE` 和版本查询 `--version`。拒绝多余的位置参数，JSON 使用公共终端编码器。
+- 更新 NetOps v0.5.4 和 Net Connector v0.12.1。
+
 ## [0.4.0] - 2026-11-30
 
 - 新增 `fabric adopt` 生成意图草稿，保留 `fabric import` 别名。

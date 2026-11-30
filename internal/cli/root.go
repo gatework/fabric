@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
+
+	"github.com/gatework/netops/term"
 
 	"github.com/spf13/cobra"
 
@@ -16,11 +19,11 @@ import (
 
 // Exit codes.
 const (
-	ExitOK         = 0
-	ExitIncomplete = 1
-	ExitError      = 2
-	ExitFindings   = 3
-	ExitSignal     = 130
+	ExitOK         = term.ExitOK
+	ExitIncomplete = term.ExitError
+	ExitError      = term.ExitUsage
+	ExitFindings   = term.ExitFindings
+	ExitSignal     = term.ExitInterrupted
 )
 
 // exitError carries a specific exit code with an optional message.
@@ -68,7 +71,11 @@ func run(ctx context.Context, args []string, e env) int {
 		if cmd.Parent() == root && cmd.Name() == "help" {
 			return nil
 		}
-		cfg, err := bootstrap.LoadConfig(ctx, e.environ, e.home)
+		settings, err := cmd.Flags().GetString("settings")
+		if err != nil {
+			return err
+		}
+		cfg, err := bootstrap.LoadConfig(ctx, e.environ, e.home, settings)
 		if err != nil {
 			return err
 		}
@@ -107,11 +114,29 @@ func newRoot(e env) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
+	root.Version = "(devel)"
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		root.Version = info.Main.Version
+	}
+	root.Flags().Bool("version", false, "显示版本")
+	root.SetVersionTemplate("fabric {{.Version}}\n")
+	root.PersistentFlags().String("settings", "", "工具运行设置 YAML 文件")
 	root.AddCommand(
 		newParse(e), newCollect(e), newCheck(e), newBackup(e), newBaseline(e),
 		newAdopt(e), newPlan(e), newDeploy(e), newRollback(e),
 		newNetwork(e), newTenant(e), newSwitch(e), newPort(e),
 		newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e), newReport(e),
 	)
+	setDefaultArgs(root)
 	return root
+}
+
+// Fabric operations select targets with flags unless they declare positional arguments.
+func setDefaultArgs(cmd *cobra.Command) {
+	if cmd.Runnable() && cmd.Args == nil {
+		cmd.Args = cobra.NoArgs
+	}
+	for _, child := range cmd.Commands() {
+		setDefaultArgs(child)
+	}
 }
