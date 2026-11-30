@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"runtime/debug"
 
+	xterm "golang.org/x/term"
+
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/settings"
 
 	"github.com/gatework/netops/term"
@@ -42,11 +44,12 @@ func exit(code int, format string, args ...any) error {
 
 // env abstracts process state for tests.
 type env struct {
-	stdin  io.Reader
-	stdout io.Writer
-	stderr io.Writer
-	lookup func(string) (string, bool)
-	tty    bool
+	stdin     io.Reader
+	stdout    io.Writer
+	stderr    io.Writer
+	lookup    func(string) (string, bool)
+	effective func() map[string]string
+	tty       bool
 	// environ and home locate fabric.yml and the data directory; empty in
 	// tests, where flags carry everything.
 	environ map[string]string
@@ -55,14 +58,15 @@ type env struct {
 
 // Run executes the command line and returns the process exit code.
 func Run(ctx context.Context, args []string) int {
-	info, err := os.Stdin.Stat()
-	tty := err == nil && info.Mode()&os.ModeCharDevice != 0
+	tty := xterm.IsTerminal(int(os.Stdin.Fd()))
 	home, _ := os.UserHomeDir()
 	return run(ctx, args, env{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr, lookup: os.LookupEnv, tty: tty,
 		environ: nbootstrap.Environ(os.Environ()), home: home})
 }
 
 func run(ctx context.Context, args []string, e env) int {
+	active := e.environ
+	e.effective = func() map[string]string { return active }
 	lookup := e.lookup
 	e.lookup = func(name string) (string, bool) {
 		return lookup(name)
@@ -78,16 +82,19 @@ func run(ctx context.Context, args []string, e env) int {
 			return err
 		}
 		disabled, _ := cmd.Flags().GetBool("no-settings")
-		cfg, err := bootstrap.LoadSettings(ctx, e.environ, e.home, settings, disabled)
+		envFile, _ := cmd.Flags().GetString("env-file")
+		cfg, err := bootstrap.LoadSettings(ctx, e.environ, e.home, settings, envFile, disabled)
 		if err != nil {
 			return err
 		}
+		active = cfg.Environment()
 		if cfg.Path != "" || e.home != "" {
 			lookup = cfg.Lookup
 		}
 		applyDefaults(root, cfg)
 		return nil
 	}
+	ncli.Configure(root)
 	root.SetArgs(args)
 	root.SetOut(e.stdout)
 	root.SetErr(e.stderr)
@@ -117,12 +124,10 @@ func newRoot(e env) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.Version = "(devel)"
-	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
-		root.Version = info.Main.Version
-	}
+	root.Version = ncli.Version()
 	root.Flags().Bool("version", false, "显示版本")
 	root.SetVersionTemplate("fabric {{.Version}}\n")
+	root.PersistentFlags().Bool("json", false, "输出 JSON")
 	root.PersistentFlags().String("settings", "", "工具运行设置 YAML 文件")
 	root.PersistentFlags().Bool("no-settings", false, "跳过自动发现的设置与凭据文件")
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")

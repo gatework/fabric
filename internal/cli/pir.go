@@ -20,9 +20,9 @@ func newReport(e env) *cobra.Command {
 		Use:   "deploy",
 		Short: "变更复盘（PIR）：结果、健康前后对比、耗时、回滚指引",
 		Args:  cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			if format != "text" && format != "markdown" {
-				return exit(ExitError, "--format 支持 text 或 markdown")
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if format != "text" && format != "markdown" && format != "json" {
+				return exit(ExitError, "--format 支持 text、markdown 或 json")
 			}
 			body, err := os.ReadFile(filepath.Join(journal, "deploy.json"))
 			if err != nil {
@@ -32,13 +32,16 @@ func newReport(e env) *cobra.Command {
 			if err := json.Unmarshal(body, &rep); err != nil {
 				return exit(ExitError, "执行记录无法解析：%v", err)
 			}
+			if jsonRequested(cmd) {
+				return writeJSON(cmd, rep)
+			}
 			md := format == "markdown"
 			_, err = e.stdout.Write([]byte(renderPIR(rep, md)))
 			return err
 		},
 	}
 	deploy.Flags().StringVar(&journal, "journal", "", "执行记录目录（fabric deploy 输出的目录）")
-	deploy.Flags().StringVar(&format, "format", "text", "text 或 markdown")
+	deploy.Flags().StringVar(&format, "format", "text", "text、markdown 或 json")
 	_ = deploy.MarkFlagRequired("journal")
 	c.AddCommand(deploy)
 	return c

@@ -4,19 +4,14 @@ package main
 import (
 	"context"
 	"os"
-	"os/signal"
-	"syscall"
 
-	nterm "github.com/gatework/netops/term"
+	ncli "github.com/gatework/netops/cli"
 
 	"github.com/gatework/fabric/internal/cli"
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := nterm.RunQuiet(ctx, os.Stdin, os.Stderr, run)
-	stop()
-	os.Exit(code)
+	os.Exit(ncli.RunProcess(run))
 }
 
 func run(ctx context.Context) int {

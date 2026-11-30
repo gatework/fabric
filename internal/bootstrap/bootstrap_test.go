@@ -11,16 +11,15 @@ import (
 func TestCredentialsFromEnv(t *testing.T) {
 	t.Parallel()
 	env := map[string]string{"NC_DEVICE_USERNAME": "ops", "NC_DEVICE_PASSWORD": "generic", "NC_CISCO_NXOS_PASSWORD": "specific"}
-	lookup := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
-	c, err := bootstrap.CredentialsFromEnv(lookup)
+	c, err := bootstrap.CredentialsFromEnv(env)
 	if err != nil || c.Username != "ops" || c.Password != "specific" {
 		t.Fatalf("credentials = %+v %v", c, err)
 	}
 	env["EXPECT_RECORD"] = "invalid"
-	if _, err := bootstrap.CredentialsFromEnv(lookup); !errors.Is(err, record.ErrConfig) {
+	if _, err := bootstrap.CredentialsFromEnv(env); !errors.Is(err, record.ErrConfig) {
 		t.Fatalf("invalid recording settings: %v", err)
 	}
-	if _, err := bootstrap.CredentialsFromEnv(func(string) (string, bool) { return "", false }); !errors.Is(err, bootstrap.ErrCredentials) {
+	if _, err := bootstrap.CredentialsFromEnv(nil); !errors.Is(err, bootstrap.ErrCredentials) {
 		t.Fatalf("missing credentials: %v", err)
 	}
 }

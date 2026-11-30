@@ -44,7 +44,7 @@ func newStatus(e env) *cobra.Command {
 				return err
 			}
 			if asJSON {
-				return writeJSON(e, rep)
+				return writeJSON(cmd, rep)
 			}
 			printStatus(e, rep, topIssues(findings), verbose)
 			return nil
@@ -139,7 +139,7 @@ func newLocate(e env) *cobra.Command {
 			}
 			res := workflow.Endpoints(fleet).Lookup(args[0])
 			if asJSON {
-				if err := writeJSON(e, res); err != nil {
+				if err := writeJSON(cmd, res); err != nil {
 					return err
 				}
 			} else {
@@ -194,7 +194,7 @@ func newCapacity(e env) *cobra.Command {
 			}
 			regions := workflow.Capacity(fleet, region, lim)
 			if asJSON {
-				return writeJSON(e, regions)
+				return writeJSON(cmd, regions)
 			}
 			printCapacity(e, regions, top)
 			return nil

@@ -38,7 +38,7 @@ func TestHelpWithInvalidConfig(t *testing.T) {
 	for _, args := range [][]string{{"--help"}, {"backup", "--help"}, {"help", "backup"}} {
 		out.Reset()
 		errb.Reset()
-		if code := run(t.Context(), args, e); code != ExitOK || !strings.Contains(out.String(), "Usage:") || errb.Len() != 0 {
+		if code := run(t.Context(), args, e); code != ExitOK || !strings.Contains(out.String(), "用法：") || errb.Len() != 0 {
 			t.Errorf("%v: code %d, stdout %q, stderr %q", args, code, out.String(), errb.String())
 		}
 	}

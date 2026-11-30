@@ -42,7 +42,7 @@ func newSwitchShow(e env) *cobra.Command {
 				return exit(ExitError, "%v（可用 Tab 补全交换机名）", err)
 			}
 			if asJSON {
-				return writeJSON(e, d)
+				return writeJSON(cmd, d)
 			}
 			printSwitchDetail(e.stdout, d, verbose)
 			return nil

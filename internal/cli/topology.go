@@ -53,10 +53,14 @@ func newTopology(e env) *cobra.Command {
 					return exit(ExitError, "意图中没有交换机 %s", view.sw)
 				}
 			}
+			out := e.stdout
 			if asJSON {
-				return writeJSON(e, audits)
+				if err := writeJSON(cmd, audits); err != nil {
+					return err
+				}
+				out = nil
 			}
-			if printTopology(e.stdout, audits, view) > 0 {
+			if printTopology(out, audits, view) > 0 {
 				return exit(ExitFindings, "")
 			}
 			return nil
@@ -133,6 +137,9 @@ func printTopology(w io.Writer, audits []topology.Audit, view topologyView) int 
 		faults, risk := a.Faults(), a.AtRisk()
 		asym := a.Asymmetric()
 		problems += len(faults) + len(risk) + len(a.Unobserved) + len(asym)
+		if w == nil {
+			continue
+		}
 		if view.sw != "" {
 			_ = term.Printf(w, "区域 %s\n", a.Region)
 			printSwitchTree(w, a, view.sw, view.verbose)
@@ -156,6 +163,9 @@ func printTopology(w io.Writer, audits []topology.Audit, view topologyView) int 
 		for _, c := range faults {
 			next = appendUnique(next, "fabric switch show "+vtepEnd(a, c))
 		}
+	}
+	if w == nil {
+		return problems
 	}
 	if problems == 0 {
 		_ = term.Printf(w, "全部互联逐层验证通过，每台 VTEP 都保持完整的上行冗余。\n")

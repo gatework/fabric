@@ -35,7 +35,7 @@ func newPath(e env) *cobra.Command {
 			switch {
 			case errors.Is(err, reach.ErrNotFound):
 				if asJSON {
-					if err := writeJSON(e, map[string]string{"code": "endpoint_not_found", "source": args[0], "destination": args[1], "detail": err.Error()}); err != nil {
+					if err := writeJSON(cmd, map[string]string{"code": "endpoint_not_found", "source": args[0], "destination": args[1], "detail": err.Error()}); err != nil {
 						return err
 					}
 					return exit(ExitFindings, "")
@@ -45,7 +45,7 @@ func newPath(e env) *cobra.Command {
 				return err
 			}
 			if asJSON {
-				if err := writeJSON(e, t); err != nil {
+				if err := writeJSON(cmd, t); err != nil {
 					return err
 				}
 			} else {

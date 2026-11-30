@@ -8,12 +8,13 @@ import (
 	"strings"
 	"time"
 
+	ncli "github.com/gatework/netops/cli"
+
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/term"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/adapter/snapshot"
@@ -27,8 +28,13 @@ import (
 	"github.com/gatework/fabric/vendors/nxos"
 )
 
-func writeJSON(e env, v any) error {
-	return term.WriteJSON(e.stdout, v)
+func jsonRequested(cmd *cobra.Command) bool {
+	enabled, _ := cmd.Flags().GetBool("json")
+	return enabled
+}
+
+func writeJSON(cmd *cobra.Command, v any) error {
+	return ncli.WriteCommandResult(cmd, v, nil)
 }
 
 func newParse(e env) *cobra.Command {
@@ -47,13 +53,13 @@ func newParse(e env) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return writeJSON(e, cfg)
+				return writeJSON(cmd, cfg)
 			}
 			for _, p := range nxos.Probes() {
 				if p.Command == show {
 					sw := &device.Switch{}
 					nxos.Observe(cmd.Context(), sw, p.Dimension, text)
-					return writeJSON(e, sw)
+					return writeJSON(cmd, sw)
 				}
 			}
 			return fmt.Errorf("不支持的命令 %q", show)
@@ -91,7 +97,7 @@ func newCollect(e env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			creds, err := bootstrap.CredentialsFromEnv(e.lookup)
+			creds, err := bootstrap.CredentialsFromEnv(e.effective())
 			if err != nil {
 				return err
 			}
@@ -106,14 +112,23 @@ func newCollect(e env) *cobra.Command {
 			results := workflow.Collect(cmd.Context(), workflow.CollectRequest{
 				Targets: targets, Dial: dial, Store: st, Parallel: parallel,
 			})
+			machine := jsonRequested(cmd)
 			failed := 0
 			for _, r := range results {
 				if r.Error != "" {
 					failed++
-					_, _ = fmt.Fprintf(e.stdout, "  %s 失败：%s（已保存 %d 条命令）\n", r.Mgmt, r.Error, r.Commands)
+					if !machine {
+						fmt.Fprintf(e.stdout, "  %s 失败：%s（已保存 %d 条命令）\n", r.Mgmt, r.Error, r.Commands)
+					}
 				}
 			}
-			_, _ = fmt.Fprintf(e.stdout, "采集完成：%d 台成功，%d 台失败，快照目录 %s\n", len(results)-failed, failed, st.Root())
+			if machine {
+				if err := writeJSON(cmd, map[string]any{"path": st.Root(), "devices": results, "failed": failed}); err != nil {
+					return err
+				}
+			} else {
+				_, _ = fmt.Fprintf(e.stdout, "采集完成：%d 台成功，%d 台失败，快照目录 %s\n", len(results)-failed, failed, st.Root())
+			}
 			if failed > 0 {
 				return exit(ExitIncomplete, "")
 			}
@@ -216,7 +231,7 @@ func newCheck(e env) *cobra.Command {
 				return err
 			}
 			if asJSON {
-				err = writeJSON(e, rep)
+				err = writeJSON(cmd, rep)
 			} else {
 				err = report.Check(e.stdout, rep, report.CheckOptions{Verbose: verbose})
 			}
@@ -359,8 +374,14 @@ func newPlan(e env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			printBundle(e, b)
+			machine := jsonRequested(cmd)
+			if !machine {
+				printBundle(e, b)
+			}
 			if len(b.Items) == 0 {
+				if machine {
+					return writeJSON(cmd, map[string]any{"plan": b, "path": ""})
+				}
 				return nil
 			}
 			st, err := store.NewBatch(output, time.Now())
@@ -369,6 +390,9 @@ func newPlan(e env) *cobra.Command {
 			}
 			if err := workflow.WriteBundle(cmd.Context(), st, b); err != nil {
 				return err
+			}
+			if machine {
+				return writeJSON(cmd, map[string]any{"plan": b, "path": st.Root()})
 			}
 			_, _ = fmt.Fprintf(e.stdout, "\n计划 %s 已写入 %s\n下发：fabric deploy --plan %s --apply --confirm %s\n", b.ID, st.Root(), st.Root(), b.ID)
 			return nil

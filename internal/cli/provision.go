@@ -62,16 +62,30 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	if err != nil {
 		return err
 	}
-	printProvisioned(e, out)
+	machine := jsonRequested(cmd)
+	result := func(path string) error {
+		return writeJSON(cmd, map[string]any{"changes": out.Result, "dry_run": f.dryRun, "plan_path": path})
+	}
+	if !machine {
+		printProvisioned(e, out)
+	}
 	if f.dryRun {
+		if machine {
+			return result("")
+		}
 		_, _ = fmt.Fprintln(e.stdout, "\n预览模式：意图与计划均未写入。")
 		return nil
 	}
 	if err := workflow.WriteIntent(f.intent, out.Intent); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(e.stdout, "\n意图已更新：%s（旧版本 %s.bak）\n", f.intent, f.intent)
+	if !machine {
+		_, _ = fmt.Fprintf(e.stdout, "\n意图已更新：%s（旧版本 %s.bak）\n", f.intent, f.intent)
+	}
 	if out.Bundle == nil || len(out.Bundle.Items) == 0 {
+		if machine {
+			return result("")
+		}
 		return nil
 	}
 	st, err := store.NewBatch(f.output, time.Now())
@@ -80,6 +94,9 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	}
 	if err := workflow.WriteBundle(cmd.Context(), st, out.Bundle); err != nil {
 		return err
+	}
+	if machine {
+		return result(st.Root())
 	}
 	_, _ = fmt.Fprintf(e.stdout, "计划 %s 已写入 %s\n下发：fabric deploy --plan %s --apply --confirm %s\n", out.Bundle.ID, st.Root(), st.Root(), out.Bundle.ID)
 	return nil
@@ -403,6 +420,9 @@ func newPortFree(e env) *cobra.Command {
 			free, err := provision.Free(in, provision.NewObservation(fleet.Switches), name)
 			if err != nil {
 				return err
+			}
+			if jsonRequested(cmd) {
+				return writeJSON(cmd, free)
 			}
 			printFreePorts(e.stdout, name, free)
 			return nil

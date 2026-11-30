@@ -27,3 +27,7 @@ bench:
 synth:
 	@test -n "$(SYNTH_OUT)" || { echo "set SYNTH_OUT to a directory"; exit 1; }
 	FABRIC_SYNTH_OUT=$(SYNTH_OUT) $(GO) test -count=1 -run WriteFleet ./internal/synth
+
+.PHONY: build
+build:
+	$(GO) build -o bin/fabric ./cmd/fabric

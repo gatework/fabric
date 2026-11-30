@@ -36,15 +36,21 @@ func newDeploy(e env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			printBundle(e, b)
+			machine := jsonRequested(cmd)
+			if !machine {
+				printBundle(e, b)
+			}
 			if !doApply {
+				if machine {
+					return writeJSON(cmd, map[string]any{"preview": true, "plan": b})
+				}
 				_, _ = fmt.Fprintln(e.stdout, "\n预览模式：未连接设备。确认无误后加 --apply --confirm "+b.ID+" 执行。")
 				return nil
 			}
 			if err := confirmed(cmd.Context(), e, b.ID, confirm); err != nil {
 				return err
 			}
-			creds, err := bootstrap.CredentialsFromEnv(e.lookup)
+			creds, err := bootstrap.CredentialsFromEnv(e.effective())
 			if err != nil {
 				return err
 			}
@@ -72,12 +78,7 @@ func newDeploy(e env) *cobra.Command {
 			if _, err := st.WriteJSON(cmd.Context(), "deploy.json", rep); err != nil {
 				return err
 			}
-			printDeploy(e, rep)
-			_, _ = fmt.Fprintf(e.stdout, "执行记录：%s\n", st.Root())
-			if !rep.OK() {
-				return exit(ExitFindings, "下发未全部完成，请先处理上面的失败项")
-			}
-			return nil
+			return reportDeploy(cmd, e, st.Root(), rep)
 		},
 	}
 	c.Flags().StringVar(&planDir, "plan", "", "计划目录")
@@ -132,6 +133,21 @@ func outcomeText(o workflow.Outcome) string {
 	}
 }
 
+func reportDeploy(cmd *cobra.Command, e env, journal string, rep workflow.DeployReport) error {
+	if jsonRequested(cmd) {
+		if err := writeJSON(cmd, map[string]any{"journal": journal, "report": rep}); err != nil {
+			return err
+		}
+	} else {
+		printDeploy(e, rep)
+		_, _ = fmt.Fprintf(e.stdout, "执行记录：%s\n", journal)
+	}
+	if !rep.OK() {
+		return exit(ExitFindings, "下发未全部完成，请先处理上面的失败项")
+	}
+	return nil
+}
+
 func printDeploy(e env, rep workflow.DeployReport) {
 	w := e.stdout
 	if !rep.Decision.Allowed {
@@ -177,7 +193,7 @@ func newRollback(e env) *cobra.Command {
 			if err := confirmed(cmd.Context(), e, checkpoint, confirm); err != nil {
 				return err
 			}
-			creds, err := bootstrap.CredentialsFromEnv(e.lookup)
+			creds, err := bootstrap.CredentialsFromEnv(e.effective())
 			if err != nil {
 				return err
 			}
@@ -202,11 +218,17 @@ func newRollback(e env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, _ = fmt.Fprintf(e.stdout, "%s 已回滚到 %s，当前配置指纹 %s\n", mgmt, checkpoint, res.Fingerprint[:12])
-			_, _ = fmt.Fprintf(e.stdout, "健康复核：NVE 对端 %d→%d，EVPN 会话 %d→%d，OSPF %d→%d\n",
-				len(res.Before.NVEPeers), len(res.After.NVEPeers), len(res.Before.BGPSessions), len(res.After.BGPSessions), len(res.Before.OSPF), len(res.After.OSPF))
-			for _, r := range res.Recovered {
-				_, _ = fmt.Fprintf(e.stdout, "  恢复：%s\n", strings.ReplaceAll(r, " lost", ""))
+			if jsonRequested(cmd) {
+				if err := writeJSON(cmd, res); err != nil {
+					return err
+				}
+			} else {
+				_, _ = fmt.Fprintf(e.stdout, "%s 已回滚到 %s，当前配置指纹 %s\n", mgmt, checkpoint, res.Fingerprint[:12])
+				_, _ = fmt.Fprintf(e.stdout, "健康复核：NVE 对端 %d→%d，EVPN 会话 %d→%d，OSPF %d→%d\n",
+					len(res.Before.NVEPeers), len(res.After.NVEPeers), len(res.Before.BGPSessions), len(res.After.BGPSessions), len(res.Before.OSPF), len(res.After.OSPF))
+				for _, r := range res.Recovered {
+					_, _ = fmt.Fprintf(e.stdout, "  恢复：%s\n", strings.ReplaceAll(r, " lost", ""))
+				}
 			}
 			if len(res.Lost) > 0 {
 				return exit(ExitFindings, "回滚后仍有丢失：%s", strings.Join(res.Lost, "、"))

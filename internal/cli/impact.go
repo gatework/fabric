@@ -38,7 +38,7 @@ func newImpact(e env) *cobra.Command {
 				return exit(ExitError, "%v（可用 Tab 补全交换机名）", err)
 			}
 			if asJSON {
-				err = writeJSON(e, rep)
+				err = writeJSON(cmd, rep)
 			} else {
 				printImpact(e.stdout, rep, verbose)
 			}

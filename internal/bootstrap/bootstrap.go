@@ -102,17 +102,17 @@ type Credentials struct {
 	Username      string
 	Password      string
 	Enable        string
-	recording     record.Config
+	recorder      *record.Recorder
 	IdentityFile  string
 	KeyPassphrase string
 }
 
 // CredentialsFromEnv reads NC_CISCO_NXOS_USERNAME/PASSWORD, falling back
 // to NC_DEVICE_USERNAME/PASSWORD, and NC_ENABLE_PASSWORD.
-func CredentialsFromEnv(lookup func(string) (string, bool)) (Credentials, error) {
+func CredentialsFromEnv(env map[string]string) (Credentials, error) {
 	get := func(keys ...string) string {
 		for _, k := range keys {
-			if v, ok := lookup(k); ok && v != "" {
+			if v, ok := env[k]; ok && v != "" {
 				return v
 			}
 		}
@@ -128,17 +128,11 @@ func CredentialsFromEnv(lookup func(string) (string, bool)) (Credentials, error)
 	if c.Username == "" || (c.Password == "" && c.IdentityFile == "") {
 		return c, ErrCredentials
 	}
-	env := map[string]string{}
-	for _, key := range []string{"EXPECT_RECORD", "EXPECT_RECORD_DIR", "EXPECT_RECORD_FORMATS", "EXPECT_RECORD_MAX_SIZE", "EXPECT_RECORD_MAX_AGE", "EXPECT_RECORD_REQUIRED"} {
-		if v, ok := lookup(key); ok {
-			env[key] = v
-		}
-	}
-	cfg, err := record.ParseConfig(env)
+	var err error
+	c.recorder, err = connector.RecorderFromEnv(env)
 	if err != nil {
 		return Credentials{}, err
 	}
-	c.recording = cfg
 	return c, nil
 }
 
@@ -172,17 +166,13 @@ func (s SSH) connector(c Credentials) (*connector.Dialer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: ssh: %w", err)
 	}
-	recorder, err := record.New(c.recording)
-	if err != nil {
-		return nil, err
-	}
 	d, err := connector.NewDialer(connector.Options{
 		Registry: vendors.Builtin(),
 		Credentials: credential.Static{
 			IdentityFile: c.IdentityFile, KeyPassphrase: secret.New(c.KeyPassphrase),
 			Username: c.Username, Password: secret.New(c.Password), EnablePassword: secret.New(c.Enable),
 		},
-		Recorder:  recorder,
+		Recorder:  c.recorder,
 		Transport: sd,
 		Port:      s.Port,
 		Timeout:   s.CommandTimeout,

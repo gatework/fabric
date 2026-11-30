@@ -21,7 +21,8 @@ func completionIntent(ctx context.Context, e env, cmd *cobra.Command) *fabric.In
 	if path == "" {
 		settings, _ := cmd.Flags().GetString("settings")
 		disabled, _ := cmd.Flags().GetBool("no-settings")
-		cfg, err := bootstrap.LoadSettings(ctx, e.environ, e.home, settings, disabled)
+		envFile, _ := cmd.Flags().GetString("env-file")
+		cfg, err := bootstrap.LoadSettings(ctx, e.environ, e.home, settings, envFile, disabled)
 		if err != nil {
 			return nil
 		}

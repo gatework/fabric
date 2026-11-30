@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -36,9 +37,13 @@ func newDiff(e env) *cobra.Command {
 				return err
 			}
 			if asJSON {
-				return writeJSON(e, rep)
+				if err := writeJSON(cmd, rep); err != nil {
+					return err
+				}
+			} else {
+				printDiff(e.stdout, rep, from, verbose || only != "")
 			}
-			if printDiff(e.stdout, rep, from, verbose || only != "") > 0 {
+			if slices.ContainsFunc(rep.Switches, delta.Switch.Changed) {
 				return exit(ExitFindings, "")
 			}
 			return nil
