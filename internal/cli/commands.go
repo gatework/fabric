@@ -271,12 +271,21 @@ func newBackup(e env) *cobra.Command {
 	return c
 }
 
-func writeOutput(e env, path string, body []byte) error {
+func writeOutput(cmd *cobra.Command, path string, body []byte) error {
 	if path == "" || path == "-" {
-		_, err := e.stdout.Write(body)
+		if jsonRequested(cmd) {
+			return exit(ExitError, "请用 --output FILE 保存原生文件，stdout 将返回 JSON 回执")
+		}
+		_, err := cmd.OutOrStdout().Write(body)
 		return err
 	}
-	return os.WriteFile(path, body, 0o600)
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		return exit(ExitIncomplete, "%s", err)
+	}
+	if jsonRequested(cmd) {
+		return writeJSON(cmd, map[string]any{"path": path, "bytes": len(body)})
+	}
+	return nil
 }
 
 func newBaseline(e env) *cobra.Command {
@@ -295,7 +304,7 @@ func newBaseline(e env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return writeOutput(e, output, body)
+			return writeOutput(cmd, output, body)
 		},
 	}
 	ff.bind(derive, false)
@@ -322,11 +331,11 @@ func newAdopt(e env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := writeOutput(e, output, body); err != nil {
+			if err := writeOutput(cmd, output, body); err != nil {
 				return err
 			}
 			out := e.stdout
-			if output == "" || output == "-" {
+			if jsonRequested(cmd) || output == "" || output == "-" {
 				out = e.stderr
 			}
 			if err := report.Conflicts(out, conflicts); err != nil {

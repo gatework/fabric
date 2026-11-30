@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.7.1（2026-12-01）
+
+- `adopt`、`baseline derive` 和 `switch day0` 支持同时指定 `--output FILE --json`。文件保存原生内容，JSON 回执提供 `.result.path` 和 `.result.bytes`。
+
 ## v0.7.0（2026-12-01）
 
 - 快照导入使用 `snapshot import DIR`。原 `--backup-dir` 在本次版本仍可使用。拓扑和差异检查在两种输出格式下均以 3 报告发现。

@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -99,6 +100,21 @@ func TestSwitchAddAndDay0(t *testing.T) {
 		if !strings.Contains(day0, want) {
 			t.Errorf("day-0 lacks %q", want)
 		}
+	}
+	file := filepath.Join(t.TempDir(), "day0.cfg")
+	reply := runOK(t, "switch", "day0", "--intent", intent, "--name", "DC1-LEF03", "--format", "json", "--output", file)
+	var receipt struct {
+		Result struct {
+			Path  string
+			Bytes int
+		}
+	}
+	if err := json.Unmarshal([]byte(reply), &receipt); err != nil || receipt.Result.Path != file || receipt.Result.Bytes != len(day0) {
+		t.Fatalf("day-0 receipt: %s (%v)", reply, err)
+	}
+	body, err := os.ReadFile(file)
+	if err != nil || string(body) != day0 {
+		t.Fatalf("day-0 export differs: %v", err)
 	}
 	var o, eb bytes.Buffer
 	if code := run(context.Background(), []string{"switch", "add", "--intent", intent, "--region", "dc1", "--name", "DC1-LEF03", "--mgmt", "198.51.100.14"}, testEnv(&o, &eb)); code == ExitOK {

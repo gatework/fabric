@@ -313,7 +313,7 @@ func newSwitchDay0(e env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return writeOutput(e, output, []byte(text))
+			return writeOutput(cmd, output, []byte(text))
 		},
 	}
 	c.Flags().StringVar(&intentPath, "intent", "", "意图文件")
