@@ -46,7 +46,7 @@ func TestPlanNeedsIntent(t *testing.T) {
 func TestImportAndCheck(t *testing.T) {
 	t.Parallel()
 	f := fleet(t)
-	in, conflicts := workflow.Import(&workflow.Fleet{Switches: f.Switches})
+	in, conflicts := workflow.Adopt(&workflow.Fleet{Switches: f.Switches})
 	if len(in.Regions) != 1 || len(conflicts) != 0 {
 		t.Fatalf("import: %d regions, conflicts %+v", len(in.Regions), conflicts)
 	}

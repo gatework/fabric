@@ -13,7 +13,7 @@
 | 维护影响 | `fabric impact <名称>` | 重启/升级/下线前评估：spine 会让哪些 VTEP 失联或失去 EVPN 会话；leaf 的单归终端（端口、描述、IP）与由 vPC 对端接管的双归终端，对端能否承载；结论与维护前步骤 |
 | 拓扑 | `fabric topology` | spine–VTEP 拓扑图：两端端口、速率、故障层与原因、冗余与速率对称、vPC 对；`--switch` 画单机邻居树（fabric 互联、vPC peer-link、外部设备、管理网）；`--detail` 列故障两端详情、原因与处置建议；每条互联按 物理 → CDP → 配置 → OSPF 逐层验证 |
 | 检查 | `fabric check` | 42 条规则：VNI 配置链、运行状态、vPC/VTEP、安全、跨 VTEP 一致性、意图/基线偏差、相对上次采集的退化 |
-| 存量纳管 | `fabric import` | 从现网反推意图草稿，分歧列为冲突，不猜测 |
+| 存量纳管 | `fabric adopt` | 从现网反推意图草稿，分歧列为冲突，不猜测 |
 | 基线 | `fabric baseline derive` | 按现网多数值生成黄金配置草稿（默认 → 角色 → 区域 → 区域内角色） |
 | 规划 | `fabric plan` | 意图（+基线）→ 每台交换机有序操作 → 模拟收敛 + 安全检查 → NX-OS 命令与回滚脚本 → 分批 |
 | 下发 | `fabric deploy` | 默认预览；`--apply --confirm <计划ID>` 才写入。checkpoint → 逐行写入 → 回读验证 → 健康门限；任一失败停止后续批次 |
@@ -58,7 +58,7 @@ fabric report deploy --journal executions/<批次> --format markdown  # 变更�
 ```sh
 export NC_DEVICE_USERNAME=... NC_DEVICE_PASSWORD=...
 fabric collect --host 198.51.100.11 --host 198.51.100.12 -o snapshots
-fabric import  --snapshot snapshots/<批次> -o intent.yaml        # 审阅冲突，改区域名
+fabric adopt  --snapshot snapshots/<批次> -o intent.yaml        # 审阅冲突，改区域名
 fabric baseline derive --snapshot snapshots/<批次> --intent intent.yaml -o baseline.yaml
 fabric check   --snapshot snapshots/<批次> --intent intent.yaml --baseline baseline.yaml
 # 在 intent.yaml 中新增网络后：

@@ -76,7 +76,7 @@ func TestCorpusParse(t *testing.T) {
 // plan must converge in simulation, be safe, render, and parse back.
 func TestCorpusAdoptPlanLoop(t *testing.T) {
 	f := corpus(t)
-	in, conflicts := workflow.Import(f)
+	in, conflicts := workflow.Adopt(f)
 	if err := in.Validate(); err != nil {
 		t.Fatalf("adopted intent invalid: %v", err)
 	}
@@ -136,7 +136,7 @@ var underlayKinds = []plan.Kind{plan.KindInterface, plan.KindOSPF, plan.KindBGPT
 // requires the simulated result to satisfy the baseline.
 func TestCorpusBaselineLoop(t *testing.T) {
 	f := corpus(t)
-	in, _ := workflow.Import(f)
+	in, _ := workflow.Adopt(f)
 	f.Intent = in
 	prof := workflow.DeriveBaseline(f)
 	b, err := workflow.Plan(workflow.PlanRequest{Fleet: f, Baseline: prof})
@@ -169,7 +169,7 @@ func checkRollout(b *workflow.Bundle) error {
 // evidence or fail.
 func TestCorpusCheck(t *testing.T) {
 	f := corpus(t)
-	in, _ := workflow.Import(f)
+	in, _ := workflow.Adopt(f)
 	f.Intent = in
 	rep, err := workflow.Check(t.Context(), workflow.CheckRequest{Fleet: f, Baseline: workflow.DeriveBaseline(f)})
 	if err != nil {
@@ -193,7 +193,7 @@ func TestCorpusCheck(t *testing.T) {
 // the new leaf's day-0 configuration must parse back to its desired state.
 func TestCorpusProvisioning(t *testing.T) {
 	f := corpus(t)
-	in, _ := workflow.Import(f)
+	in, _ := workflow.Adopt(f)
 	f.Intent = in
 	for _, sw := range f.Switches {
 		if r, s, ok := in.Locate(sw.Name); ok {
@@ -302,7 +302,7 @@ func BenchmarkCorpusLoad(b *testing.B) {
 // complete evidence nothing may be unknown.
 func TestCorpusAssurance(t *testing.T) {
 	f := corpus(t)
-	in, _ := workflow.Import(f)
+	in, _ := workflow.Adopt(f)
 	f.Intent = in
 	for _, sw := range f.Switches {
 		if r, s, ok := in.Locate(sw.Name); ok {

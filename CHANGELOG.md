@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## [0.4.0] - 2026-11-30
+
+- 新增 `fabric adopt` 生成意图草稿，保留 `fabric import` 别名。
+- 更新 NetOps v0.5.3、Net Connector v0.12.0、Expect v0.4.1。
+
 ### Added
 
 - `fabric impact` 对 border 增加南北向评估。列出本机 VRF 的出口路由（静态路由及下一跳），并逐条判断同区域其他 border 能否接替：

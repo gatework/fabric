@@ -42,3 +42,5 @@
 | **Gate** | The deploy-time check of the change record and class; a refused gate contacts no device. |
 | **PIR** | Post-implementation review: results, timings and health before/after per switch. |
 | **Conflict** | A disagreement between switches found while adopting; the majority becomes the draft. |
+
+存量纳管使用 `fabric adopt`，旧命令 `fabric import` 仍可使用。共享术语见 [NetOps 开发契约](https://github.com/gatework/netops/blob/v0.5.3/GLOSSARY.md)。

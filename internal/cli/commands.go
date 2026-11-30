@@ -294,19 +294,20 @@ func newBaseline(e env) *cobra.Command {
 	return c
 }
 
-func newImport(e env) *cobra.Command {
+func newAdopt(e env) *cobra.Command {
 	var ff fleetFlags
 	var output string
 	c := &cobra.Command{
-		Use:   "import",
-		Short: "从现网反推意图草稿（存量 fabric 纳管）",
+		Use:     "adopt",
+		Aliases: []string{"import"},
+		Short:   "从现网反推意图草稿（存量 fabric 纳管）",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ff.intent = ""
 			fleet, err := ff.load(cmd, workflow.ConfigOnly())
 			if err != nil {
 				return err
 			}
-			in, conflicts := workflow.Import(fleet)
+			in, conflicts := workflow.Adopt(fleet)
 			body, err := fabric.EncodeIntent(in)
 			if err != nil {
 				return err

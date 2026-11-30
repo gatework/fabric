@@ -68,8 +68,8 @@ func assessAll(ctx context.Context, a *check.Assessor, fabrics []*check.Fabric) 
 	return rep, errors.Join(append(ferrs, serrs...)...)
 }
 
-// Import drafts an intent from the fleet, one region per fleet region.
-func Import(f *Fleet) (*fabric.Intent, []adopt.Conflict) {
+// Adopt drafts an intent from the fleet, one region per fleet region.
+func Adopt(f *Fleet) (*fabric.Intent, []adopt.Conflict) {
 	in := &fabric.Intent{Schema: fabric.IntentSchema}
 	conflicts := []adopt.Conflict{}
 	for _, name := range f.Regions() {
