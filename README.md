@@ -69,6 +69,8 @@ fabric deploy  --plan plans/<计划目录> --apply --confirm <计划ID>
 
 常用文件写进 `~/.gatework/fabric.yml` 后可省略对应参数：`intent`、`baseline`、`policy`、`snapshot`、`known_hosts` 是同名参数的默认值，采集快照、计划与执行记录默认写到 `~/.local/share/gatework/fabric/{snapshots,plans,executions}`；凭据放在同目录的 `.env`（0600）。用 `--settings FILE` 指定工具运行设置。省略时按 `$FABRIC_CONFIG` → `./fabric.yml` → `~/.gatework/fabric.yml` 查找，示例见 [examples/fabric.yml](examples/fabric.yml)。
 
+用 `fabric snapshot import --backup-dir DIR` 将 NX-OS 配置备份导入独立快照。有 `plan.json` 时仅检查清单所选且有备份的文件，按清单中的管理 IP 写入；没有清单时，文件名以管理 IP 结尾（如 `leaf-192.0.2.1.txt`），支持 `.txt`、`.cfg` 与 `.conf`。导入仅记录运行配置；同一地址出现两份匹配配置时整批失败。命令在 `--output`（默认取设置项 `snapshots`）下创建新目录，将路径写到标准输出，可直接传给 `fabric status --snapshot`。
+
 将备份快照目录配置为 `backup_snapshot` 后，运行 `fabric backup` 即可检查备份；`--json`、`--region` 等选项与 `fabric check` 相同。
 
 意图示例见 [testdata/intent.yaml](testdata/intent.yaml)，整体设计见 [docs/design.md](docs/design.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
@@ -85,3 +87,9 @@ fabric deploy  --plan plans/<计划目录> --apply --confirm <计划ID>
 make check                                   # 格式、静态分析、架构边界、race 测试、fuzz、漏洞扫描
 FABRIC_CORPUS=/path/to/snapshots make corpus # 在私有快照语料上跑闭环（只输出汇总）
 ```
+
+## 工具运行设置
+
+`fabric settings show --json` 显示配置路径及来源。`fabric settings validate FILE` 校验设置文件的字段与类型。
+
+用 `fabric settings import FILE --dry-run` 预览默认位置，去掉 `--dry-run` 即可导入。默认位置的符号链接引用源文件，配置中的相对路径和相邻凭据继续从源目录读取。重复导入同一文件可直接成功，替换其他已有设置需加 `--replace`。

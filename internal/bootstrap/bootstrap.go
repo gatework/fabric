@@ -7,6 +7,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/transport/ssh"
 	"github.com/gatework/net-connector/vendors"
@@ -98,9 +99,12 @@ type SSH struct {
 
 // Credentials are the device login, read from the environment.
 type Credentials struct {
-	Username string
-	Password string
-	Enable   string
+	Username      string
+	Password      string
+	Enable        string
+	recording     record.Config
+	IdentityFile  string
+	KeyPassphrase string
 }
 
 // CredentialsFromEnv reads NC_CISCO_NXOS_USERNAME/PASSWORD, falling back
@@ -115,13 +119,26 @@ func CredentialsFromEnv(lookup func(string) (string, bool)) (Credentials, error)
 		return ""
 	}
 	c := Credentials{
-		Username: get("NC_CISCO_NXOS_USERNAME", "NC_DEVICE_USERNAME"),
-		Password: get("NC_CISCO_NXOS_PASSWORD", "NC_DEVICE_PASSWORD"),
-		Enable:   get("NC_ENABLE_PASSWORD"),
+		Username:      get("NC_CISCO_NXOS_USERNAME", "NC_DEVICE_USERNAME"),
+		Password:      get("NC_CISCO_NXOS_PASSWORD", "NC_DEVICE_PASSWORD"),
+		IdentityFile:  get("NC_CISCO_NXOS_IDENTITY_FILE", "NC_DEVICE_IDENTITY_FILE"),
+		KeyPassphrase: get("NC_CISCO_NXOS_KEY_PASSPHRASE", "NC_DEVICE_KEY_PASSPHRASE"),
+		Enable:        get("NC_CISCO_NXOS_ENABLE_PASSWORD", "NC_DEVICE_ENABLE_PASSWORD", "NC_ENABLE_PASSWORD"),
 	}
-	if c.Username == "" || c.Password == "" {
+	if c.Username == "" || (c.Password == "" && c.IdentityFile == "") {
 		return c, ErrCredentials
 	}
+	env := map[string]string{}
+	for _, key := range []string{"EXPECT_RECORD", "EXPECT_RECORD_DIR", "EXPECT_RECORD_FORMATS", "EXPECT_RECORD_MAX_SIZE", "EXPECT_RECORD_MAX_AGE", "EXPECT_RECORD_REQUIRED"} {
+		if v, ok := lookup(key); ok {
+			env[key] = v
+		}
+	}
+	cfg, err := record.ParseConfig(env)
+	if err != nil {
+		return Credentials{}, err
+	}
+	c.recording = cfg
 	return c, nil
 }
 
@@ -155,11 +172,17 @@ func (s SSH) connector(c Credentials) (*connector.Dialer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: ssh: %w", err)
 	}
+	recorder, err := record.New(c.recording)
+	if err != nil {
+		return nil, err
+	}
 	d, err := connector.NewDialer(connector.Options{
 		Registry: vendors.Builtin(),
 		Credentials: credential.Static{
+			IdentityFile: c.IdentityFile, KeyPassphrase: secret.New(c.KeyPassphrase),
 			Username: c.Username, Password: secret.New(c.Password), EnablePassword: secret.New(c.Enable),
 		},
+		Recorder:  recorder,
 		Transport: sd,
 		Port:      s.Port,
 		Timeout:   s.CommandTimeout,

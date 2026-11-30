@@ -19,7 +19,11 @@ func newReport(e env) *cobra.Command {
 	deploy := &cobra.Command{
 		Use:   "deploy",
 		Short: "变更复盘（PIR）：结果、健康前后对比、耗时、回滚指引",
+		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
+			if format != "text" && format != "markdown" {
+				return exit(ExitError, "--format 支持 text 或 markdown")
+			}
 			body, err := os.ReadFile(filepath.Join(journal, "deploy.json"))
 			if err != nil {
 				return err

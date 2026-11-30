@@ -8,6 +8,8 @@ import (
 	"os"
 	"runtime/debug"
 
+	"github.com/gatework/netops/cli/settings"
+
 	"github.com/gatework/netops/term"
 
 	"github.com/spf13/cobra"
@@ -75,7 +77,8 @@ func run(ctx context.Context, args []string, e env) int {
 		if err != nil {
 			return err
 		}
-		cfg, err := bootstrap.LoadConfig(ctx, e.environ, e.home, settings)
+		disabled, _ := cmd.Flags().GetBool("no-settings")
+		cfg, err := bootstrap.LoadSettings(ctx, e.environ, e.home, settings, disabled)
 		if err != nil {
 			return err
 		}
@@ -121,8 +124,11 @@ func newRoot(e env) *cobra.Command {
 	root.Flags().Bool("version", false, "显示版本")
 	root.SetVersionTemplate("fabric {{.Version}}\n")
 	root.PersistentFlags().String("settings", "", "工具运行设置 YAML 文件")
+	root.PersistentFlags().Bool("no-settings", false, "跳过自动发现的设置与凭据文件")
+	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
+	root.AddCommand(settings.Command(nbootstrap.Env{App: "fabric", Environ: e.environ, Home: e.home}, settings.Schema[bootstrap.Config]))
 	root.AddCommand(
-		newParse(e), newCollect(e), newCheck(e), newBackup(e), newBaseline(e),
+		newParse(e), newCollect(e), newSnapshot(e), newCheck(e), newBackup(e), newBaseline(e),
 		newAdopt(e), newPlan(e), newDeploy(e), newRollback(e),
 		newNetwork(e), newTenant(e), newSwitch(e), newPort(e),
 		newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e), newReport(e),

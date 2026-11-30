@@ -62,7 +62,7 @@ func (r Ratio) value() (float64, bool) {
 type Switch struct {
 	Name     string               `json:"name"`
 	Region   string               `json:"region"`
-	Role     fabric.Role          `json:"role"`
+	Role     fabric.Role          `json:"role,omitzero"`
 	NVEPeers Ratio                `json:"nve_peers"`
 	Sessions Ratio                `json:"evpn_sessions"`
 	OSPF     Ratio                `json:"ospf"`

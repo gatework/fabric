@@ -42,24 +42,22 @@ type Config struct {
 // not exist is not an error; an explicit $FABRIC_CONFIG that does not exist
 // is.
 func LoadConfig(ctx context.Context, environ map[string]string, home, settings string) (Config, error) {
+	return LoadSettings(ctx, environ, home, settings, false)
+}
+
+// LoadSettings resolves defaults, optionally skipping configuration and dotenv files.
+func LoadSettings(ctx context.Context, environ map[string]string, home, settings string, disabled bool) (Config, error) {
 	e := nbootstrap.Env{App: App, Environ: environ, Home: home}
 	var c Config
-	path := settings
-	if path == "" {
-		path = e.Discover()
+	document, err := e.ReadSettings(ctx, settings, disabled)
+	if err != nil {
+		return Config{}, err
 	}
-	explicit := settings != "" || environ["FABRIC_CONFIG"] != ""
-	if path == "" {
-		path = e.ConfigPath()
-	}
-	if path != "" {
-		found, err := nbootstrap.ReadYAML(ctx, path, !explicit, &c)
-		if err != nil {
-			return Config{}, err
+	if document.Path != "" {
+		if err := nbootstrap.DecodeYAML(document.Body, &c); err != nil {
+			return Config{}, fmt.Errorf("bootstrap: %s: %w", document.Path, err)
 		}
-		if found {
-			c.Path = path
-		}
+		c.Path = document.Path
 	}
 	base := "."
 	if c.Path != "" {
@@ -72,6 +70,10 @@ func LoadConfig(ctx context.Context, environ map[string]string, home, settings s
 		c.Snapshots = cmp.Or(c.Snapshots, filepath.Join(data, "snapshots"))
 		c.Plans = cmp.Or(c.Plans, filepath.Join(data, "plans"))
 		c.Journal = cmp.Or(c.Journal, filepath.Join(data, "executions"))
+	}
+	if disabled {
+		c.env = environ
+		return c, nil
 	}
 	env, err := nbootstrap.LoadEnv(ctx, "", cmp.Or(c.Path, e.ConfigPath()), environ)
 	if err != nil {
@@ -95,10 +97,11 @@ func (c Config) Defaults() (shared map[string]string, byCommand map[string]map[s
 		"intent": c.Intent, "baseline": c.Baseline, "policy": c.Policy, "snapshot": c.Snapshot, "known-hosts": c.KnownHosts,
 	}
 	byCommand = map[string]map[string]string{
-		"fabric backup":  {"snapshot": c.BackupSnapshot},
-		"fabric collect": {"output": c.Snapshots},
-		"fabric plan":    {"output": c.Plans},
-		"fabric deploy":  {"journal": c.Journal},
+		"fabric backup":          {"snapshot": c.BackupSnapshot},
+		"fabric snapshot import": {"output": c.Snapshots},
+		"fabric collect":         {"output": c.Snapshots},
+		"fabric plan":            {"output": c.Plans},
+		"fabric deploy":          {"journal": c.Journal},
 	}
 	return shared, byCommand
 }

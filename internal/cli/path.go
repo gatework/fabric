@@ -34,14 +34,23 @@ func newPath(e env) *cobra.Command {
 			t, err := workflow.Trace(fleet, args[0], args[1])
 			switch {
 			case errors.Is(err, reach.ErrNotFound):
+				if asJSON {
+					if err := writeJSON(e, map[string]string{"code": "endpoint_not_found", "source": args[0], "destination": args[1], "detail": err.Error()}); err != nil {
+						return err
+					}
+					return exit(ExitFindings, "")
+				}
 				return exit(ExitFindings, "%v：没有任何 VTEP 本地学到它（终端离线、静默，或不在 fabric 内）；可用 fabric locate 查看", err)
 			case err != nil:
 				return err
 			}
 			if asJSON {
-				return writeJSON(e, t)
+				if err := writeJSON(e, t); err != nil {
+					return err
+				}
+			} else {
+				printTrace(e.stdout, t)
 			}
-			printTrace(e.stdout, t)
 			if t.Verdict != topology.VerdictOK {
 				return exit(ExitFindings, "")
 			}

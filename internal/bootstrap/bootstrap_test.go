@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/gatework/expect/record"
 	"github.com/gatework/fabric/internal/bootstrap"
 )
 
@@ -14,6 +15,10 @@ func TestCredentialsFromEnv(t *testing.T) {
 	c, err := bootstrap.CredentialsFromEnv(lookup)
 	if err != nil || c.Username != "ops" || c.Password != "specific" {
 		t.Fatalf("credentials = %+v %v", c, err)
+	}
+	env["EXPECT_RECORD"] = "invalid"
+	if _, err := bootstrap.CredentialsFromEnv(lookup); !errors.Is(err, record.ErrConfig) {
+		t.Fatalf("invalid recording settings: %v", err)
 	}
 	if _, err := bootstrap.CredentialsFromEnv(func(string) (string, bool) { return "", false }); !errors.Is(err, bootstrap.ErrCredentials) {
 		t.Fatalf("missing credentials: %v", err)
