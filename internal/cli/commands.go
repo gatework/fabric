@@ -245,16 +245,17 @@ func (f *fleetReadFlags) bindRead(cmd *cobra.Command) {
 }
 
 func (f *fleetReadFlags) resolve(cmd *cobra.Command, e env) (*workflow.Fleet, error) {
-	if f.snapshot != "" && !f.read.Live && f.read.Environment == "" {
+	if cmd.Flags().Lookup("environment") == nil || f.snapshot != "" && !f.read.Live && f.read.Environment == "" {
 		return f.load(cmd, nil)
 	}
 	return environmentFleet(cmd, e, f.fleetFlags, f.read)
 }
 
 // loadPrevious applies the same selection to the fixed comparison snapshot.
-func (f fleetReadFlags) loadPrevious(cmd *cobra.Command, path string) (*workflow.Fleet, error) {
-	f.snapshot = path
-	return f.load(cmd, nil)
+func (f *fleetReadFlags) loadPrevious(cmd *cobra.Command, path string) (*workflow.Fleet, error) {
+	flags := f.fleetFlags
+	flags.snapshot = path
+	return flags.load(cmd, nil)
 }
 
 func newCheck(e env) *cobra.Command { return checkCommand(e, false) }
@@ -267,13 +268,7 @@ func checkCommand(e env, fixed bool) *cobra.Command {
 		Use:   "check",
 		Short: "检查配置关系、运行状态、一致性，以及与意图/基线的偏差",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var fleet *workflow.Fleet
-			var readErr error
-			if fixed {
-				fleet, readErr = ff.load(cmd, nil)
-			} else {
-				fleet, readErr = ff.resolve(cmd, e)
-			}
+			fleet, readErr := ff.resolve(cmd, e)
 			if fleet == nil {
 				return readErr
 			}
@@ -310,16 +305,7 @@ func checkCommand(e env, fixed bool) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			switch {
-			case readErr != nil:
-				return readErr
-			case rep.Incomplete():
-				return exit(ExitIncomplete, "")
-			case len(rep.Findings()) > 0:
-				return exit(ExitFindings, "")
-			default:
-				return nil
-			}
+			return checkExit(rep, readErr)
 		},
 	}
 	if fixed {
@@ -339,6 +325,19 @@ func checkCommand(e env, fixed bool) *cobra.Command {
 	_ = c.RegisterFlagCompletionFunc("severity", cobra.FixedCompletions([]cobra.Completion{"critical", "high", "medium", "low", "info"}, cobra.ShellCompDirectiveNoFileComp))
 	c.Flags().BoolVar(&asJSON, "json", false, "输出 JSON")
 	return c
+}
+
+func checkExit(rep check.Report, readErr error) error {
+	switch {
+	case readErr != nil:
+		return readErr
+	case rep.Incomplete():
+		return exit(ExitIncomplete, "")
+	case len(rep.Findings()) > 0:
+		return exit(ExitFindings, "")
+	default:
+		return nil
+	}
 }
 
 func newBackup(e env) *cobra.Command {

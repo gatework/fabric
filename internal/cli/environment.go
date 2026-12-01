@@ -88,46 +88,7 @@ func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOp
 	raw := snapshot.NewFleet(profile.CacheDir, inv)
 	open := sync.OnceValues(func() (*ncboot.Configurations, error) { return ncboot.OpenConfigurations(ctx, layout, *profile) })
 	report, err := batch.Run(ctx, targets, batch.Options[workflow.Observation]{Task: func(ctx context.Context, d device.Device) (workflow.Observation, error) {
-		fetch := func() (workflow.Observation, error) {
-			cfg, err := open()
-			if err != nil {
-				return workflow.Observation{}, err
-			}
-			c, err := netconnector.CollectEnvironment(ctx, cfg, d)
-			return workflow.Observation{Capture: c, Refreshed: err == nil}, err
-		}
-		if read.Live {
-			return fetch()
-		}
-		load := func() (workflow.Observation, bool, error) {
-			c, ok, err := raw.Load(ctx, d.Mgmt)
-			if err != nil || !ok {
-				return workflow.Observation{}, false, err
-			}
-			return workflow.Observation{Capture: c}, netconnector.Reusable(ctx, c, *profile), nil
-		}
-		o, fresh, err := load()
-		if err != nil {
-			return o, err
-		}
-		if read.Offline {
-			if o.Capture.Empty() {
-				return o, fmt.Errorf("设备 %s 缺少运行快照", d.Label())
-			}
-			return o, nil
-		}
-		if fresh {
-			return o, nil
-		}
-		lock, err := raw.LockRefresh(ctx, d.Mgmt)
-		if err != nil {
-			return o, err
-		}
-		defer lock.Close()
-		if o, fresh, err = load(); err != nil || fresh {
-			return o, err
-		}
-		return fetch()
+		return observeSwitch(ctx, d, read, raw, profile, open)
 	}})
 	if err != nil {
 		return nil, err
@@ -139,6 +100,49 @@ func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOp
 		}
 	}
 	return f, nil
+}
+
+func observeSwitch(ctx context.Context, d device.Device, read ncli.ReadOptions, raw *snapshot.Fleet, profile *nboot.Environment, open func() (*ncboot.Configurations, error)) (workflow.Observation, error) {
+	fetch := func() (workflow.Observation, error) {
+		cfg, err := open()
+		if err != nil {
+			return workflow.Observation{}, err
+		}
+		c, err := netconnector.CollectEnvironment(ctx, cfg, d)
+		return workflow.Observation{Capture: c, Refreshed: err == nil}, err
+	}
+	if read.Live {
+		return fetch()
+	}
+	load := func() (workflow.Observation, bool, error) {
+		c, ok, err := raw.Load(ctx, d.Mgmt)
+		if err != nil || !ok {
+			return workflow.Observation{}, false, err
+		}
+		return workflow.Observation{Capture: c}, netconnector.Reusable(ctx, c, *profile), nil
+	}
+	o, fresh, err := load()
+	if err != nil {
+		return o, err
+	}
+	if read.Offline {
+		if o.Capture.Empty() {
+			return o, fmt.Errorf("设备 %s 缺少运行快照", d.Label())
+		}
+		return o, nil
+	}
+	if fresh {
+		return o, nil
+	}
+	lock, err := raw.LockRefresh(ctx, d.Mgmt)
+	if err != nil {
+		return o, err
+	}
+	defer lock.Close()
+	if o, fresh, err = load(); err != nil || fresh {
+		return o, err
+	}
+	return fetch()
 }
 
 func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Environment, selectors []string, output string, workers int) error {

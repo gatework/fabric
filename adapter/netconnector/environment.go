@@ -3,9 +3,10 @@ package netconnector
 import (
 	"context"
 	"errors"
+	"time"
+
 	"github.com/gatework/fabric/adapter/snapshot"
 	nboot "github.com/gatework/netops/bootstrap"
-	"time"
 
 	ncboot "github.com/gatework/net-connector/bootstrap"
 	"github.com/gatework/net-connector/connector"
