@@ -231,18 +231,53 @@ func (f *fleetFlags) load(cmd *cobra.Command, dims []evidence.Dimension) (*workf
 	return workflow.LoadSnapshot(cmd.Context(), f.snapshot, in, opt)
 }
 
-func newCheck(e env) *cobra.Command {
-	var ff fleetFlags
+type fleetReadFlags struct {
+	fleetFlags
+	read ncli.ReadOptions
+}
+
+func (f *fleetReadFlags) bindRead(cmd *cobra.Command) {
+	f.bind(cmd, false)
+	delete(cmd.Flags().Lookup("snapshot").Annotations, cobra.BashCompOneRequiredFlag)
+	f.read.Bind(cmd)
+	cmd.MarkFlagsMutuallyExclusive("snapshot", "live")
+	cmd.MarkFlagsMutuallyExclusive("snapshot", "environment")
+}
+
+func (f *fleetReadFlags) resolve(cmd *cobra.Command, e env) (*workflow.Fleet, error) {
+	if f.snapshot != "" && !f.read.Live && f.read.Environment == "" {
+		return f.load(cmd, nil)
+	}
+	return environmentFleet(cmd, e, f.fleetFlags, f.read)
+}
+
+// loadPrevious applies the same selection to the fixed comparison snapshot.
+func (f fleetReadFlags) loadPrevious(cmd *cobra.Command, path string) (*workflow.Fleet, error) {
+	f.snapshot = path
+	return f.load(cmd, nil)
+}
+
+func newCheck(e env) *cobra.Command { return checkCommand(e, false) }
+
+func checkCommand(e env, fixed bool) *cobra.Command {
+	var ff fleetReadFlags
 	var basePath, prevPath, policyPath, region, only, minSeverity string
 	var verbose, asJSON bool
 	c := &cobra.Command{
 		Use:   "check",
 		Short: "检查配置关系、运行状态、一致性，以及与意图/基线的偏差",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			fleet, err := ff.load(cmd, nil)
-			if err != nil {
-				return err
+			var fleet *workflow.Fleet
+			var readErr error
+			if fixed {
+				fleet, readErr = ff.load(cmd, nil)
+			} else {
+				fleet, readErr = ff.resolve(cmd, e)
 			}
+			if fleet == nil {
+				return readErr
+			}
+			var err error
 			req := workflow.CheckRequest{Fleet: fleet, Region: region}
 			if req.Baseline, err = bootstrap.ReadBaseline(basePath); err != nil {
 				return err
@@ -251,7 +286,7 @@ func newCheck(e env) *cobra.Command {
 				return err
 			}
 			if prevPath != "" {
-				if req.Previous, err = workflow.LoadSnapshot(cmd.Context(), prevPath, fleet.Intent, workflow.LoadOptions{SubnetBits: ff.bits}); err != nil {
+				if req.Previous, err = ff.loadPrevious(cmd, prevPath); err != nil {
 					return err
 				}
 			}
@@ -268,7 +303,7 @@ func newCheck(e env) *cobra.Command {
 				return err
 			}
 			if asJSON {
-				err = writeJSON(cmd, rep)
+				err = ncli.WriteCommandResult(cmd, rep, fleet.Freshness)
 			} else {
 				err = report.Check(e.stdout, rep, report.CheckOptions{Verbose: verbose})
 			}
@@ -276,6 +311,8 @@ func newCheck(e env) *cobra.Command {
 				return err
 			}
 			switch {
+			case readErr != nil:
+				return readErr
 			case rep.Incomplete():
 				return exit(ExitIncomplete, "")
 			case len(rep.Findings()) > 0:
@@ -285,7 +322,11 @@ func newCheck(e env) *cobra.Command {
 			}
 		},
 	}
-	ff.bind(c, false)
+	if fixed {
+		ff.bind(c, false)
+	} else {
+		ff.bindRead(c)
+	}
 	c.Flags().StringVar(&basePath, "baseline", "", "基线文件")
 	c.Flags().StringVar(&prevPath, "previous", "", "上一次采集的快照目录，用于发现运行状态退化")
 	c.Flags().StringVar(&policyPath, "policy", "", "规则策略文件（启用/停用、级别、参数）")
@@ -301,7 +342,7 @@ func newCheck(e env) *cobra.Command {
 }
 
 func newBackup(e env) *cobra.Command {
-	c := newCheck(e)
+	c := checkCommand(e, true)
 	c.Use = "backup"
 	c.Short = "检查备份配置，默认读取 fabric.yml 的 backup_snapshot"
 	c.Args = cobra.NoArgs

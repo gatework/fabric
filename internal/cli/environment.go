@@ -55,7 +55,7 @@ func newCache(e env) *cobra.Command {
 	return parent
 }
 
-func environmentStatusFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOptions) (*workflow.Fleet, error) {
+func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOptions) (*workflow.Fleet, error) {
 	ctx := cmd.Context()
 	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
 	profile, err := layout.ReadEnvironment(ctx, read.Environment, "")

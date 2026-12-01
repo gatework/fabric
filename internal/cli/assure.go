@@ -25,21 +25,14 @@ import (
 )
 
 func newStatus(e env) *cobra.Command {
-	var ff fleetFlags
-	var read ncli.ReadOptions
+	var ff fleetReadFlags
 	var basePath, region string
 	var verbose, asJSON bool
 	c := &cobra.Command{
 		Use:   "status",
 		Short: "全网健康总览：控制面指标、合规偏差与健康评分（证据不完整显示未知）",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var fleet *workflow.Fleet
-			var readErr error
-			if ff.snapshot == "" || read.Live || read.Environment != "" {
-				fleet, readErr = environmentStatusFleet(cmd, e, ff, read)
-			} else {
-				fleet, readErr = ff.load(cmd, nil)
-			}
+			fleet, readErr := ff.resolve(cmd, e)
 			if fleet == nil {
 				return readErr
 			}
@@ -62,11 +55,7 @@ func newStatus(e env) *cobra.Command {
 			return readErr
 		},
 	}
-	ff.bind(c, false)
-	delete(c.Flags().Lookup("snapshot").Annotations, cobra.BashCompOneRequiredFlag)
-	read.Bind(c)
-	c.MarkFlagsMutuallyExclusive("snapshot", "live")
-	c.MarkFlagsMutuallyExclusive("snapshot", "environment")
+	ff.bindRead(c)
 	c.Flags().StringVar(&basePath, "baseline", "", "基线文件")
 	c.Flags().StringVar(&region, "region", "", "只看一个区域")
 	c.Flags().BoolVarP(&verbose, "verbose", "v", false, "列出每台交换机")
