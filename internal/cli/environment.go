@@ -25,6 +25,9 @@ func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Enviro
 	if err != nil {
 		return err
 	}
+	if override, _ := cmd.Flags().GetString("env-file"); override != "" {
+		p.EnvFile = override
+	}
 	configs, err := ncboot.OpenConfigurations(cmd.Context(), env, p)
 	if err != nil {
 		return err

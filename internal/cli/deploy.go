@@ -50,7 +50,7 @@ func newDeploy(e env) *cobra.Command {
 			if err := confirmed(cmd.Context(), e, b.ID, confirm); err != nil {
 				return err
 			}
-			creds, err := bootstrap.CredentialsFromEnv(e.effective())
+			creds, err := e.credentials(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -193,7 +193,7 @@ func newRollback(e env) *cobra.Command {
 			if err := confirmed(cmd.Context(), e, checkpoint, confirm); err != nil {
 				return err
 			}
-			creds, err := bootstrap.CredentialsFromEnv(e.effective())
+			creds, err := e.credentials(cmd.Context())
 			if err != nil {
 				return err
 			}

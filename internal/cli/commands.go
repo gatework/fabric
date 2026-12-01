@@ -114,7 +114,7 @@ func newCollect(e env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			creds, err := bootstrap.CredentialsFromEnv(e.effective())
+			creds, err := e.credentials(cmd.Context())
 			if err != nil {
 				return err
 			}

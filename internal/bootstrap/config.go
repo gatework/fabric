@@ -35,19 +35,10 @@ type Config struct {
 	Plans     string `yaml:"plans,omitempty"`     // plan --output
 	Journal   string `yaml:"journal,omitempty"`   // deploy --journal
 
-	env map[string]string
 }
 
-// LoadConfig discovers and reads fabric.yml and the credentials file
-// (.env beside it, ~/.gatework/.env by default). A discovered file that does
-// not exist is not an error; an explicit $FABRIC_CONFIG that does not exist
-// is.
-func LoadConfig(ctx context.Context, environ map[string]string, home, settings string) (Config, error) {
-	return LoadSettings(ctx, environ, home, settings, "", false)
-}
-
-// LoadSettings resolves defaults, optionally skipping configuration and dotenv files.
-func LoadSettings(ctx context.Context, environ map[string]string, home, settings, envFile string, disabled bool) (Config, error) {
+// LoadSettings resolves tool defaults without opening the device credentials file.
+func LoadSettings(ctx context.Context, environ map[string]string, home, settings string, disabled bool) (Config, error) {
 	e := nbootstrap.Env{App: App, Environ: environ, Home: home}
 	var c Config
 	document, err := e.ReadSettings(ctx, settings, disabled)
@@ -72,22 +63,8 @@ func LoadSettings(ctx context.Context, environ map[string]string, home, settings
 		c.Plans = cmp.Or(c.Plans, filepath.Join(data, "plans"))
 		c.Journal = cmp.Or(c.Journal, filepath.Join(data, "executions"))
 	}
-	env, err := e.LoadCredentials(ctx, c.Path, envFile, disabled)
-	if err != nil {
-		return Config{}, fmt.Errorf("bootstrap: credentials: %w", err)
-	}
-	c.env = env
+	c.Network = cmp.Or(environ["GATEWORK_ENVIRONMENT"], c.Network)
 	return c, nil
-}
-
-// Environment returns the resolved environment for device connections.
-func (c Config) Environment() map[string]string { return c.env }
-
-// Lookup returns a variable of the process environment overlaid on the
-// credentials file.
-func (c Config) Lookup(name string) (string, bool) {
-	v, ok := c.env[name]
-	return v, ok
 }
 
 // Defaults maps flag names to their configured defaults, per command path
@@ -99,7 +76,7 @@ func (c Config) Defaults() (shared map[string]string, byCommand map[string]map[s
 	byCommand = map[string]map[string]string{
 		"fabric backup":          {"snapshot": c.BackupSnapshot},
 		"fabric snapshot import": {"output": c.Snapshots},
-		"fabric collect":         {"output": c.Snapshots, "environment": cmp.Or(c.env["GATEWORK_ENVIRONMENT"], c.Network)},
+		"fabric collect":         {"output": c.Snapshots, "environment": c.Network},
 		"fabric plan":            {"output": c.Plans},
 		"fabric deploy":          {"journal": c.Journal},
 	}
