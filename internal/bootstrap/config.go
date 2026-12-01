@@ -71,14 +71,12 @@ func LoadSettings(ctx context.Context, environ map[string]string, home, settings
 // ("fabric collect") for the output roots and for every command otherwise.
 func (c Config) Defaults() (shared map[string]string, byCommand map[string]map[string]string) {
 	shared = map[string]string{
-		"intent": c.Intent, "baseline": c.Baseline, "policy": c.Policy, "snapshot": c.Snapshot, "known-hosts": c.KnownHosts,
+		"environment": c.Network, "intent": c.Intent, "baseline": c.Baseline, "policy": c.Policy, "snapshot": c.Snapshot, "known-hosts": c.KnownHosts,
 	}
 	byCommand = map[string]map[string]string{
 		"fabric backup":          {"snapshot": c.BackupSnapshot},
 		"fabric snapshot import": {"output": c.Snapshots},
-		"fabric cache import":    {"environment": c.Network},
-		"fabric cache status":    {"environment": c.Network},
-		"fabric collect":         {"output": c.Snapshots, "environment": c.Network},
+		"fabric collect":         {"output": c.Snapshots},
 		"fabric plan":            {"output": c.Plans},
 		"fabric deploy":          {"journal": c.Journal},
 	}

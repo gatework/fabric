@@ -80,7 +80,7 @@ func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, tex
 	}
 	if dim == device.DimConfig {
 		cfg, err := ParseConfig(ctx, text)
-		if err != nil {
+		if err != nil || cfg.Fingerprint == string(evidence.DigestString("")) {
 			return evidence.StatusFailed, []evidence.Issue{{Code: IssueConfigMalformed}}
 		}
 		sw.Config = cfg

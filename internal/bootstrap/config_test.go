@@ -42,9 +42,9 @@ func TestLoadConfig(t *testing.T) {
 			t.Errorf("%s: got %q, want %q", tt.name, tt.got, tt.want)
 		}
 	}
-	_, defaults := c.Defaults()
-	if got := defaults["fabric collect"]["environment"]; got != "lab" {
-		t.Fatalf("collect environment = %q", got)
+	defaults, _ := c.Defaults()
+	if got := defaults["environment"]; got != "lab" {
+		t.Fatalf("environment default = %q", got)
 	}
 
 }

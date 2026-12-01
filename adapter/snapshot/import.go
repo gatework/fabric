@@ -9,9 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
+	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/store/backup"
+	shared "github.com/gatework/netops/store/snapshot"
 )
 
 // ImportBackups publishes one new snapshot containing only configuration receipts.
@@ -30,7 +31,7 @@ func ImportBackups(ctx context.Context, src, root, command string, matches func(
 		if !matches(raw) {
 			return nil
 		}
-		if err := writeConfig(stage, addr, command, raw); err != nil {
+		if err := writeConfig(ctx, stage, addr, command, raw); err != nil {
 			return err
 		}
 		count++
@@ -126,19 +127,11 @@ func readFlatBackups(ctx context.Context, src string, write func(netip.Addr, []b
 	return nil
 }
 
-func writeConfig(stage string, addr netip.Addr, command string, raw []byte) error {
-	dir := addr.String()
-	if err := os.Mkdir(filepath.Join(stage, dir), 0700); err != nil {
+func writeConfig(ctx context.Context, stage string, addr netip.Addr, command string, raw []byte) error {
+	dir := filepath.Join(stage, addr.String())
+	// Reserve the address before WriteDir, which would replace an earlier backup.
+	if err := os.Mkdir(dir, 0700); err != nil {
 		return fmt.Errorf("snapshot: %s: %w", addr, err)
 	}
-	files, err := Encode(dir, []string{command}, map[string]string{command: string(raw)}, "", time.Time{})
-	if err != nil {
-		return fmt.Errorf("snapshot: %w", err)
-	}
-	for path, data := range files {
-		if err := os.WriteFile(filepath.Join(stage, path), data, 0600); err != nil {
-			return fmt.Errorf("snapshot: %w", err)
-		}
-	}
-	return nil
+	return shared.WriteDir(ctx, dir, capture.Capture{Host: addr, Outputs: []capture.Output{{Command: command, Raw: string(raw)}}})
 }

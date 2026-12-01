@@ -7,6 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/term"
 
@@ -16,7 +17,7 @@ import (
 )
 
 func newImpact(e env) *cobra.Command {
-	var ff fleetFlags
+	var ff fleetReadFlags
 	var verbose, asJSON bool
 	c := &cobra.Command{
 		Use:   "impact 交换机名",
@@ -27,18 +28,14 @@ func newImpact(e env) *cobra.Command {
 		Example:           "  fabric impact SHA2-SPN01\n  fabric impact SHA2-LEF15 -v",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: switchArg(e),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			fleet, err := ff.load(cmd, []evidence.Dimension{device.DimConfig, device.DimCDP, device.DimInterfaces, device.DimOSPF,
-				device.DimBGP, device.DimPortChannels, device.DimVPC, device.DimMACs, device.DimMACIPs})
-			if err != nil {
-				return err
-			}
+		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimCDP, device.DimInterfaces, device.DimOSPF,
+			device.DimBGP, device.DimPortChannels, device.DimVPC, device.DimMACs, device.DimMACIPs}, func(cmd *cobra.Command, args []string, fleet *workflow.Fleet) error {
 			rep, err := workflow.Maintenance(fleet, args[0])
 			if err != nil {
 				return exit(ExitError, "%v（可用 Tab 补全交换机名）", err)
 			}
 			if asJSON {
-				err = writeJSON(cmd, rep)
+				err = ncli.WriteCommandResult(cmd, rep, fleet.Freshness)
 			} else {
 				printImpact(e.stdout, rep, verbose)
 			}
@@ -49,9 +46,9 @@ func newImpact(e env) *cobra.Command {
 				return exit(ExitFindings, "")
 			}
 			return nil
-		},
+		}),
 	}
-	ff.bind(c, true)
+	ff.bindRead(c, true)
 	c.Flags().BoolVarP(&verbose, "verbose", "v", false, "列出全部终端端口与 MAC")
 	c.Flags().BoolVar(&asJSON, "json", false, "输出 JSON")
 	return c

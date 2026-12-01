@@ -2,11 +2,23 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
+	nd "github.com/gatework/netops/device"
+	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/fabric/internal/bootstrap"
 )
@@ -72,6 +84,132 @@ func TestBackupSnapshotConfigAndFlag(t *testing.T) {
 		code := run(t.Context(), args, e)
 		if code == ExitError || !strings.Contains(out.String(), "DC1-LEF01") || errb.Len() != 0 {
 			t.Errorf("explicit flag %v: code %d, stdout %.200q, stderr %q", explicit, code, out.String(), errb.String())
+		}
+	}
+}
+
+func TestEnvironmentQueryUsesSelectedDimensionsAndSource(t *testing.T) {
+	t.Parallel()
+	var out, errb bytes.Buffer
+	e := testEnv(&out, &errb)
+	e.home = t.TempDir()
+	dir := filepath.Join(e.home, ".gatework", "environments")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settings := filepath.Join(e.home, "fabric.yml")
+	write(settings, "environment: lab\nsnapshot: missing\n")
+	write(filepath.Join(dir, "lab.yml"), "inventory: devices.yml\nenv_file: missing-credentials\nconfig_ttl: 1h\nruntime_ttl: 1h\n")
+	write(filepath.Join(dir, "devices.yml"), "devices: [{id: leaf, mgmt: 127.0.0.1, platform: cisco_nxos}]\n")
+	d := nd.Device{ID: "leaf", Mgmt: netip.MustParseAddr("127.0.0.1"), Platform: "cisco_nxos"}
+	e.environ = map[string]string{"FABRIC_CONFIG": settings, "GATEWORK_CACHE_DIR": t.TempDir()}
+	raw, err := snapshot.OpenDevice(filepath.Join(e.environ["GATEWORK_CACHE_DIR"], "lab"), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Add(-time.Minute)
+	c := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{
+		{Command: "show running-config", Raw: "hostname lab", RecordedAt: at},
+		{Command: "show interface brief", RecordedAt: at.Add(time.Second)},
+		{Command: "show mac address-table", RecordedAt: at.Add(time.Second)},
+		{Command: "show nve peers", RecordedAt: at.Add(-24 * time.Hour)},
+	}}
+	if err := raw.Save(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	// A damaged unrequested body must not invalidate this query's evidence.
+	corrupt := func(pattern string) {
+		t.Helper()
+		body, err := filepath.Glob(filepath.Join(raw.Root(), d.Mgmt.String(), pattern))
+		if err != nil || len(body) != 1 {
+			t.Fatal("missing test command", err)
+		}
+		write(body[0], "damaged")
+	}
+	corrupt("*show-nve-peers.output")
+	invoke := func(args ...string) int {
+		t.Helper()
+		out.Reset()
+		errb.Reset()
+		return run(t.Context(), args, e)
+	}
+	for _, args := range [][]string{{"capacity", "--json"}, {"capacity", "--offline", "--json"}, {"capacity", "--environment", "lab", "--json"}} {
+		if args[1] == "--environment" {
+			e.environ["GATEWORK_ENVIRONMENT"] = "other"
+		}
+		if code := invoke(args...); code != ExitOK {
+			t.Fatalf("%v: code %d: %s", args, code, errb.String())
+		}
+		var doc struct{ Freshness []cache.Freshness }
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil || len(doc.Freshness) != 1 {
+			t.Fatal("missing query freshness", err)
+		}
+		f := doc.Freshness[0]
+		if f.Failure != "" || f.Refreshed || !f.Oldest.Equal(at) || len(f.Stale) != 0 || f.Receipt == nil || len(f.Receipt.Dimensions) != 3 {
+			t.Fatal("freshness includes unrelated or configuration-disabled evidence")
+		}
+	}
+	if code := invoke("capacity", "--offline"); code != ExitError {
+		t.Fatalf("environment variable precedence: %d", code)
+	}
+	if code := invoke("capacity", "--snapshot", snapshotDir(t), "--json"); code != ExitOK {
+		t.Fatalf("explicit snapshot: %d", code)
+	}
+	for _, args := range [][]string{
+		{"capacity", "--environment", "lab", "--snapshot", "unused"},
+		{"topology", "--live", "--offline"},
+		{"port", "free", "--select", "label:"},
+		{"backup", "--live"}, {"plan", "--live"}, {"adopt", "--environment", "lab"},
+	} {
+		if code := invoke(args...); code != 2 {
+			t.Errorf("%v: expected usage 2, got %d", args, code)
+		}
+	}
+
+	corrupt("*show-interface-brief.output")
+	if code := invoke("capacity", "--environment", "lab", "--offline", "--json"); code != ExitIncomplete {
+		t.Fatalf("corrupt requested evidence: %d", code)
+	}
+	var damaged struct{ Freshness []cache.Freshness }
+	if err := json.Unmarshal(out.Bytes(), &damaged); err != nil || len(damaged.Freshness) != 1 || damaged.Freshness[0].Failure != failure.CodeStorage {
+		t.Fatal("requested integrity failure not reported")
+	}
+
+	// An inventory replacement at the same address must not inherit its old view.
+	write(filepath.Join(dir, "devices.yml"), "devices: [{id: leaf, mgmt: 127.0.0.1, platform: cisco_nxos, labels: {view: other}}]\n")
+	if code := invoke("capacity", "--offline", "--environment", "lab", "--json"); code != ExitIncomplete {
+		t.Fatalf("other view: %d", code)
+	}
+	var empty struct{ Freshness []cache.Freshness }
+	if err := json.Unmarshal(out.Bytes(), &empty); err != nil || len(empty.Freshness) != 1 || !empty.Freshness[0].Oldest.IsZero() {
+		t.Fatal("other view supplied old evidence")
+	}
+}
+
+func TestReadOnlyFleetFlags(t *testing.T) {
+	root := newRoot(env{})
+	for _, path := range []string{"status", "check", "capacity", "locate", "topology", "path", "impact", "switch show", "port free"} {
+		cmd, _, err := root.Find(strings.Fields(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, flag := range []string{"environment", "live", "offline", "select"} {
+			if cmd.Flags().Lookup(flag) == nil {
+				t.Errorf("%s lacks --%s", path, flag)
+			}
+		}
+		if cmd.Flags().Lookup("intent") == nil {
+			t.Fatalf("missing intent flag on %s", path)
+		}
+		required := cmd.Flags().Lookup("intent").Annotations[cobra.BashCompOneRequiredFlag]
+		if slices.Contains([]string{"topology", "impact", "port free"}, path) && len(required) == 0 {
+			t.Errorf("%s lost required intent", path)
 		}
 	}
 }

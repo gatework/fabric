@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/set"
 	"github.com/gatework/netops/store"
@@ -402,37 +403,25 @@ func newPortRelease(e env) *cobra.Command {
 }
 
 func newPortFree(e env) *cobra.Command {
-	var intentPath, snapshot, name string
+	var ff fleetReadFlags
+	var name string
 	c := &cobra.Command{
 		Use:   "free",
 		Short: "列出可分配端口：空闲、已接入未纳管（up 或学到 MAC）、有描述的预留口分组显示",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			in, err := bootstrap.ReadIntent(intentPath)
-			if err != nil {
-				return err
-			}
-			fleet, err := workflow.LoadSnapshot(cmd.Context(), snapshot, in, workflow.LoadOptions{
-				Dimensions: []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs},
-			})
-			if err != nil {
-				return err
-			}
-			free, err := provision.Free(in, provision.NewObservation(fleet.Switches), name)
+		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs}, func(cmd *cobra.Command, _ []string, fleet *workflow.Fleet) error {
+			free, err := provision.Free(fleet.Intent, provision.NewObservation(fleet.Switches), name)
 			if err != nil {
 				return err
 			}
 			if jsonRequested(cmd) {
-				return writeJSON(cmd, free)
+				return ncli.WriteCommandResult(cmd, free, fleet.Freshness)
 			}
 			printFreePorts(e.stdout, name, free)
 			return nil
-		},
+		}),
 	}
-	c.Flags().StringVar(&intentPath, "intent", "", "意图文件")
-	c.Flags().StringVar(&snapshot, "snapshot", "", "快照目录")
+	ff.bindRead(c, true)
 	c.Flags().StringVar(&name, "switch", "", "交换机")
-	_ = c.MarkFlagRequired("intent")
-	_ = c.MarkFlagRequired("snapshot")
 	_ = c.MarkFlagRequired("switch")
 	return c
 }

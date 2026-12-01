@@ -12,10 +12,8 @@ import (
 	"github.com/gatework/netops/parse"
 
 	"github.com/gatework/fabric"
-	"github.com/gatework/fabric/adapter/snapshot"
 	"github.com/gatework/fabric/delta"
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/internal/parallel"
 )
 
 // DiffRequest compares two snapshot directories.
@@ -30,21 +28,15 @@ type DiffRequest struct {
 // Diff reports what changed between two collections: configuration
 // block by block, masked, and the operational state both observed.
 func Diff(ctx context.Context, req DiffRequest) (delta.Report, error) {
-	before, err := LoadSnapshot(ctx, req.From, req.Intent, LoadOptions{SubnetBits: req.SubnetBits})
+	opt := LoadOptions{SubnetBits: req.SubnetBits}
+	textA, textB := map[string]string{}, map[string]string{}
+	before, err := loadSnapshot(ctx, req.From, req.Intent, opt, textA)
 	if err != nil {
 		return delta.Report{}, fmt.Errorf("workflow: %s: %w", req.From, err)
 	}
-	after, err := LoadSnapshot(ctx, req.To, req.Intent, LoadOptions{SubnetBits: req.SubnetBits})
+	after, err := loadSnapshot(ctx, req.To, req.Intent, opt, textB)
 	if err != nil {
 		return delta.Report{}, fmt.Errorf("workflow: %s: %w", req.To, err)
-	}
-	textA, err := runningConfigs(ctx, req.From)
-	if err != nil {
-		return delta.Report{}, err
-	}
-	textB, err := runningConfigs(ctx, req.To)
-	if err != nil {
-		return delta.Report{}, err
 	}
 	byKey := map[string]*delta.Pair{}
 	var order []string
@@ -94,28 +86,6 @@ func Diff(ctx context.Context, req DiffRequest) (delta.Report, error) {
 
 // ErrUnknownSwitch reports a switch neither collection has.
 var ErrUnknownSwitch = errors.New("unknown switch")
-
-// runningConfigs reads every switch's running configuration by address.
-func runningConfigs(ctx context.Context, dir string) (map[string]string, error) {
-	dirs, err := snapshot.List(dir)
-	if err != nil {
-		return nil, err
-	}
-	keep := func(cmd string) bool { return cmd == "show running-config" }
-	caps, errs := parallel.Map(ctx, 0, dirs, func(_ context.Context, d string) (snapshot.Capture, error) {
-		return snapshot.ReadSome(d, keep)
-	})
-	if err := errors.Join(errs...); err != nil {
-		return nil, err
-	}
-	out := map[string]string{}
-	for _, c := range caps {
-		if o, ok := c.Outputs["show running-config"]; ok {
-			out[c.Mgmt.String()] = o.Text
-		}
-	}
-	return out, nil
-}
 
 // configDiff compares two running configurations block by block. ACL
 // and route-map entries are order-sensitive; every line is masked.

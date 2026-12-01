@@ -7,6 +7,7 @@ import (
 
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/netops/apply"
+	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/change"
 	ndevice "github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
@@ -43,20 +44,29 @@ func (c *Client) Run(ctx context.Context, commands []string) (map[string]string,
 // the configuration first, and returns the raw outputs keyed by command.
 // Outputs read before a failure are kept.
 func (c *Client) Collect(ctx context.Context) (map[string]string, error) {
-	out := map[string]string{}
+	out, err := c.CollectCapture(ctx)
+	return nxos.Outputs(ctx, out), err
+}
+
+// CollectCapture preserves the connector receipts, including the response that
+// ended the collection. Configuration and its dependent probes share a session.
+func (c *Client) CollectCapture(ctx context.Context) (capture.Capture, error) {
+	var out capture.Capture
 	err := c.with(ctx, func(ctx context.Context, s *connector.Session) error {
-		var cfg *device.Config
-		for _, p := range nxos.Probes() {
-			if nxos.Absent(cfg, p.Dimension) {
-				continue
-			}
-			got, err := collect(ctx, s, []string{p.Command})
+		text, config, err := s.ConfigCapture(ctx)
+		out = config
+		if err != nil {
+			return err
+		}
+		cfg, err := nxos.ParseConfig(ctx, text)
+		if err != nil {
+			return err
+		}
+		for _, p := range nxos.EffectiveProbes(cfg, nil)[1:] {
+			got, err := readCommands(ctx, s, []string{p.Command})
+			out.Outputs = append(out.Outputs, got.Outputs...)
 			if err != nil {
 				return err
-			}
-			out[p.Command] = got[p.Command]
-			if p.Dimension == device.DimConfig {
-				cfg, _ = nxos.ParseConfig(ctx, got[p.Command])
 			}
 		}
 		return nil
@@ -123,24 +133,24 @@ func (a session) Read(ctx context.Context) (*device.Config, error) { return read
 func (a session) Write(ctx context.Context, cmd change.Command) error { return a.s.Write(ctx, cmd) }
 
 func collect(ctx context.Context, s *connector.Session, commands []string) (map[string]string, error) {
+	c, err := readCommands(ctx, s, commands)
+	return nxos.Outputs(ctx, c), err
+}
+
+func readCommands(ctx context.Context, s *connector.Session, commands []string) (capture.Capture, error) {
 	c, err := s.Collect(ctx, commands)
-	if err != nil {
-		return nxos.Outputs(ctx, c), err
+	for _, o := range c.Failures() {
+		err = errors.Join(err, failure.New(o.Failure, "netconnector: "+o.Command))
 	}
-	for _, o := range c.Outputs {
-		if !o.OK() {
-			return nxos.Outputs(ctx, c), failure.New(o.Failure, "netconnector: "+o.Command)
-		}
-	}
-	return nxos.Outputs(ctx, c), nil
+	return c, err
 }
 
 func readConfig(ctx context.Context, s *connector.Session) (*device.Config, error) {
-	out, err := collect(ctx, s, []string{"show running-config"})
+	out, err := collect(ctx, s, []string{nxos.RunningConfig})
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := nxos.ParseConfig(ctx, out["show running-config"])
+	cfg, err := nxos.ParseConfig(ctx, out[nxos.RunningConfig])
 	if err != nil {
 		return nil, fmt.Errorf("netconnector: %w", err)
 	}

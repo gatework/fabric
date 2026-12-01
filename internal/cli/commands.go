@@ -8,13 +8,12 @@ import (
 	"strings"
 	"time"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	ncli "github.com/gatework/netops/cli"
-	nd "github.com/gatework/netops/device"
-
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/assess"
+	nboot "github.com/gatework/netops/bootstrap"
+	ncli "github.com/gatework/netops/cli"
+	nd "github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store"
 
@@ -76,7 +75,7 @@ func newParse(e env) *cobra.Command {
 func sshFlags(c *cobra.Command, s *bootstrap.SSH) {
 	c.Flags().IntVar(&s.Port, "port", 22, "SSH 端口")
 	c.Flags().StringVar(&s.KnownHosts, "known-hosts", "", "known_hosts 文件")
-	c.Flags().StringVar(&s.HostKeyPolicy, "host-key-policy", "strict", "主机密钥策略：strict、accept_new 或 replace")
+	c.Flags().StringVar(&s.HostKeyPolicy, "host-key-policy", "strict", "主机密钥策略：strict、accept-new 或 replace")
 	c.Flags().DurationVar(&s.LoginTimeout, "login-timeout", 30*time.Second, "登录超时")
 	c.Flags().DurationVar(&s.CommandTimeout, "command-timeout", 120*time.Second, "单条命令超时")
 }
@@ -103,8 +102,8 @@ func newCollect(e env) *cobra.Command {
 				}
 				return collectEnvironment(cmd, e, env, *profile, append(selectors, hosts...), output, parallel)
 			}
-			if len(selectors) > 0 {
-				return fmt.Errorf("--select 需要设备环境")
+			if len(selectors) > 0 || cmd.Flags().Changed("exclude") {
+				return fmt.Errorf("--select / --exclude 需要设备环境")
 			}
 			if len(hosts) > 0 && !cmd.Flags().Changed("intent") {
 				// A configured intent names the default targets; explicit
@@ -123,14 +122,7 @@ func newCollect(e env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			st, err := store.NewBatch(output, time.Now())
-			if err != nil {
-				return err
-			}
-			results := workflow.Collect(cmd.Context(), workflow.CollectRequest{
-				Targets: targets, Dial: dial, Store: st, Parallel: parallel,
-			})
-			return reportCollection(cmd, e, st.Root(), results)
+			return collectBatch(cmd, e, targets, output, parallel, dial)
 		},
 	}
 	c.Flags().StringVar(&environment, "environment", "", "设备清单与缓存所属环境")
@@ -141,6 +133,18 @@ func newCollect(e env) *cobra.Command {
 	c.Flags().IntVarP(&parallel, "parallel", "p", 8, "并发数")
 	sshFlags(c, &ssh)
 	return c
+}
+
+func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string, workers int, fetch workflow.Collector) error {
+	st, err := store.NewBatch(output, time.Now())
+	if err != nil {
+		return err
+	}
+	results, err := workflow.Collect(cmd.Context(), targets, st.Root(), workers, fetch)
+	if err != nil {
+		return err
+	}
+	return reportCollection(cmd, e, st.Root(), results)
 }
 
 func reportCollection(cmd *cobra.Command, e env, path string, results []workflow.CollectResult) error {
@@ -171,14 +175,14 @@ func reportCollection(cmd *cobra.Command, e env, path string, results []workflow
 	return nil
 }
 
-func collectTargets(intentPath string, hosts []string) ([]netip.Addr, error) {
-	var out []netip.Addr
+func collectTargets(intentPath string, hosts []string) ([]nd.Device, error) {
+	var addresses []netip.Addr
 	for _, h := range hosts {
 		a, err := netip.ParseAddr(h)
 		if err != nil {
 			return nil, fmt.Errorf("管理地址 %q 无效", h)
 		}
-		out = append(out, a)
+		addresses = append(addresses, a)
 	}
 	in, err := bootstrap.ReadIntent(intentPath)
 	if err != nil {
@@ -187,12 +191,17 @@ func collectTargets(intentPath string, hosts []string) ([]netip.Addr, error) {
 	if in != nil {
 		for _, r := range in.Regions {
 			for _, s := range r.Switches {
-				out = append(out, s.Mgmt.Addr)
+				addresses = append(addresses, s.Mgmt.Addr)
 			}
 		}
 	}
-	if len(out) == 0 {
+	if len(addresses) == 0 {
 		return nil, fmt.Errorf("请用 --intent 或 --host 指定交换机")
+	}
+	slices.SortFunc(addresses, netip.Addr.Compare)
+	var out []nd.Device
+	for _, addr := range slices.Compact(addresses) {
+		out = append(out, bootstrap.Switch(addr))
 	}
 	return out, nil
 }
@@ -220,9 +229,8 @@ func (f *fleetFlags) load(cmd *cobra.Command, dims []evidence.Dimension) (*workf
 		return nil, err
 	}
 	opt := workflow.LoadOptions{SubnetBits: f.bits, Dimensions: dims}
-	if cmd.Flags().Changed("select") {
-		exprs, _ := cmd.Flags().GetStringArray("select")
-		sel, err := nd.ParseSelector(exprs...)
+	if cmd.Flags().Changed("select") || cmd.Flags().Changed("exclude") {
+		sel, err := ncli.DeviceSelector(cmd)
 		if err != nil {
 			return nil, err
 		}
@@ -236,19 +244,47 @@ type fleetReadFlags struct {
 	read ncli.ReadOptions
 }
 
-func (f *fleetReadFlags) bindRead(cmd *cobra.Command) {
-	f.bind(cmd, false)
+func (f *fleetReadFlags) bindRead(cmd *cobra.Command, needIntent bool) {
+	f.bind(cmd, needIntent)
 	delete(cmd.Flags().Lookup("snapshot").Annotations, cobra.BashCompOneRequiredFlag)
 	f.read.Bind(cmd)
 	cmd.MarkFlagsMutuallyExclusive("snapshot", "live")
 	cmd.MarkFlagsMutuallyExclusive("snapshot", "environment")
 }
 
-func (f *fleetReadFlags) resolve(cmd *cobra.Command, e env) (*workflow.Fleet, error) {
-	if cmd.Flags().Lookup("environment") == nil || f.snapshot != "" && !f.read.Live && f.read.Environment == "" {
-		return f.load(cmd, nil)
+// query renders partial results with their original acquisition failure.
+func (f *fleetReadFlags) query(e env, dims []evidence.Dimension, render func(*cobra.Command, []string, *workflow.Fleet) error) func(*cobra.Command, []string) error {
+	return func(cmd *cobra.Command, args []string) error {
+		fixed := cmd.Flags().Lookup("environment") == nil || cmd.Flags().Changed("snapshot") ||
+			f.snapshot != "" && !f.read.Live && f.read.Environment == ""
+		if fixed {
+			fleet, err := f.load(cmd, dims)
+			if err != nil {
+				return err
+			}
+			return render(cmd, args, fleet)
+		}
+		fleet, readErr := environmentFleet(cmd, e, f.fleetFlags, f.read, dims)
+		if fleet == nil {
+			return readErr
+		}
+		if !jsonRequested(cmd) {
+			reportFreshness(e.stderr, fleet.Freshness)
+		}
+		if readErr != nil && len(fleet.Switches) == 0 {
+			if jsonRequested(cmd) {
+				if err := ncli.WriteCommandResult(cmd, nil, fleet.Freshness); err != nil {
+					return err
+				}
+			}
+			return readErr
+		}
+		err := render(cmd, args, fleet)
+		if readErr != nil {
+			return readErr
+		}
+		return err
 	}
-	return environmentFleet(cmd, e, f.fleetFlags, f.read)
 }
 
 // loadPrevious applies the same selection to the fixed comparison snapshot.
@@ -267,11 +303,7 @@ func checkCommand(e env, fixed bool) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "check",
 		Short: "检查配置关系、运行状态、一致性，以及与意图/基线的偏差",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			fleet, readErr := ff.resolve(cmd, e)
-			if fleet == nil {
-				return readErr
-			}
+		RunE: ff.query(e, nil, func(cmd *cobra.Command, _ []string, fleet *workflow.Fleet) error {
 			var err error
 			req := workflow.CheckRequest{Fleet: fleet, Region: region}
 			if req.Baseline, err = bootstrap.ReadBaseline(basePath); err != nil {
@@ -305,13 +337,13 @@ func checkCommand(e env, fixed bool) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return checkExit(rep, readErr)
-		},
+			return checkExit(rep)
+		}),
 	}
 	if fixed {
 		ff.bind(c, false)
 	} else {
-		ff.bindRead(c)
+		ff.bindRead(c, false)
 	}
 	c.Flags().StringVar(&basePath, "baseline", "", "基线文件")
 	c.Flags().StringVar(&prevPath, "previous", "", "上一次采集的快照目录，用于发现运行状态退化")
@@ -327,10 +359,8 @@ func checkCommand(e env, fixed bool) *cobra.Command {
 	return c
 }
 
-func checkExit(rep check.Report, readErr error) error {
+func checkExit(rep check.Report) error {
 	switch {
-	case readErr != nil:
-		return readErr
 	case rep.Incomplete():
 		return exit(ExitIncomplete, "")
 	case len(rep.Findings()) > 0:

@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/assess"
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/term"
 
 	"github.com/gatework/fabric/device"
@@ -18,7 +19,7 @@ import (
 )
 
 func newSwitchShow(e env) *cobra.Command {
-	var ff fleetFlags
+	var ff fleetReadFlags
 	var basePath string
 	var verbose, asJSON bool
 	c := &cobra.Command{
@@ -28,11 +29,7 @@ func newSwitchShow(e env) *cobra.Command {
 		Example:           "  fabric switch show SHA2-BDR02\n  fabric switch show SHA2-BDR02 --json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: switchArg(e),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			fleet, err := ff.load(cmd, nil)
-			if err != nil {
-				return err
-			}
+		RunE: ff.query(e, nil, func(cmd *cobra.Command, args []string, fleet *workflow.Fleet) error {
 			base, err := bootstrap.ReadBaseline(basePath)
 			if err != nil {
 				return err
@@ -42,13 +39,13 @@ func newSwitchShow(e env) *cobra.Command {
 				return exit(ExitError, "%v（可用 Tab 补全交换机名）", err)
 			}
 			if asJSON {
-				return writeJSON(cmd, d)
+				return ncli.WriteCommandResult(cmd, d, fleet.Freshness)
 			}
 			printSwitchDetail(e.stdout, d, verbose)
 			return nil
-		},
+		}),
 	}
-	ff.bind(c, false)
+	ff.bindRead(c, false)
 	c.Flags().StringVar(&basePath, "baseline", "", "基线文件")
 	c.Flags().BoolVarP(&verbose, "verbose", "v", false, "列出全部发现与会话")
 	c.Flags().BoolVar(&asJSON, "json", false, "输出 JSON")

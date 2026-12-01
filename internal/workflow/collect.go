@@ -2,31 +2,18 @@ package workflow
 
 import (
 	"context"
-	"log/slog"
-	"net/netip"
-	"sync"
+	"errors"
+	"path/filepath"
 	"time"
 
-	"github.com/gatework/netops/store"
-
-	"github.com/gatework/fabric/adapter/snapshot"
-	"github.com/gatework/fabric/vendors/nxos"
+	"github.com/gatework/netops/batch"
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/store/snapshot"
 )
 
-// Collector reads every dimension of one switch.
-type Collector interface {
-	Collect(ctx context.Context) (map[string]string, error)
-}
-
-// CollectRequest collects switches into a snapshot directory.
-type CollectRequest struct {
-	Targets  []netip.Addr
-	Dial     func(netip.Addr) Collector
-	Store    *store.Store
-	Parallel int
-	Now      func() time.Time
-	Logger   *slog.Logger
-}
+// Collector reads the original command receipts for one device.
+type Collector func(context.Context, device.Device) (capture.Capture, error)
 
 // CollectResult is one switch's collection outcome.
 type CollectResult struct {
@@ -35,60 +22,31 @@ type CollectResult struct {
 	Error    string `json:"error,omitempty"`
 }
 
-// Collect reads every target concurrently and publishes each switch's
-// receipts in the snapshot layout. A failed switch keeps the outputs read
-// before the failure; its missing dimensions stay not requested.
-func Collect(ctx context.Context, req CollectRequest) []CollectResult {
-	if req.Parallel <= 0 {
-		req.Parallel = 8
-	}
-	if req.Now == nil {
-		req.Now = time.Now
-	}
-	if req.Logger == nil {
-		req.Logger = slog.New(slog.DiscardHandler)
-	}
-	out := make([]CollectResult, len(req.Targets))
-	sem := make(chan struct{}, req.Parallel)
-	var wg sync.WaitGroup
-	for i, addr := range req.Targets {
-		wg.Go(func() {
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				out[i] = CollectResult{Mgmt: addr.String(), Error: code(ctx.Err())}
-				return
+// Collect writes this attempt's receipts to a new batch directory. Each
+// device is published atomically, including any failed or partial responses.
+func Collect(ctx context.Context, targets []device.Device, root string, workers int, fetch Collector) ([]CollectResult, error) {
+	report, err := batch.Run(ctx, targets, batch.Options[int]{Workers: workers, Task: func(ctx context.Context, d device.Device) (int, error) {
+		c, err := fetch(ctx, d)
+		if !c.Empty() {
+			// Publish bytes already received, including the response that was interrupted.
+			persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			if writeErr := snapshot.WriteDir(persist, filepath.Join(root, d.Mgmt.String()), c); writeErr != nil {
+				return 0, errors.Join(err, writeErr)
 			}
-			defer func() { <-sem }()
-			out[i] = collectOne(ctx, req, addr)
-		})
-	}
-	wg.Wait()
-	return out
-}
-
-func collectOne(ctx context.Context, req CollectRequest, addr netip.Addr) CollectResult {
-	res := CollectResult{Mgmt: addr.String()}
-	outs, err := req.Dial(addr).Collect(ctx)
-	if err != nil {
-		res.Error = code(err)
-	}
-	commands := make([]string, 0, len(nxos.Probes()))
-	for _, p := range nxos.Probes() {
-		commands = append(commands, p.Command)
-	}
-	files, encErr := snapshot.Encode(addr.String(), commands, outs, "", req.Now())
-	if encErr != nil {
-		res.Error = encErr.Error()
-		return res
-	}
-	for rel, body := range files {
-		if _, err := req.Store.Write(ctx, rel, body); err != nil {
-			res.Error = code(err)
-			return res
 		}
+		return len(c.Outputs), err
+	}})
+	results := make([]CollectResult, 0, len(report.Results))
+	for _, r := range report.Results {
+		row := CollectResult{Mgmt: r.Device.Mgmt.String(), Commands: r.Value}
+		if r.State != batch.StateSucceeded {
+			row.Error = string(r.State)
+			if len(r.Codes) > 0 {
+				row.Error = string(r.Codes[0])
+			}
+		}
+		results = append(results, row)
 	}
-	res.Commands = len(files) / 2
-	req.Logger.InfoContext(ctx, "switch collected", "mgmt", res.Mgmt, "commands", res.Commands, "error", res.Error)
-	return res
+	return results, err
 }

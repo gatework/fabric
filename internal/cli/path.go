@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/term"
 
 	"github.com/gatework/fabric/internal/workflow"
@@ -16,7 +17,7 @@ import (
 )
 
 func newPath(e env) *cobra.Command {
-	var ff fleetFlags
+	var ff fleetReadFlags
 	var asJSON bool
 	c := &cobra.Command{
 		Use:   "path 源 目的",
@@ -26,16 +27,12 @@ func newPath(e env) *cobra.Command {
 			"路径完整时退出码为 0。",
 		Example: "  fabric path 10.150.93.71 10.150.99.193\n  fabric path e43d.1a1b.d556 10.248.8.10",
 		Args:    cobra.ExactArgs(2),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			fleet, err := ff.load(cmd, nil)
-			if err != nil {
-				return err
-			}
+		RunE: ff.query(e, nil, func(cmd *cobra.Command, args []string, fleet *workflow.Fleet) error {
 			t, err := workflow.Trace(fleet, args[0], args[1])
 			switch {
 			case errors.Is(err, reach.ErrNotFound):
 				if asJSON {
-					if err := writeJSON(cmd, map[string]string{"code": "endpoint_not_found", "source": args[0], "destination": args[1], "detail": err.Error()}); err != nil {
+					if err := ncli.WriteCommandResult(cmd, map[string]string{"code": "endpoint_not_found", "source": args[0], "destination": args[1], "detail": err.Error()}, fleet.Freshness); err != nil {
 						return err
 					}
 					return exit(ExitFindings, "")
@@ -45,7 +42,7 @@ func newPath(e env) *cobra.Command {
 				return err
 			}
 			if asJSON {
-				if err := writeJSON(cmd, t); err != nil {
+				if err := ncli.WriteCommandResult(cmd, t, fleet.Freshness); err != nil {
 					return err
 				}
 			} else {
@@ -55,9 +52,9 @@ func newPath(e env) *cobra.Command {
 				return exit(ExitFindings, "")
 			}
 			return nil
-		},
+		}),
 	}
-	ff.bind(c, false)
+	ff.bindRead(c, false)
 	c.Flags().BoolVar(&asJSON, "json", false, "输出 JSON")
 	return c
 }

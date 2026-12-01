@@ -112,6 +112,14 @@ func TestObserveRoutes(t *testing.T) {
 
 func TestObserveRejectsAndUnknownLines(t *testing.T) {
 	t.Parallel()
+	for _, body := range []string{"", "!Command: show running-config\n!Time: example"} {
+		sw := &device.Switch{}
+		nxos.Observe(t.Context(), sw, device.DimConfig, body)
+		if sw.Config != nil || sw.Has(device.DimConfig) {
+			t.Fatal("empty configuration counted as observed")
+		}
+	}
+
 	sw := &device.Switch{}
 	nxos.Observe(t.Context(), sw, device.DimVPC, "% Invalid command at '^' marker.")
 	if s := sw.Coverage.Status(device.DimVPC); s != evidence.StatusUnsupported {

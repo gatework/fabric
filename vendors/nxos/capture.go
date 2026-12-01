@@ -11,25 +11,45 @@ import (
 // promptLine matches an NX-OS prompt such as "leaf1#" or "leaf1(config)#".
 var promptLine = regexp.MustCompile(`^[\w.:/-]+(\([\w-]+\))?[#>]\s*$`)
 
-// isPrompt reports a closing prompt line; long lines are output, not
-// prompts.
-func isPrompt(line string) bool { return len(line) < 80 && promptLine.MatchString(line) }
-
-// Text returns a command response without echo, closing prompt and
-// trailing blank lines: the text the show parsers read.
+// Text returns the NX-OS parser input from one command receipt.
 func Text(ctx context.Context, o capture.Output) string {
-	lines, err := o.Body(ctx, isPrompt)
-	if err != nil {
+	if ctx.Err() != nil {
 		return ""
 	}
-	var b strings.Builder
-	for i, l := range lines {
-		if i > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(l.Text)
+	return Clean(o.Raw, o.Command, o.Prompt)
+}
+
+// Clean turns a terminal receipt into command output: carriage returns are
+// removed, and so are the echoed command on the first line and the closing
+// prompt on the last.
+//
+// It slices instead of splitting: receipts are megabytes and loaded by
+// the thousand.
+func Clean(raw, command, prompt string) string {
+	text := raw
+	if strings.IndexByte(text, '\x00') >= 0 {
+		text = strings.ReplaceAll(text, "\x00", "")
 	}
-	return strings.TrimRight(b.String(), " \t\n")
+	if strings.IndexByte(text, '\r') >= 0 {
+		text = strings.ReplaceAll(text, "\r", "")
+	}
+	if first, rest, _ := strings.Cut(text, "\n"); strings.TrimSpace(first) == strings.TrimSpace(command) {
+		text = rest
+	}
+	prompt = strings.TrimSpace(strings.ReplaceAll(prompt, "\x00", ""))
+	for {
+		text = strings.TrimRight(text, " \t\n")
+		start := strings.LastIndexByte(text, '\n') + 1
+		last := strings.TrimSpace(text[start:])
+		if last == "" || (prompt != "" && last == prompt) || (len(last) < 80 && promptLine.MatchString(last)) {
+			if last == "" {
+				return ""
+			}
+			text = text[:start]
+			continue
+		}
+		return text
+	}
 }
 
 // Outputs returns the text of every successful output of c, by command.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/gatework/netops/evidence"
 
@@ -12,6 +13,9 @@ import (
 
 // Platform is the net-connector platform name for NX-OS.
 const Platform = "cisco_nxos"
+
+// RunningConfig is the NX-OS command that supplies configuration evidence.
+const RunningConfig = "show running-config"
 
 // ErrUnknownDimension reports a dimension without an NX-OS command.
 var ErrUnknownDimension = errors.New("nxos: unknown dimension")
@@ -26,7 +30,7 @@ type Probe struct {
 // configuration comes first because it decides which features exist.
 func Probes() []Probe {
 	return []Probe{
-		{device.DimConfig, "show running-config"},
+		{device.DimConfig, RunningConfig},
 		{device.DimCDP, "show cdp neighbors detail"},
 		{device.DimNVEPeers, "show nve peers"},
 		{device.DimNVEVNIs, "show nve vni"},
@@ -39,6 +43,14 @@ func Probes() []Probe {
 		{device.DimL2Routes, "show l2route evpn mac all"},
 		{device.DimMACIPs, "show l2route evpn mac-ip all"},
 	}
+}
+
+// EffectiveProbes returns the commands a query needs, in device order.
+// Running configuration supplies identity and determines feature applicability.
+func EffectiveProbes(cfg *device.Config, dims []evidence.Dimension) []Probe {
+	return slices.DeleteFunc(Probes(), func(p Probe) bool {
+		return p.Dimension != device.DimConfig && (dims != nil && !slices.Contains(dims, p.Dimension) || Absent(cfg, p.Dimension))
+	})
 }
 
 // Profile resolves NX-OS commands for dimensions. It satisfies

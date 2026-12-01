@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/term"
 
@@ -25,7 +26,7 @@ type topologyView struct {
 }
 
 func newTopology(e env) *cobra.Command {
-	var ff fleetFlags
+	var ff fleetReadFlags
 	var region string
 	var view topologyView
 	var asJSON bool
@@ -36,11 +37,7 @@ func newTopology(e env) *cobra.Command {
 			"--switch 以一台交换机为根画出全部邻居：fabric 互联、fabric 内其他交换机（如 border 对、vPC peer）、外部设备与管理网。\n" +
 			"每条互联按 端口状态 → CDP 邻居 → 两端配置 → OSPF 邻接 逐层验证；--detail 列出每个故障的两端详情、原因、影响与处置建议，--all 列出全部互联的逐层结果。",
 		Example: "  fabric topology\n  fabric topology --region sha2 --detail\n  fabric topology --switch SHA2-BDR02",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			fleet, err := ff.load(cmd, []evidence.Dimension{device.DimConfig, device.DimCDP, device.DimInterfaces, device.DimOSPF, device.DimBGP, device.DimPortChannels, device.DimVPC})
-			if err != nil {
-				return err
-			}
+		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimCDP, device.DimInterfaces, device.DimOSPF, device.DimBGP, device.DimPortChannels, device.DimVPC}, func(cmd *cobra.Command, _ []string, fleet *workflow.Fleet) error {
 			if view.sw != "" && region == "" {
 				if sw, err := fleet.Switch(view.sw); err == nil {
 					region = sw.Region
@@ -55,7 +52,7 @@ func newTopology(e env) *cobra.Command {
 			}
 			out := e.stdout
 			if asJSON {
-				if err := writeJSON(cmd, audits); err != nil {
+				if err := ncli.WriteCommandResult(cmd, audits, fleet.Freshness); err != nil {
 					return err
 				}
 				out = nil
@@ -64,9 +61,9 @@ func newTopology(e env) *cobra.Command {
 				return exit(ExitFindings, "")
 			}
 			return nil
-		},
+		}),
 	}
-	ff.bind(c, true)
+	ff.bindRead(c, true)
 	c.Flags().StringVar(&region, "region", "", "只看一个区域")
 	c.Flags().StringVar(&view.sw, "switch", "", "以一台交换机为根画出它的全部邻居")
 	c.Flags().BoolVar(&view.detail, "detail", false, "列出每个故障的两端详情、原因、影响与处置建议")

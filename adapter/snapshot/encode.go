@@ -1,13 +1,13 @@
 package snapshot
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"path"
 	"regexp"
 	"time"
+
+	"github.com/gatework/netops/evidence"
 )
 
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9_-]+`)
@@ -31,9 +31,8 @@ func Encode(dir string, commands []string, outputs map[string]string, prompt str
 		}
 		n++
 		base := path.Join(dir, FileName(n, cmd))
-		sum := sha256.Sum256([]byte(text))
 		meta, err := json.MarshalIndent(Sidecar{
-			Command: cmd, Success: true, Bytes: len(text), SHA256: hex.EncodeToString(sum[:]),
+			Command: cmd, Success: true, Bytes: len(text), SHA256: string(evidence.DigestString(text)),
 			PromptBefore: prompt, PromptAfter: prompt, RecordedAt: at.UTC(),
 		}, "", "  ")
 		if err != nil {

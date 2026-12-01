@@ -31,11 +31,7 @@ func newStatus(e env) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "status",
 		Short: "全网健康总览：控制面指标、合规偏差与健康评分（证据不完整显示未知）",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			fleet, readErr := ff.resolve(cmd, e)
-			if fleet == nil {
-				return readErr
-			}
+		RunE: ff.query(e, nil, func(cmd *cobra.Command, _ []string, fleet *workflow.Fleet) error {
 
 			base, err := bootstrap.ReadBaseline(basePath)
 			if err != nil {
@@ -49,13 +45,13 @@ func newStatus(e env) *cobra.Command {
 				if err := ncli.WriteCommandResult(cmd, rep, fleet.Freshness); err != nil {
 					return err
 				}
-				return readErr
+				return nil
 			}
 			printStatus(e, rep, topIssues(findings), verbose)
-			return readErr
-		},
+			return nil
+		}),
 	}
-	ff.bindRead(c)
+	ff.bindRead(c, false)
 	c.Flags().StringVar(&basePath, "baseline", "", "基线文件")
 	c.Flags().StringVar(&region, "region", "", "只看一个区域")
 	c.Flags().BoolVarP(&verbose, "verbose", "v", false, "列出每台交换机")
@@ -131,20 +127,16 @@ func printStatus(e env, rep status.Report, issues map[string]string, verbose boo
 }
 
 func newLocate(e env) *cobra.Command {
-	var ff fleetFlags
+	var ff fleetReadFlags
 	var asJSON bool
 	c := &cobra.Command{
 		Use:   "locate MAC|IP",
 		Short: "终端定位：MAC 或 IP 接在哪台交换机哪个端口，被哪些 VTEP 学到",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			fleet, err := ff.load(cmd, []evidence.Dimension{device.DimConfig, device.DimMACs, device.DimL2Routes, device.DimMACIPs})
-			if err != nil {
-				return err
-			}
+		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimMACs, device.DimL2Routes, device.DimMACIPs}, func(cmd *cobra.Command, args []string, fleet *workflow.Fleet) error {
 			res := workflow.Endpoints(fleet).Lookup(args[0])
 			if asJSON {
-				if err := writeJSON(cmd, res); err != nil {
+				if err := ncli.WriteCommandResult(cmd, res, fleet.Freshness); err != nil {
 					return err
 				}
 			} else {
@@ -154,9 +146,9 @@ func newLocate(e env) *cobra.Command {
 				return exit(ExitFindings, "")
 			}
 			return nil
-		},
+		}),
 	}
-	ff.bind(c, false)
+	ff.bindRead(c, false)
 	c.Flags().BoolVar(&asJSON, "json", false, "输出 JSON")
 	return c
 }
@@ -184,7 +176,7 @@ func printLocate(e env, res endpoint.Result) {
 }
 
 func newCapacity(e env) *cobra.Command {
-	var ff fleetFlags
+	var ff fleetReadFlags
 	var region string
 	var lim capacity.Limits
 	var top int
@@ -192,20 +184,16 @@ func newCapacity(e env) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "capacity",
 		Short: "容量：区域资源池与单机规模（VLAN、端口、MAC 表、NVE 对端、聚合）",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			fleet, err := ff.load(cmd, []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs, device.DimNVEPeers})
-			if err != nil {
-				return err
-			}
+		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs, device.DimNVEPeers}, func(cmd *cobra.Command, _ []string, fleet *workflow.Fleet) error {
 			regions := workflow.Capacity(fleet, region, lim)
 			if asJSON {
-				return writeJSON(cmd, regions)
+				return ncli.WriteCommandResult(cmd, regions, fleet.Freshness)
 			}
 			printCapacity(e, regions, top)
 			return nil
-		},
+		}),
 	}
-	ff.bind(c, false)
+	ff.bindRead(c, false)
 	d := capacity.DefaultLimits()
 	c.Flags().StringVar(&region, "region", "", "只看一个区域")
 	c.Flags().IntVar(&lim.VLANs, "max-vlans", d.VLANs, "单机 VLAN 上限")

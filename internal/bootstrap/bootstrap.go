@@ -1,28 +1,38 @@
 package bootstrap
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"net/netip"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/gatework/expect/record"
+	ncboot "github.com/gatework/net-connector/bootstrap"
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/transport/ssh"
 	"github.com/gatework/net-connector/vendors"
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/authz"
 	nbootstrap "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/credential"
 	ndevice "github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/lease"
 	"github.com/gatework/netops/secret"
 	filelease "github.com/gatework/netops/store/lease"
+	"github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/adapter/netconnector"
 	"github.com/gatework/fabric/baseline"
+	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/workflow"
 	"github.com/gatework/fabric/vendors/nxos"
 )
@@ -151,12 +161,37 @@ func (s SSH) Dialer(c Credentials) (workflow.Dialer, error) {
 }
 
 // Collector returns the collection dialer.
-func (s SSH) Collector(c Credentials) (func(netip.Addr) workflow.Collector, error) {
+func (s SSH) Collector(c Credentials) (workflow.Collector, error) {
 	d, err := s.connector(c)
 	if err != nil {
 		return nil, err
 	}
-	return func(addr netip.Addr) workflow.Collector { return netconnector.New(d, Switch(addr)) }, nil
+	return func(ctx context.Context, target ndevice.Device) (capture.Capture, error) {
+		return netconnector.New(d, target).CollectCapture(ctx)
+	}, nil
+}
+
+// EnvironmentReader binds a query's scoped snapshot store and TTLs. Each
+// device opens at most one session, only if NetOps schedules an online read.
+func EnvironmentReader(ctx context.Context, layout nbootstrap.Env, profile nbootstrap.Environment, inv *ndevice.Inventory, mode cache.Mode, dims []evidence.Dimension) func(context.Context, ndevice.Device) (workflow.Observation, error) {
+	raw := snapshot.NewFleet(profile.CacheDir, inv)
+	open := sync.OnceValues(func() (*connector.Dialer, error) { return ncboot.FromEnvironment(ctx, layout, profile) })
+	policy := cache.Policy{Mode: mode, DefaultTTL: profile.RuntimeTTL,
+		TTL: map[evidence.Dimension]time.Duration{device.DimConfig: profile.ConfigTTL}}
+	return func(ctx context.Context, d ndevice.Device) (workflow.Observation, error) {
+		q := &netconnector.Query{Dialer: open, CacheDir: profile.CacheDir, ConfigTTL: profile.ConfigTTL}
+		obs, err := workflow.ReadObservation(ctx, d, dims, raw, q, policy)
+		closeErr := q.Close(ctx)
+		if closeErr != nil {
+			for _, r := range []*cache.Receipt{obs.Freshness.Receipt, obs.Freshness.Attempt} {
+				if r != nil {
+					r.CloseFailure = failure.Primary(closeErr)
+					r.Failure = cmp.Or(r.Failure, r.CloseFailure)
+				}
+			}
+		}
+		return obs, errors.Join(err, closeErr)
+	}
 }
 
 // connector assembles the net-connector dialer: SSH with the host key

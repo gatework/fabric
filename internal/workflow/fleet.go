@@ -9,16 +9,14 @@ import (
 	"net/netip"
 	"path/filepath"
 	"slices"
-	"time"
 
 	"github.com/gatework/netops/batch"
-	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	nd "github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/ops"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/adapter/snapshot"
@@ -66,6 +64,12 @@ func ConfigOnly() []evidence.Dimension { return []evidence.Dimension{device.DimC
 // model from it; without one, roles are inferred from configuration and
 // regions are the management subnets.
 func LoadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOptions) (*Fleet, error) {
+	return loadSnapshot(ctx, dir, in, opt, nil)
+}
+
+// A diff also needs the original configuration text for ordered, masked line
+// comparison. Return it from the same verified read as the parsed switch.
+func loadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOptions, configs map[string]string) (*Fleet, error) {
 	dirs, err := snapshot.List(dir)
 	if err != nil {
 		return nil, err
@@ -78,38 +82,34 @@ func LoadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 	}
 	keep := commandFilter(opt.Dimensions)
 	type observation struct {
-		sw     *device.Switch
-		oldest time.Time
+		sw        *device.Switch
+		freshness cache.Freshness
+		config    string
+		hasConfig bool
 	}
 	observations, errs := parallel.Map(ctx, opt.Workers, dirs, func(ctx context.Context, d string) (observation, error) {
-		c, err := snapshot.ReadSome(d, keep)
+		c, err := snapshot.ReadCapture(ctx, d, keep)
 		if err != nil {
 			return observation{}, err
 		}
-		var oldest time.Time
-		missingTime := false
-		outs := make(map[string]string, len(c.Outputs))
-		for cmd, o := range c.Outputs {
-			outs[cmd] = o.Text
-			if o.RecordedAt.IsZero() {
-				missingTime = true
-			} else if oldest.IsZero() || o.RecordedAt.Before(oldest) {
-				oldest = o.RecordedAt
-			}
+		outs := nxos.Outputs(ctx, c)
+		o := observation{sw: nxos.Assemble(ctx, device.Identity{Mgmt: c.Host}, outs), freshness: storedFreshness(c)}
+		if configs != nil {
+			o.config, o.hasConfig = outs[nxos.RunningConfig]
 		}
-		if missingTime {
-			oldest = time.Time{}
-		}
-		return observation{nxos.Assemble(ctx, device.Identity{Mgmt: c.Mgmt}, outs), oldest}, nil
+		return o, nil
 	})
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
 	f := &Fleet{Intent: in, Switches: make([]*device.Switch, 0, len(observations))}
-	stamps := make(map[netip.Addr]time.Time, len(observations))
+	receipts := make(map[netip.Addr]cache.Freshness, len(observations))
 	for _, o := range observations {
 		f.Switches = append(f.Switches, o.sw)
-		stamps[o.sw.Mgmt] = o.oldest
+		receipts[o.sw.Mgmt] = o.freshness
+		if o.hasConfig {
+			configs[o.sw.Key()] = o.config
+		}
 	}
 	f.identify(opt.SubnetBits)
 	if opt.Selector != nil {
@@ -123,35 +123,43 @@ func LoadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 	}
 	for _, sw := range f.Switches {
 		id, _ := snapshotIdentity(sw)
-		f.Freshness = append(f.Freshness, cache.Freshness{Device: id, Oldest: stamps[sw.Mgmt]})
+		meta := receipts[sw.Mgmt]
+		meta.Device, meta.Receipt.Device = id, id
+		f.Freshness = append(f.Freshness, meta)
 	}
 	return f, nil
 }
 
-// Observation carries the capture chosen for a single device query.
-type Observation struct {
-	Capture   capture.Capture
-	Refreshed bool
+// A fixed export describes the commands actually recorded, including failures.
+// Commands missing from a backup have no historical attempt or receipt.
+func storedFreshness(c capture.Capture) cache.Freshness {
+	probes := slices.DeleteFunc(nxos.Probes(), func(p nxos.Probe) bool {
+		_, ok := c.Output(p.Command)
+		return !ok
+	})
+	table, dims := probeTable(probes)
+	r := ops.Receipt(nd.Device{Mgmt: c.Host}, table, dims, c, cache.SourceStored, nil)
+	r.Stored = !c.Empty()
+	return cache.Freshness{Receipt: &r, Oldest: oldestAnswer(c)}
 }
 
-// LiveFleet assembles only successfully answered commands from this collection.
+// LiveFleet assembles the evidence selected by the environment query for each device.
 func LiveFleet(ctx context.Context, in *fabric.Intent, bits int, rows []batch.Result[Observation]) *Fleet {
 	f := &Fleet{Intent: in}
 	for _, row := range rows {
-		c := row.Value.Capture
-		meta := cache.Freshness{Device: row.Device, Refreshed: row.Value.Refreshed, Failure: failure.Primary(row.Err)}
-		outs := make(map[string]string, len(c.Outputs))
-		for _, o := range c.Outputs {
-			if !o.OK() {
-				continue
-			}
-			outs[o.Command] = snapshot.Clean(o.Raw, o.Command, o.Prompt)
-			if meta.Oldest.IsZero() || o.RecordedAt.Before(meta.Oldest) {
-				meta.Oldest = o.RecordedAt
-			}
+		o := row.Value
+		meta := o.Freshness
+		meta.Device = row.Device
+		if row.Err != nil {
+			meta.Failure = failure.Primary(row.Err)
+			meta.Refreshed = false
 		}
+		outs := nxos.Outputs(ctx, o.Capture)
 		if len(outs) > 0 {
-			f.Switches = append(f.Switches, nxos.Assemble(ctx, device.Identity{Mgmt: row.Device.Mgmt, Name: row.Device.Name}, outs))
+			sw := nxos.Assemble(ctx, device.Identity{Mgmt: row.Device.Mgmt, Name: row.Device.Name}, outs)
+			if sw.Configured() {
+				f.Switches = append(f.Switches, sw)
+			}
 		}
 		f.Freshness = append(f.Freshness, meta)
 	}
@@ -171,12 +179,9 @@ func snapshotIdentity(sw *device.Switch) (nd.Device, string) {
 
 // commandFilter accepts the commands of the requested dimensions.
 func commandFilter(dims []evidence.Dimension) func(string) bool {
-	if dims == nil {
-		return nil
-	}
 	want := map[string]bool{}
 	for _, p := range nxos.Probes() {
-		if slices.Contains(dims, p.Dimension) {
+		if dims == nil || slices.Contains(dims, p.Dimension) {
 			want[p.Command] = true
 		}
 	}
@@ -256,32 +261,4 @@ func (f *Fleet) locate(mgmt netip.Addr) (*fabric.Region, *fabric.Switch, bool) {
 		}
 	}
 	return nil, nil, false
-}
-
-// Reusable checks every applicable probe against the configuration and runtime TTLs.
-func Reusable(ctx context.Context, c capture.Capture, p nboot.Environment) bool {
-	config, ok := c.Answer("show running-config")
-	if !ok {
-		return false
-	}
-	cfg, err := nxos.ParseConfig(ctx, snapshot.Clean(config.Raw, config.Command, config.Prompt))
-	if err != nil {
-		return false
-	}
-	now := time.Now()
-	for _, probe := range nxos.Probes() {
-		if nxos.Absent(cfg, probe.Dimension) {
-			continue
-		}
-		o, ok := c.Answer(probe.Command)
-		ttl := p.RuntimeTTL
-		if probe.Dimension == device.DimConfig {
-			ttl = p.ConfigTTL
-		}
-		age := now.Sub(o.RecordedAt)
-		if !ok || age < 0 || age > ttl {
-			return false
-		}
-	}
-	return true
 }

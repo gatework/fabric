@@ -1,0 +1,177 @@
+package workflow
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"time"
+
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
+	nd "github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/ops"
+
+	"github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/vendors/nxos"
+)
+
+// Observation carries only the evidence chosen for the requested dimensions.
+type Observation struct {
+	Capture   capture.Capture
+	Freshness cache.Freshness
+}
+
+// ReadObservation lets NetOps select the configuration first. Its answer
+// determines which of the requested runtime dimensions apply to this switch.
+func ReadObservation(ctx context.Context, d nd.Device, dims []evidence.Dimension, raw ops.Snapshots, dial ops.Dialer, policy cache.Policy) (Observation, error) {
+	req := ops.RefreshRequest{Devices: []nd.Device{d}, Snapshots: raw, Dialer: dial, Policy: policy}
+	probes := nxos.Probes()[:1]
+	config := probes[0]
+	var o Observation
+	err := o.read(ctx, req, probes)
+	answer, ok := o.Capture.Answer(config.Command)
+	if !ok {
+		return o, err
+	}
+	sw := &device.Switch{}
+	nxos.Observe(ctx, sw, config.Dimension, nxos.Text(ctx, answer))
+	if sw.Config == nil {
+		return o, errors.Join(err, failure.New(failure.CodeIncomplete, "fabric: configuration"))
+	}
+	runtime := nxos.EffectiveProbes(sw.Config, dims)[1:]
+	if len(runtime) != 0 {
+		err = errors.Join(err, o.read(ctx, req, runtime))
+	}
+	return o, err
+}
+
+// read appends one phase's chosen command answers and the shared receipt.
+// In offline mode NetOps can return the whole stored capture.
+func (o *Observation) read(ctx context.Context, req ops.RefreshRequest, probes []nxos.Probe) error {
+	req.Probes, req.Dimensions = probeTable(probes)
+	req.Eligible = func(ctx context.Context, _ nd.Device, c capture.Capture) (map[evidence.Dimension]bool, error) {
+		sw := &device.Switch{}
+		eligible := make(map[evidence.Dimension]bool, len(probes))
+		for _, p := range probes {
+			if answer, ok := c.Answer(p.Command); ok {
+				nxos.Observe(ctx, sw, p.Dimension, nxos.Text(ctx, answer))
+				eligible[p.Dimension] = sw.Has(p.Dimension)
+			}
+		}
+		return eligible, ctx.Err()
+	}
+	result, err := ops.Refresh(ctx, req)
+	if len(result.Freshness) == 0 {
+		return errors.Join(err, failure.New(failure.CodeIncomplete, "fabric: no device result"))
+	}
+	meta := result.Freshness[0]
+	var chosen capture.Capture
+	if len(result.Captures) != 0 {
+		chosen = result.Captures[0]
+	}
+	o.Capture.Host = req.Devices[0].Mgmt
+	if chosen.Prompt != "" {
+		o.Capture.Prompt = chosen.Prompt
+	}
+	for _, p := range probes {
+		if answer, ok := chosen.Output(p.Command); ok {
+			o.Capture.Outputs = append(o.Capture.Outputs, answer)
+			if !answer.OK() && err == nil && meta.Failure == "" {
+				err = failure.New(answer.Failure, "fabric: "+p.Command)
+			}
+			continue
+		}
+		if err == nil && meta.Failure == "" {
+			err = failure.New(failure.CodeIncomplete, "fabric: missing "+p.Command)
+		}
+	}
+	if meta.Failure != "" && (req.Policy.Mode != cache.ModeAuto || !completeFallback(meta)) {
+		err = errors.Join(failure.New(meta.Failure, "fabric: query"), err)
+	}
+	o.addFreshness(meta)
+	o.Freshness.Oldest = oldestAnswer(o.Capture)
+	return err
+}
+
+// NetOps has already selected and verified these answers. A failed auto
+// refresh is advisory only when every requested dimension still has an
+// answer and the receipt identifies the historical evidence it used.
+func completeFallback(f cache.Freshness) bool {
+	r := f.Receipt
+	if r == nil || r.StorageFailure != "" || f.Failure == failure.CodeStorage || f.Failure == failure.CodeInvalid || f.Failure == failure.CodeCancelled {
+		return false
+	}
+	var fallback bool
+	for _, dim := range r.Dimensions {
+		if !dim.Status.Complete() {
+			return false
+		}
+		for _, cmd := range dim.Commands {
+			fallback = fallback || cmd.Source == cache.SourceFallback
+		}
+	}
+	return fallback
+}
+
+func (o *Observation) addFreshness(next cache.Freshness) {
+	f := &o.Freshness
+	f.Device = next.Device
+	f.Stale = append(f.Stale, next.Stale...)
+	f.Skipped = cmp.Or(next.Skipped, f.Skipped)
+	f.Failure = cmp.Or(f.Failure, next.Failure)
+	f.Refreshed = f.Failure == "" && (f.Refreshed || next.Refreshed)
+	f.Receipt = combineReceipts(f.Receipt, next.Receipt)
+	f.Attempt = combineReceipts(f.Attempt, next.Attempt)
+}
+
+// Each accumulator owns its dimensions and command slices, even when NetOps
+// uses identical evidence for the selected and attempted live commands.
+func combineReceipts(first, next *cache.Receipt) *cache.Receipt {
+	if next == nil {
+		return first
+	}
+	owned := next.Clone()
+	if first == nil {
+		return &owned
+	}
+	first.Dimensions = append(first.Dimensions, owned.Dimensions...)
+	first.Stored = first.Stored && next.Stored
+	first.Failure = cmp.Or(first.Failure, next.Failure)
+	first.CloseFailure = cmp.Or(first.CloseFailure, next.CloseFailure)
+	first.StorageFailure = cmp.Or(first.StorageFailure, next.StorageFailure)
+	for _, origin := range []cache.Source{cache.SourceCollected, cache.SourceFallback, cache.SourceReused, cache.SourceStored} {
+		if first.Source == origin || next.Source == origin {
+			first.Source = origin
+			break
+		}
+	}
+	return first
+}
+
+func probeTable(probes []nxos.Probe) (ops.ProbeTable, []evidence.Dimension) {
+	table := make(ops.ProbeTable, len(probes))
+	dims := make([]evidence.Dimension, 0, len(probes))
+	for _, p := range probes {
+		table[p.Dimension] = p.Command
+		dims = append(dims, p.Dimension)
+	}
+	return table, dims
+}
+
+func oldestAnswer(c capture.Capture) time.Time {
+	var at time.Time
+	for _, o := range c.Outputs {
+		if !o.OK() {
+			continue
+		}
+		if o.RecordedAt.IsZero() {
+			return time.Time{}
+		}
+		if at.IsZero() || o.RecordedAt.Before(at) {
+			at = o.RecordedAt
+		}
+	}
+	return at
+}
