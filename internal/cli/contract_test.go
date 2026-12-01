@@ -236,6 +236,32 @@ func TestEnvironmentCacheFeedsOfflineHealth(t *testing.T) {
 			t.Fatalf("environment evidence %d: %s %s", code, out, stderr.String())
 		}
 	}
+	code, out := call("diff", "--from", src, "--environment", "lab", "--select", "198.51.100.11", "--json")
+	var doc struct {
+		Result struct {
+			To       string
+			Switches []struct {
+				ConfigKnown    bool `json:"config_known"`
+				Added, Removed int
+			}
+		}
+	}
+	if code != ExitIncomplete || json.Unmarshal([]byte(out), &doc) != nil || doc.Result.To != "lab" || len(doc.Result.Switches) != 1 || !doc.Result.Switches[0].ConfigKnown || doc.Result.Switches[0].Added+doc.Result.Switches[0].Removed != 0 {
+		t.Fatalf("identical saved environment configuration: %d %s %s", code, out, &stderr)
+	}
+	path := filepath.Join(src, "198.51.100.11", "03-show-running-config.output")
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, bytes.Replace(body, []byte("hostname DC1-LEF01"), []byte("hostname DC1-LEF99"), 1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, out = call("diff", "--from", src, "--environment", "lab", "--select", "198.51.100.11", "--json")
+	if code != ExitIncomplete || json.Unmarshal([]byte(out), &doc) != nil || len(doc.Result.Switches) != 1 || !doc.Result.Switches[0].ConfigKnown || doc.Result.Switches[0].Added+doc.Result.Switches[0].Removed == 0 {
+		t.Fatalf("changed saved environment configuration: %d %s %s", code, out, &stderr)
+	}
+
 }
 
 func TestInterruptedExportKeepsPreviousFile(t *testing.T) {

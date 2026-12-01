@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/gatework/netops/config"
@@ -14,10 +13,8 @@ import (
 	"github.com/gatework/netops/parse"
 
 	"github.com/gatework/fabric"
-	"github.com/gatework/fabric/adapter/snapshot"
 	"github.com/gatework/fabric/delta"
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/internal/parallel"
 )
 
 // DiffRequest compares two snapshot directories.
@@ -34,24 +31,16 @@ type DiffRequest struct {
 // Diff reports what changed between two collections: configuration
 // block by block, masked, and the operational state both observed.
 func Diff(ctx context.Context, req DiffRequest) (delta.Report, error) {
-	before, err := LoadSnapshot(ctx, req.From, req.Intent, LoadOptions{SubnetBits: req.SubnetBits, Selector: req.Selector})
+	before, err := LoadSnapshot(ctx, req.From, req.Intent, LoadOptions{SubnetBits: req.SubnetBits, Selector: req.Selector, KeepRunningConfigs: true})
 	if err != nil {
 		return delta.Report{}, fmt.Errorf("workflow: %s: %w", req.From, err)
 	}
 	after := req.Current
 	if after == nil {
-		after, err = LoadSnapshot(ctx, req.To, req.Intent, LoadOptions{SubnetBits: req.SubnetBits, Selector: req.Selector})
+		after, err = LoadSnapshot(ctx, req.To, req.Intent, LoadOptions{SubnetBits: req.SubnetBits, Selector: req.Selector, KeepRunningConfigs: true})
 		if err != nil {
 			return delta.Report{}, fmt.Errorf("workflow: %s: %w", req.To, err)
 		}
-	}
-	textA, err := runningConfigs(ctx, before)
-	if err != nil {
-		return delta.Report{}, err
-	}
-	textB, err := runningConfigs(ctx, after)
-	if err != nil {
-		return delta.Report{}, err
 	}
 	byKey := map[string]*delta.Pair{}
 	var order []string
@@ -82,8 +71,8 @@ func Diff(ctx context.Context, req DiffRequest) (delta.Report, error) {
 		if req.Switch != "" && p.Name != req.Switch {
 			continue
 		}
-		a, okA := textA[k]
-		b, okB := textB[k]
+		a, okA := before.runningConfigs[k]
+		b, okB := after.runningConfigs[k]
 		if okA && okB && p.Before != nil && p.After != nil {
 			changes, err := configDiff(ctx, a, b)
 			if err != nil {
@@ -96,35 +85,11 @@ func Diff(ctx context.Context, req DiffRequest) (delta.Report, error) {
 	if req.Switch != "" && len(pairs) == 0 {
 		return delta.Report{}, fmt.Errorf("workflow: %w: %s", ErrUnknownSwitch, req.Switch)
 	}
-	return delta.Compare(filepath.Base(req.From), filepath.Base(req.To), pairs), nil
+	return delta.Compare(filepath.Base(before.Batch.Path), filepath.Base(after.Batch.Path), pairs), nil
 }
 
 // ErrUnknownSwitch reports a switch neither collection has.
 var ErrUnknownSwitch = errors.New("unknown switch")
-
-// runningConfigs reads running configurations only for switches selected in this fleet.
-func runningConfigs(ctx context.Context, fleet *Fleet) (map[string]string, error) {
-	dirs, err := fleet.Batch.Directories()
-	if err != nil {
-		return nil, err
-	}
-	selected := fleet.ByKey()
-	dirs = slices.DeleteFunc(dirs, func(dir string) bool { return selected[filepath.Base(dir)] == nil })
-	keep := func(cmd string) bool { return cmd == "show running-config" }
-	caps, errs := parallel.Map(ctx, 0, dirs, func(ctx context.Context, d string) (snapshot.Capture, error) {
-		return snapshot.ReadSome(ctx, d, keep)
-	})
-	if err := errors.Join(errs...); err != nil {
-		return nil, err
-	}
-	out := map[string]string{}
-	for _, c := range caps {
-		if o, ok := c.Outputs["show running-config"]; ok {
-			out[c.Mgmt.String()] = o.Text
-		}
-	}
-	return out, nil
-}
 
 // configDiff compares two running configurations block by block. ACL
 // and route-map entries are order-sensitive; every line is masked.

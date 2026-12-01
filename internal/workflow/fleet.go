@@ -29,10 +29,12 @@ const Unassigned = "unassigned"
 
 // Fleet is every observed switch with the intent that names them.
 type Fleet struct {
-	identity map[netip.Addr]switchIdentity
-	Batch    *snapshot.Batch
-	Intent   *fabric.Intent
-	Switches []*device.Switch
+	// runningConfigs holds the exact command bodies used for this comparison.
+	runningConfigs map[string]string
+	identity       map[netip.Addr]switchIdentity
+	Batch          *snapshot.Batch
+	Intent         *fabric.Intent
+	Switches       []*device.Switch
 
 	ReadErrors      map[netip.Addr]string    // stable, payload-free diagnostics for unreadable device receipts
 	Observed        map[netip.Addr]time.Time // oldest known command time used per device
@@ -41,7 +43,9 @@ type Fleet struct {
 
 // LoadOptions tune LoadSnapshot.
 type LoadOptions struct {
-	Selector ndevice.Selector
+	// KeepRunningConfigs preserves command bodies for structural configuration diffs.
+	KeepRunningConfigs bool
+	Selector           ndevice.Selector
 	// SubnetBits groups switches into regions by management prefix when
 	// there is no intent.
 	SubnetBits int
@@ -126,7 +130,7 @@ func loadFleet(ctx context.Context, in *fabric.Intent, opt LoadOptions, b *snaps
 		if err != nil {
 			return switchObservation{}, err
 		}
-		return assembleObservedSwitch(ctx, c), nil
+		return assembleObservedSwitch(ctx, c, opt.KeepRunningConfigs), nil
 	})
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -137,6 +141,9 @@ func loadFleet(ctx context.Context, in *fabric.Intent, opt LoadOptions, b *snaps
 		}
 	}
 	f := &Fleet{identity: identities, Batch: b, Intent: in, Observed: make(map[netip.Addr]time.Time, len(switches)), ReadErrors: make(map[netip.Addr]string)}
+	if opt.KeepRunningConfigs {
+		f.runningConfigs = make(map[string]string, len(switches))
+	}
 	for i, o := range switches {
 		if readErr := errs[i]; readErr != nil {
 			addr, err := netip.ParseAddr(filepath.Base(dirs[i]))
@@ -157,6 +164,9 @@ func loadFleet(ctx context.Context, in *fabric.Intent, opt LoadOptions, b *snaps
 		identities[o.sw.Mgmt] = id
 		f.Switches = append(f.Switches, o.sw)
 		f.Observed[o.sw.Mgmt] = o.at
+		if o.config != nil {
+			f.runningConfigs[o.sw.Key()] = *o.config
+		}
 	}
 	attempts := b.Devices
 	if len(omitted) > 0 {
@@ -215,11 +225,12 @@ func switchIdentities(in *fabric.Intent, b *snapshot.Batch) map[netip.Addr]switc
 }
 
 type switchObservation struct {
-	sw *device.Switch
-	at time.Time
+	config *string
+	sw     *device.Switch
+	at     time.Time
 }
 
-func assembleObservedSwitch(ctx context.Context, c snapshot.Capture) switchObservation {
+func assembleObservedSwitch(ctx context.Context, c snapshot.Capture, keepRunningConfig bool) switchObservation {
 	var oldest time.Time
 	unknownTime := false
 	outs := make(map[string]string, len(c.Outputs))
@@ -240,7 +251,11 @@ func assembleObservedSwitch(ctx context.Context, c snapshot.Capture) switchObser
 	if unknownTime {
 		oldest = time.Time{}
 	}
-	return switchObservation{sw, oldest}
+	observed := switchObservation{sw: sw, at: oldest}
+	if body, ok := outs["show running-config"]; keepRunningConfig && ok {
+		observed.config = &body
+	}
+	return observed
 }
 
 // commandFilter accepts the commands of the requested dimensions.

@@ -236,8 +236,9 @@ func newCollect(e env) *cobra.Command {
 }
 
 type fleetFlags struct {
-	snapshot, intent string
-	bits             int
+	keepRunningConfigs bool
+	snapshot, intent   string
+	bits               int
 
 	collection  *collectedBatch
 	environment string
@@ -341,7 +342,7 @@ func (f *fleetFlags) load(cmd *cobra.Command, dims []evidence.Dimension) (*workf
 	if err != nil {
 		return nil, err
 	}
-	opt := workflow.LoadOptions{Selector: sel, SubnetBits: f.bits, Dimensions: dims, AllowPartial: observationOf(cmd) != nil || cmd.CommandPath() == "fabric collection status"}
+	opt := workflow.LoadOptions{KeepRunningConfigs: f.keepRunningConfigs, Selector: sel, SubnetBits: f.bits, Dimensions: dims, AllowPartial: observationOf(cmd) != nil || cmd.CommandPath() == "fabric collection status"}
 	var fleet *workflow.Fleet
 	path := f.snapshot
 	if f.environment != "" {

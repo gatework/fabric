@@ -17,7 +17,7 @@ import (
 )
 
 func newDiff(e env) *cobra.Command {
-	var ff fleetFlags
+	ff := fleetFlags{keepRunningConfigs: true}
 	var from, only string
 	var verbose, asJSON bool
 	c := &cobra.Command{

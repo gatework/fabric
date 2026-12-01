@@ -66,6 +66,8 @@ func Run(ctx context.Context, args []string) int {
 }
 
 func run(ctx context.Context, args []string, e env) int {
+	stdout := ncli.CheckedWriter(e.stdout)
+	e.stdout = stdout
 	var path, envFile string
 	var disabled bool
 	e.credentials = func(ctx context.Context) (bootstrap.Credentials, error) {
@@ -101,15 +103,19 @@ func run(ctx context.Context, args []string, e env) int {
 	root.SetOut(e.stdout)
 	root.SetErr(e.stderr)
 	err := root.ExecuteContext(ctx)
-	if err == nil {
-		return ExitOK
-	}
 	if xe, ok := errors.AsType[*exitError](err); ok && xe.code == ExitSignal {
 		return ExitSignal
 	}
 	if ctx.Err() != nil {
 		_, _ = fmt.Fprintln(e.stderr, "已中断")
 		return ExitSignal
+	}
+	if stdout.Err() != nil {
+		fmt.Fprintln(e.stderr, "写入标准输出失败：", stdout.Err())
+		return ExitIncomplete
+	}
+	if err == nil {
+		return ExitOK
 	}
 	if xe, ok := errors.AsType[*exitError](err); ok {
 		if xe.msg != "" {

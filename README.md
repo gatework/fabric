@@ -80,6 +80,8 @@ fabric deploy apply --plan plans/<计划目录> --confirm <计划ID>
 
 用 `fabric snapshot import <目录>` 导入 NX-OS 配置备份或逐设备的运行态快照。对于命令快照，导入会核验文件字节数与摘要，并保留每条命令的原始时间和失败回执。它使用公共备份清单与文件校验器，将原始观测时间写入快照。最新导入批次可用 `fabric check` 检查。查看指定历史批次可用 `fabric check --snapshot <批次目录>`。配置备份仅能提供配置维度的证据。
 
+`fabric diff --from <旧快照> --environment lab` 用该环境中已保存的配置与旧快照逐设备比较，`--select` 和 `--exclude` 同时限定两侧的范围。
+
 意图示例见 [testdata/intent.yaml](testdata/intent.yaml)，整体设计见 [docs/design.md](docs/design.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
 
 ## 退出码
