@@ -12,6 +12,7 @@ import (
 	ncboot "github.com/gatework/net-connector/bootstrap"
 	"github.com/gatework/netops/batch"
 	nboot "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/cli/cachecmd"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/snapshot"
@@ -20,6 +21,33 @@ import (
 	"github.com/gatework/fabric/internal/workflow"
 	"github.com/gatework/fabric/vendors/nxos"
 )
+
+func newCache(e env) *cobra.Command {
+	env := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
+	parent := cachecmd.Command(func(cmd *cobra.Command) (cachecmd.Scope, error) {
+		name, _ := cmd.Flags().GetString("environment")
+		explicit := ""
+		if cmd.Flags().Changed("environment") {
+			explicit = name
+		}
+		profile, err := env.ReadEnvironment(cmd.Context(), explicit, name)
+		if err != nil {
+			return cachecmd.Scope{}, err
+		}
+		if profile == nil {
+			return cachecmd.Scope{}, fmt.Errorf("请使用 --environment 指定设备环境")
+		}
+		exprs, _ := cmd.Flags().GetStringArray("select")
+		sel, err := device.ParseSelector(exprs...)
+		if err != nil {
+			return cachecmd.Scope{}, err
+		}
+		return cachecmd.Open(cmd.Context(), *profile, sel, func(d device.Device) bool { return d.Platform == nxos.Platform })
+	})
+	parent.PersistentFlags().String("environment", "", "设备清单与缓存所属环境")
+	parent.PersistentFlags().StringArray("select", nil, "设备选择器，可重复")
+	return parent
+}
 
 func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Environment, selectors []string, output string, workers int) error {
 	sel, err := device.ParseSelector(selectors...)

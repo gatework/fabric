@@ -134,7 +134,7 @@ func newRoot(e env) *cobra.Command {
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
 	root.AddCommand(settings.Command(nbootstrap.Env{App: "fabric", Environ: e.environ, Home: e.home}, settings.Schema[bootstrap.Config]))
 	root.AddCommand(
-		newParse(e), newCollect(e), newSnapshot(e), newCheck(e), newBackup(e), newBaseline(e),
+		newParse(e), newCollect(e), newCache(e), newSnapshot(e), newCheck(e), newBackup(e), newBaseline(e),
 		newAdopt(e), newPlan(e), newDeploy(e), newRollback(e),
 		newNetwork(e), newTenant(e), newSwitch(e), newPort(e),
 		newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e), newReport(e),

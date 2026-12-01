@@ -76,6 +76,8 @@ func (c Config) Defaults() (shared map[string]string, byCommand map[string]map[s
 	byCommand = map[string]map[string]string{
 		"fabric backup":          {"snapshot": c.BackupSnapshot},
 		"fabric snapshot import": {"output": c.Snapshots},
+		"fabric cache import":    {"environment": c.Network},
+		"fabric cache status":    {"environment": c.Network},
 		"fabric collect":         {"output": c.Snapshots, "environment": c.Network},
 		"fabric plan":            {"output": c.Plans},
 		"fabric deploy":          {"journal": c.Journal},
