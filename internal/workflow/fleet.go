@@ -11,8 +11,10 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gatework/netops/cache"
 	ndevice "github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
+	shared "github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/adapter/snapshot"
@@ -74,8 +76,37 @@ func LoadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 	if err != nil {
 		return nil, err
 	}
+	return loadFleet(ctx, in, opt, b, dirs, snapshot.ReadSome)
+}
+
+// LoadSavedFleet evaluates the named environment without acquiring or publishing observations.
+func LoadSavedFleet(ctx context.Context, in *fabric.Intent, opt LoadOptions, path string, targets []ndevice.Device, raw *shared.Fleet) (*Fleet, error) {
+	b := &snapshot.Batch{Path: path}
+	dirs := make([]string, 0, len(targets))
+	for _, d := range targets {
+		dir := d.Mgmt.String()
+		dirs = append(dirs, dir)
+		b.Devices = append(b.Devices, snapshot.DeviceReceipt{Mgmt: dir, Receipt: cache.Receipt{Device: d}})
+	}
+	return loadFleet(ctx, in, opt, b, dirs, func(ctx context.Context, dir string, keep func(string) bool) (snapshot.Capture, error) {
+		addr, err := netip.ParseAddr(dir)
+		if err != nil {
+			return snapshot.Capture{}, err
+		}
+		c, ok, err := raw.Load(ctx, addr)
+		if err != nil {
+			return snapshot.Capture{}, err
+		}
+		if !ok || c.Empty() {
+			return snapshot.Capture{}, fmt.Errorf("missing saved evidence for %s", addr)
+		}
+		return snapshot.FromCapture(ctx, c, keep)
+	})
+}
+
+func loadFleet(ctx context.Context, in *fabric.Intent, opt LoadOptions, b *snapshot.Batch, dirs []string, read func(context.Context, string, func(string) bool) (snapshot.Capture, error)) (*Fleet, error) {
 	identities := switchIdentities(in, b)
-	var omitted []netip.Addr
+	omitted := make(map[netip.Addr]bool)
 	dirs = slices.DeleteFunc(dirs, func(dir string) bool {
 		addr, err := netip.ParseAddr(filepath.Base(dir))
 		if err != nil {
@@ -86,12 +117,16 @@ func LoadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 		if opt.Selector.MayMatchKnown(id.device, id.receiptName) {
 			return false
 		}
-		omitted = append(omitted, addr)
+		omitted[addr] = true
 		return true
 	})
 	keep := commandFilter(opt.Dimensions)
 	switches, errs := parallel.Map(ctx, opt.Workers, dirs, func(ctx context.Context, d string) (switchObservation, error) {
-		return readObservedSwitch(ctx, d, keep)
+		c, err := read(ctx, d, keep)
+		if err != nil {
+			return switchObservation{}, err
+		}
+		return assembleObservedSwitch(ctx, c), nil
 	})
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -123,11 +158,18 @@ func LoadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 		f.Switches = append(f.Switches, o.sw)
 		f.Observed[o.sw.Mgmt] = o.at
 	}
-	if err := f.RecordCollectionFailures(b.Devices, opt.SubnetBits); err != nil {
+	attempts := b.Devices
+	if len(omitted) > 0 {
+		attempts = slices.DeleteFunc(slices.Clone(attempts), func(r snapshot.DeviceReceipt) bool {
+			addr, _ := netip.ParseAddr(r.Mgmt)
+			return omitted[addr]
+		})
+	}
+	if err := f.RecordCollectionFailures(attempts, opt.SubnetBits); err != nil {
 		return nil, err
 	}
 	f.Select(opt.Selector)
-	for _, addr := range omitted {
+	for addr := range omitted {
 		f.incompletePeers[f.regionFor(addr, opt.SubnetBits)] = true
 	}
 	return f, nil
@@ -177,11 +219,7 @@ type switchObservation struct {
 	at time.Time
 }
 
-func readObservedSwitch(ctx context.Context, d string, keep func(string) bool) (switchObservation, error) {
-	c, err := snapshot.ReadSome(ctx, d, keep)
-	if err != nil {
-		return switchObservation{}, err
-	}
+func assembleObservedSwitch(ctx context.Context, c snapshot.Capture) switchObservation {
 	var oldest time.Time
 	unknownTime := false
 	outs := make(map[string]string, len(c.Outputs))
@@ -202,7 +240,7 @@ func readObservedSwitch(ctx context.Context, d string, keep func(string) bool) (
 	if unknownTime {
 		oldest = time.Time{}
 	}
-	return switchObservation{sw, oldest}, nil
+	return switchObservation{sw, oldest}
 }
 
 // commandFilter accepts the commands of the requested dimensions.

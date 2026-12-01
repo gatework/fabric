@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -26,7 +28,7 @@ func TestAcquisitionVocabularyAndScope(t *testing.T) {
 			t.Errorf("%s acquisition flags", name)
 		}
 	}
-	for _, legacy := range []string{"--online", "--refresh", "--offline", "--live", "--workers"} {
+	for _, legacy := range []string{"--online", "--refresh", "--workers"} {
 		code, _, msg := runCLI(t, "health", legacy)
 		if code != ExitError || !strings.Contains(msg, "--") {
 			t.Errorf("%s: %d %s", legacy, code, msg)
@@ -167,5 +169,64 @@ func TestThresholdIsExplicitAndIncompleteTakesPriority(t *testing.T) {
 	}
 	if code, _, _ := runCLI(t, append(args, "--fail-on", "medium")...); code != ExitIncomplete {
 		t.Fatalf("partial result exited %d", code)
+	}
+}
+
+func TestEnvironmentCacheFeedsOfflineHealth(t *testing.T) {
+	home := t.TempDir()
+	cfg := filepath.Join(home, ".gatework", "environments")
+	if err := os.MkdirAll(cfg, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"lab.yml":     "inventory: devices.yml\nenv_file: absent.env\n",
+		"devices.yml": "devices:\n  - {id: leaf1, name: leaf1, platform: cisco_nxos, mgmt: 198.51.100.11}\n",
+	} {
+		if err := os.WriteFile(filepath.Join(cfg, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	e := testEnv(&stdout, &stderr)
+	e.home = home
+	call := func(args ...string) (int, string) {
+		stdout.Reset()
+		stderr.Reset()
+		code := run(t.Context(), args, e)
+		return code, stdout.String()
+	}
+	src := snapshotDir(t)
+	if code, out := call("cache", "import", src, "--environment", "lab", "--json"); code != ExitOK {
+		t.Fatalf("import %d: %s %s", code, out, stderr.String())
+	}
+	for _, args := range [][]string{nil, {"--offline"}} {
+		code, out := call(append([]string{"health", "--environment", "lab", "--select", "198.51.100.11", "--format", "json"}, args...)...)
+		var doc struct {
+			Schema    string
+			Result    json.RawMessage
+			Freshness struct{ Path, Source string }
+		}
+		if code == ExitError || json.Unmarshal([]byte(out), &doc) != nil || doc.Schema != "fabric.health.v1" || doc.Freshness.Source != "stored" || doc.Freshness.Path == "" || !strings.Contains(string(doc.Result), "leaf1") || strings.Contains(string(doc.Result), "DC1-LEF02") {
+			t.Fatalf("environment evidence %d: %s %s", code, out, stderr.String())
+		}
+	}
+}
+
+func TestInterruptedExportKeepsPreviousFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "intent.yaml")
+	original := []byte("fabric: previous\n")
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cmd := &cobra.Command{}
+	cmd.SetContext(ctx)
+	if err := writeOutput(cmd, path, []byte("replacement")); err == nil {
+		t.Fatal("interrupted export succeeded")
+	}
+	current, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(current, original) {
+		t.Fatalf("previous export was changed: %q, %v", current, err)
 	}
 }

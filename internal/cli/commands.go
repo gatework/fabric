@@ -164,8 +164,10 @@ func writeOutput(cmd *cobra.Command, path string, body []byte) error {
 		if jsonRequested(cmd) {
 			return exit(ExitError, "请用 --output FILE 保存原生文件，stdout 将返回 JSON 回执")
 		}
-		_, err := cmd.OutOrStdout().Write(body)
-		return err
+		if _, err := cmd.OutOrStdout().Write(body); err != nil {
+			return exit(ExitIncomplete, "%s", err)
+		}
+		return nil
 	}
 	if _, err := disk.WriteFile(cmd.Context(), path, body); err != nil {
 		return exit(ExitIncomplete, "%s", err)

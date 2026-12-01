@@ -72,6 +72,8 @@ fabric deploy apply --plan plans/<计划目录> --confirm <计划ID>
 
 `collect` 使用意图中的交换机清单。`--select` 和 `--exclude` 对采集、本地查询和批次比较使用同一组选项。两者都可重复，支持名称、管理地址、网段、地址范围、厂家、型号、站点、角色和标签。排除优先。例如 `fabric health --select "site=dc1,role=leaf" --exclude "label:maintenance=yes"` 检查 dc1 中未标记维护的叶交换机，配合 `--collect` 时只连接这些设备。标签来自意图的 `switches[].labels` 或采集回执。`health --collect --max-age 10m` 可复用经过完整性校验、所有适用维度均完整且在十分钟内的观测。设备拒绝命令、会话中断或证据损坏时，结果标出失败和受影响的维度。依赖选区外交换机的健康指标显示为未知。
 
+命名环境可以先运行 `fabric cache import DIR --environment lab` 导入设备回显，再用 `fabric health --environment lab` 或 `fabric check --environment lab --offline` 读取相同清单中的已存证据。环境缺少回显时，结果标出缺失设备。显式 `--collect` 或兼容参数 `--live` 才连接设备。
+
 文本采集在 stderr 输出并发、进度和耗时，在 stdout 输出一次采集目录。`--parallel 16` 覆盖设置项 `parallel`。`--collection-dir DIR` 指定批次根目录。按 Ctrl+C 后输出一次数量汇总。自动化可用 `--json --quiet`，其中 `result` 是领域结果。带采集的查询在 `freshness.collection.devices` 中给出设备、命令、维度、观测时间、证据来源和落盘回执。`freshness.path` 是可重放的批次路径。
 
 常用文件写进 `~/.gatework/fabric.yml` 后可省略对应参数：`intent`、`baseline`、`policy`、`snapshot`、`known_hosts` 是同名参数的默认值，`collection_dir` 可覆盖本工具的采集目录。配置与运行状态放在同一批次，默认通过 `~/.local/share/gatework/fabric/latest` 读取。每次正常结束且有可读设备回显时更新此入口，设备范围与本次采集目标一致。`GATEWORK_COLLECTIONS_DIR` 可更改公共根目录。计划与执行记录分别保存在 `~/.local/share/gatework/fabric/{plans,executions}`；凭据放在设置文件旁的 `.env`（0600）。用 `--settings FILE` 指定工具运行设置。省略时按 `$FABRIC_CONFIG` → `./fabric.yml` → `~/.gatework/fabric.yml` 查找，示例见 [examples/fabric.yml](examples/fabric.yml)。

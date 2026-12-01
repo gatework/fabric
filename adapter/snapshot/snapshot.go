@@ -45,7 +45,7 @@ func List(root string) ([]string, error) {
 
 // Raw loads the complete, verified command receipts of one switch.
 func Raw(ctx context.Context, dir string) (capture.Capture, error) {
-	return shared.ReadDir(ctx, dir)
+	return shared.ReadLegacyDir(ctx, dir, nil)
 }
 
 // Write commits the command receipts of one switch atomically.
@@ -79,12 +79,20 @@ func Read(dir string) (Capture, error) { return ReadSome(context.Background(), d
 
 // ReadSome verifies each selected receipt before exposing complete answers.
 func ReadSome(ctx context.Context, dir string, keep func(command string) bool) (Capture, error) {
-	raw, err := shared.ReadDirSome(ctx, dir, keep)
+	raw, err := shared.ReadLegacyDir(ctx, dir, keep)
 	if err != nil {
 		return Capture{}, err
 	}
+	return FromCapture(ctx, raw, nil)
+}
+
+// FromCapture selects and normalizes the successful command receipts from a verified capture.
+func FromCapture(ctx context.Context, raw capture.Capture, keep func(string) bool) (Capture, error) {
 	c := Capture{Mgmt: raw.Host, Outputs: make(map[string]Output), Failures: make(map[string]failure.Code)}
 	for _, o := range raw.Outputs {
+		if keep != nil && !keep(o.Command) {
+			continue
+		}
 		if !o.OK() {
 			delete(c.Outputs, o.Command)
 			c.Failures[o.Command] = o.Failure

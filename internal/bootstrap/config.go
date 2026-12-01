@@ -79,6 +79,8 @@ func (c Config) Defaults() (shared map[string]string, byCommand map[string]map[s
 		"intent": c.Intent, "baseline": c.Baseline, "policy": c.Policy, "snapshot": c.Snapshot, "known-hosts": c.KnownHosts,
 	}
 	byCommand = map[string]map[string]string{
+		"fabric cache import":      {"environment": c.Network},
+		"fabric cache status":      {"environment": c.Network},
 		"fabric collection status": {"snapshot": store.LatestDir(c.CollectionDir)},
 		"fabric snapshot import":   {"collection-dir": c.CollectionDir},
 		"fabric deploy plan":       {"output": c.Plans},

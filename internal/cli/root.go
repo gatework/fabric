@@ -134,6 +134,8 @@ func newRoot(e env) *cobra.Command {
 		switch name {
 		case "config":
 			name = "settings"
+		case "live":
+			name = "collect"
 		}
 		return pflag.NormalizedName(name)
 	})
@@ -147,7 +149,7 @@ func newRoot(e env) *cobra.Command {
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
 	root.AddCommand(settings.Command(nbootstrap.Env{App: "fabric", Environ: e.environ, Home: e.home}, settings.Schema[bootstrap.Config]))
 	root.AddCommand(
-		newParse(e), newCollect(e), newCollection(e), newSnapshot(e), newCheck(e), newBaseline(e),
+		newParse(e), newCollect(e), newCollection(e), newCache(e), newSnapshot(e), newCheck(e), newBaseline(e),
 		newAdopt(e), newDeploy(e), newRollback(e),
 		newNetwork(e), newTenant(e), newSwitch(e), newPort(e),
 		ncli.RetiredCommand("status", "fabric health"), ncli.RetiredCommand("backup", "fabric check --snapshot <备份快照>"),
@@ -157,7 +159,7 @@ func newRoot(e env) *cobra.Command {
 	root.AddGroup(&cobra.Group{ID: "data", Title: "采集与数据"}, &cobra.Group{ID: "inspect", Title: "查询与检查"}, &cobra.Group{ID: "changes", Title: "规划与变更"})
 	for _, child := range root.Commands() {
 		switch child.Name() {
-		case "collect", "collection", "snapshot", "parse":
+		case "collect", "collection", "cache", "snapshot", "parse":
 			child.GroupID = "data"
 		case "baseline", "adopt", "plan", "deploy", "rollback":
 			child.GroupID = "changes"

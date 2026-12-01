@@ -238,7 +238,9 @@ type fleetFlags struct {
 	snapshot, intent string
 	bits             int
 
-	collection *collectedBatch
+	collection  *collectedBatch
+	environment string
+	layout      nboot.Env
 }
 
 // queryEvidence is invocation-local. Capture times come from verified sidecars.
@@ -270,6 +272,9 @@ func (f *fleetFlags) bindQuery(c *cobra.Command, e env, needIntent bool) {
 	var collect bool
 	var cf collectFlags
 	cf.bind(c, &collect)
+	c.Flags().Bool("offline", false, "仅读取已保存的证据")
+	c.MarkFlagsMutuallyExclusive("offline", "collect")
+	c.MarkFlagsMutuallyExclusive("snapshot", "environment")
 	run := c.RunE
 	c.RunE = func(cmd *cobra.Command, args []string) error {
 		if err := ncli.ValidateCollection(collect, cf.maxAge); err != nil {
@@ -285,6 +290,10 @@ func (f *fleetFlags) bindQuery(c *cobra.Command, e env, needIntent bool) {
 				return err
 			}
 		} else {
+			if !cmd.Flags().Changed("snapshot") {
+				f.environment = cf.environment
+				f.layout = nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
+			}
 			for _, flag := range []string{"collection-dir", "parallel", "port", "known-hosts", "host-key-policy", "login-timeout", "command-timeout"} {
 				if cmd.Flags().Changed(flag) {
 					return fmt.Errorf("--%s 需要 --collect", flag)
@@ -327,21 +336,35 @@ func (f *fleetFlags) load(cmd *cobra.Command, dims []evidence.Dimension) (*workf
 	if err != nil {
 		return nil, err
 	}
-	if f.snapshot == "" {
-		return nil, missingEvidence(cmd, "", "缺少设备快照，运行 fabric collect 采集")
-	}
-	path, err := filepath.EvalSymlinks(f.snapshot)
-	if err != nil || path == "" {
-		return nil, missingEvidence(cmd, f.snapshot, fmt.Sprintf("没有可读快照 %q，使用 fabric collect 采集", f.snapshot))
-	}
-	f.snapshot = path
 	sel, err := ncli.DeviceSelector(cmd)
 	if err != nil {
 		return nil, err
 	}
-	fleet, err := workflow.LoadSnapshot(cmd.Context(), path, in, workflow.LoadOptions{Selector: sel, SubnetBits: f.bits, Dimensions: dims, AllowPartial: observationOf(cmd) != nil || cmd.CommandPath() == "fabric collection status"})
-	if err != nil {
-		return nil, missingEvidence(cmd, path, fmt.Sprintf("读取快照：%v", err))
+	opt := workflow.LoadOptions{Selector: sel, SubnetBits: f.bits, Dimensions: dims, AllowPartial: observationOf(cmd) != nil || cmd.CommandPath() == "fabric collection status"}
+	var fleet *workflow.Fleet
+	path := f.snapshot
+	if f.environment != "" {
+		fleet, err = storedEnvironment(cmd.Context(), f.layout, f.environment, in, opt)
+		if errors.Is(err, ncli.ErrUsage) {
+			return nil, err
+		}
+		if err != nil {
+			return nil, missingEvidence(cmd, f.environment, err.Error())
+		}
+		path = fleet.Batch.Path
+	} else {
+		if path == "" {
+			return nil, missingEvidence(cmd, "", "缺少设备快照，运行 fabric collect 采集")
+		}
+		path, err = filepath.EvalSymlinks(path)
+		if err != nil || path == "" {
+			return nil, missingEvidence(cmd, f.snapshot, fmt.Sprintf("没有可读快照 %q，使用 fabric collect 采集", f.snapshot))
+		}
+		f.snapshot = path
+		fleet, err = workflow.LoadSnapshot(cmd.Context(), path, in, opt)
+		if err != nil {
+			return nil, missingEvidence(cmd, path, fmt.Sprintf("读取快照：%v", err))
+		}
 	}
 	if len(fleet.Switches) == 0 {
 		return nil, missingEvidence(cmd, path, "没有匹配的设备证据，请检查 --select 或运行 fabric collect")
