@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- collect 可通过 --environment 和 --select 选择清单成员。同一 SSH 会话先取得运行配置，再按启用的特性采集运行状态。
+
 ## v0.7.1（2026-12-01）
 
 - `adopt`、`baseline derive` 和 `switch day0` 支持同时指定 `--output FILE --json`。文件保存原生内容，JSON 回执提供 `.result.path` 和 `.result.bytes`。

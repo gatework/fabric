@@ -20,6 +20,7 @@ type Config struct {
 	// Path is the configuration file read, or "" when none was found.
 	Path string `yaml:"-"`
 
+	Network    string `yaml:"environment,omitempty"`
 	Intent     string `yaml:"intent,omitempty"`      // --intent
 	Baseline   string `yaml:"baseline,omitempty"`    // --baseline
 	Policy     string `yaml:"policy,omitempty"`      // --policy
@@ -98,7 +99,7 @@ func (c Config) Defaults() (shared map[string]string, byCommand map[string]map[s
 	byCommand = map[string]map[string]string{
 		"fabric backup":          {"snapshot": c.BackupSnapshot},
 		"fabric snapshot import": {"output": c.Snapshots},
-		"fabric collect":         {"output": c.Snapshots},
+		"fabric collect":         {"output": c.Snapshots, "environment": cmp.Or(c.env["GATEWORK_ENVIRONMENT"], c.Network)},
 		"fabric plan":            {"output": c.Plans},
 		"fabric deploy":          {"journal": c.Journal},
 	}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	nboot "github.com/gatework/netops/bootstrap"
 	ncli "github.com/gatework/netops/cli"
 
 	"github.com/spf13/cobra"
@@ -80,6 +81,8 @@ func sshFlags(c *cobra.Command, s *bootstrap.SSH) {
 }
 
 func newCollect(e env) *cobra.Command {
+	var environment string
+	var selectors []string
 	var intentPath, output string
 	var hosts []string
 	var parallel int
@@ -88,6 +91,20 @@ func newCollect(e env) *cobra.Command {
 		Use:   "collect",
 		Short: "采集交换机运行配置与运行状态到快照目录",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			env := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
+			profile, err := env.ReadEnvironment(cmd.Context(), environment, "")
+			if err != nil {
+				return err
+			}
+			if profile != nil {
+				if cmd.Flags().Changed("intent") {
+					return fmt.Errorf("环境采集使用设备清单，请用 --select 选择设备")
+				}
+				return collectEnvironment(cmd, e, env, *profile, append(selectors, hosts...), output, parallel)
+			}
+			if len(selectors) > 0 {
+				return fmt.Errorf("--select 需要设备环境")
+			}
 			if len(hosts) > 0 && !cmd.Flags().Changed("intent") {
 				// A configured intent names the default targets; explicit
 				// hosts replace them instead of adding to them.
@@ -112,35 +129,41 @@ func newCollect(e env) *cobra.Command {
 			results := workflow.Collect(cmd.Context(), workflow.CollectRequest{
 				Targets: targets, Dial: dial, Store: st, Parallel: parallel,
 			})
-			machine := jsonRequested(cmd)
-			failed := 0
-			for _, r := range results {
-				if r.Error != "" {
-					failed++
-					if !machine {
-						fmt.Fprintf(e.stdout, "  %s 失败：%s（已保存 %d 条命令）\n", r.Mgmt, r.Error, r.Commands)
-					}
-				}
-			}
-			if machine {
-				if err := writeJSON(cmd, map[string]any{"path": st.Root(), "devices": results, "failed": failed}); err != nil {
-					return err
-				}
-			} else {
-				_, _ = fmt.Fprintf(e.stdout, "采集完成：%d 台成功，%d 台失败，快照目录 %s\n", len(results)-failed, failed, st.Root())
-			}
-			if failed > 0 {
-				return exit(ExitIncomplete, "")
-			}
-			return nil
+			return reportCollection(cmd, e, st.Root(), results)
 		},
 	}
+	c.Flags().StringVar(&environment, "environment", "", "设备清单与缓存所属环境")
+	c.Flags().StringArrayVar(&selectors, "select", nil, "设备选择器，可重复")
 	c.Flags().StringVar(&intentPath, "intent", "", "意图文件（采集其中全部交换机）")
 	c.Flags().StringSliceVar(&hosts, "host", nil, "交换机管理地址，可重复")
 	c.Flags().StringVarP(&output, "output", "o", "snapshots", "快照根目录")
 	c.Flags().IntVarP(&parallel, "parallel", "p", 8, "并发数")
 	sshFlags(c, &ssh)
 	return c
+}
+
+func reportCollection(cmd *cobra.Command, e env, path string, results []workflow.CollectResult) error {
+	machine := jsonRequested(cmd)
+	failed := 0
+	for _, r := range results {
+		if r.Error != "" {
+			failed++
+			if !machine {
+				fmt.Fprintf(e.stdout, "  %s 失败：%s（已保存 %d 条命令）\n", r.Mgmt, r.Error, r.Commands)
+			}
+		}
+	}
+	if machine {
+		if err := writeJSON(cmd, map[string]any{"path": path, "devices": results, "failed": failed}); err != nil {
+			return err
+		}
+	} else {
+		_, _ = fmt.Fprintf(e.stdout, "采集完成：%d 台成功，%d 台失败，快照目录 %s\n", len(results)-failed, failed, path)
+	}
+	if failed > 0 {
+		return exit(ExitIncomplete, "")
+	}
+	return nil
 }
 
 func collectTargets(intentPath string, hosts []string) ([]netip.Addr, error) {
