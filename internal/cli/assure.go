@@ -51,6 +51,7 @@ func newStatus(e env) *cobra.Command {
 		},
 	}
 	ff.bind(c, false)
+	c.Flags().StringArray("select", nil, "仅分析匹配的设备，可重复")
 	c.Flags().StringVar(&basePath, "baseline", "", "基线文件")
 	c.Flags().StringVar(&region, "region", "", "只看一个区域")
 	c.Flags().BoolVarP(&verbose, "verbose", "v", false, "列出每台交换机")

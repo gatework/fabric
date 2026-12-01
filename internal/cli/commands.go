@@ -10,6 +10,7 @@ import (
 
 	nboot "github.com/gatework/netops/bootstrap"
 	ncli "github.com/gatework/netops/cli"
+	nd "github.com/gatework/netops/device"
 
 	"github.com/spf13/cobra"
 
@@ -218,7 +219,16 @@ func (f *fleetFlags) load(cmd *cobra.Command, dims []evidence.Dimension) (*workf
 	if err != nil {
 		return nil, err
 	}
-	return workflow.LoadSnapshot(cmd.Context(), f.snapshot, in, workflow.LoadOptions{SubnetBits: f.bits, Dimensions: dims})
+	opt := workflow.LoadOptions{SubnetBits: f.bits, Dimensions: dims}
+	if cmd.Flags().Changed("select") {
+		exprs, _ := cmd.Flags().GetStringArray("select")
+		sel, err := nd.ParseSelector(exprs...)
+		if err != nil {
+			return nil, err
+		}
+		opt.Selector = &sel
+	}
+	return workflow.LoadSnapshot(cmd.Context(), f.snapshot, in, opt)
 }
 
 func newCheck(e env) *cobra.Command {

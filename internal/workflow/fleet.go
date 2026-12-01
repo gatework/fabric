@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	nd "github.com/gatework/netops/device"
 	"maps"
 	"net/netip"
+	"path/filepath"
 	"slices"
 
 	"github.com/gatework/netops/evidence"
@@ -30,6 +32,8 @@ type Fleet struct {
 
 // LoadOptions tune LoadSnapshot.
 type LoadOptions struct {
+	// Selector restricts fixed snapshots to matching switches.
+	Selector *nd.Selector
 	// SubnetBits groups switches into regions by management prefix when
 	// there is no intent.
 	SubnetBits int
@@ -58,6 +62,12 @@ func LoadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 	if err != nil {
 		return nil, err
 	}
+	if opt.Selector != nil {
+		dirs = slices.DeleteFunc(dirs, func(dir string) bool {
+			addr, err := netip.ParseAddr(filepath.Base(dir))
+			return err == nil && !opt.Selector.MayMatchKnown(nd.Device{Mgmt: addr, Platform: nxos.Platform})
+		})
+	}
 	keep := commandFilter(opt.Dimensions)
 	switches, errs := parallel.Map(ctx, opt.Workers, dirs, func(ctx context.Context, d string) (*device.Switch, error) {
 		c, err := snapshot.ReadSome(d, keep)
@@ -75,6 +85,20 @@ func LoadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 	}
 	f := &Fleet{Intent: in, Switches: switches}
 	f.identify(opt.SubnetBits)
+	if opt.Selector != nil {
+		f.Switches = slices.DeleteFunc(f.Switches, func(sw *device.Switch) bool {
+			id := nd.Device{ID: sw.Key(), Mgmt: sw.Mgmt, Name: sw.Name, Platform: nxos.Platform, Role: sw.Role.String(), Site: sw.Region, Model: sw.Model}
+			var hostname string
+			if sw.Config != nil {
+				hostname = sw.Config.Hostname
+				id.Version = sw.Config.Version
+			}
+			return !opt.Selector.MatchNames(id, hostname)
+		})
+		if len(f.Switches) == 0 {
+			return nil, fmt.Errorf("没有设备匹配选择器 %s", opt.Selector)
+		}
+	}
 	return f, nil
 }
 
