@@ -5,7 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"time"
+
+	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/inventory"
 
 	"github.com/spf13/cobra"
 
@@ -13,7 +17,7 @@ import (
 	ncboot "github.com/gatework/net-connector/bootstrap"
 	"github.com/gatework/netops/batch"
 	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/capture"
+
 	"github.com/gatework/netops/cli/cachecmd"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/store"
@@ -51,15 +55,15 @@ func newCache(e env) *cobra.Command {
 	return parent
 }
 
-func liveStatusFleet(cmd *cobra.Command, e env, ff fleetFlags, environment string) (*workflow.Fleet, error) {
+func environmentStatusFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOptions) (*workflow.Fleet, error) {
 	ctx := cmd.Context()
 	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
-	profile, err := layout.ReadEnvironment(ctx, environment, "")
+	profile, err := layout.ReadEnvironment(ctx, read.Environment, "")
 	if err != nil {
 		return nil, err
 	}
 	if profile == nil {
-		return nil, fmt.Errorf("--live 需要设备环境")
+		return nil, fmt.Errorf("请指定 --snapshot 或设备环境")
 	}
 	if file, _ := cmd.Flags().GetString("env-file"); file != "" {
 		profile.EnvFile = file
@@ -73,16 +77,57 @@ func liveStatusFleet(cmd *cobra.Command, e env, ff fleetFlags, environment strin
 	if err != nil {
 		return nil, err
 	}
-	configs, err := ncboot.OpenConfigurations(ctx, layout, *profile)
+	inv, err := inventory.ReadFile(ctx, profile.Inventory)
 	if err != nil {
 		return nil, err
 	}
-	targets := nxosTargets(configs, sel)
+	targets := nxosTargets(inv, sel)
 	if len(targets) == 0 {
 		return nil, fmt.Errorf("所选环境没有匹配的 NX-OS 设备")
 	}
-	report, err := batch.Run(ctx, targets, batch.Options[capture.Capture]{Task: func(ctx context.Context, d device.Device) (capture.Capture, error) {
-		return netconnector.CollectEnvironment(ctx, configs, d)
+	raw := snapshot.NewFleet(profile.CacheDir, inv)
+	open := sync.OnceValues(func() (*ncboot.Configurations, error) { return ncboot.OpenConfigurations(ctx, layout, *profile) })
+	report, err := batch.Run(ctx, targets, batch.Options[workflow.Observation]{Task: func(ctx context.Context, d device.Device) (workflow.Observation, error) {
+		fetch := func() (workflow.Observation, error) {
+			cfg, err := open()
+			if err != nil {
+				return workflow.Observation{}, err
+			}
+			c, err := netconnector.CollectEnvironment(ctx, cfg, d)
+			return workflow.Observation{Capture: c, Refreshed: err == nil}, err
+		}
+		if read.Live {
+			return fetch()
+		}
+		load := func() (workflow.Observation, bool, error) {
+			c, ok, err := raw.Load(ctx, d.Mgmt)
+			if err != nil || !ok {
+				return workflow.Observation{}, false, err
+			}
+			return workflow.Observation{Capture: c}, netconnector.Reusable(ctx, c, *profile), nil
+		}
+		o, fresh, err := load()
+		if err != nil {
+			return o, err
+		}
+		if read.Offline {
+			if o.Capture.Empty() {
+				return o, fmt.Errorf("设备 %s 缺少运行快照", d.Label())
+			}
+			return o, nil
+		}
+		if fresh {
+			return o, nil
+		}
+		lock, err := raw.LockRefresh(ctx, d.Mgmt)
+		if err != nil {
+			return o, err
+		}
+		defer lock.Close()
+		if o, fresh, err = load(); err != nil || fresh {
+			return o, err
+		}
+		return fetch()
 	}})
 	if err != nil {
 		return nil, err
@@ -90,7 +135,7 @@ func liveStatusFleet(cmd *cobra.Command, e env, ff fleetFlags, environment strin
 	f := workflow.LiveFleet(ctx, intent, ff.bits, report.Results)
 	for _, row := range report.Results {
 		if row.State != batch.StateSucceeded {
-			return f, exit(ExitIncomplete, "部分设备的实时采集不完整")
+			return f, exit(ExitIncomplete, "部分设备缺少所需证据")
 		}
 	}
 	return f, nil
@@ -108,7 +153,7 @@ func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Enviro
 	if err != nil {
 		return err
 	}
-	targets := nxosTargets(configs, sel)
+	targets := nxosTargets(configs.Inventory, sel)
 	if len(targets) == 0 {
 		return fmt.Errorf("所选环境没有匹配的 NX-OS 设备")
 	}
@@ -142,9 +187,9 @@ func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Enviro
 	return reportCollection(cmd, e, st.Root(), results)
 }
 
-func nxosTargets(configs *ncboot.Configurations, sel device.Selector) []device.Device {
+func nxosTargets(inv *device.Inventory, sel device.Selector) []device.Device {
 	var targets []device.Device
-	for _, d := range configs.Inventory.Select(sel) {
+	for _, d := range inv.Select(sel) {
 		if d.Platform == nxos.Platform {
 			targets = append(targets, d)
 		}

@@ -127,12 +127,18 @@ func LoadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 	return f, nil
 }
 
+// Observation carries the capture chosen for a single device query.
+type Observation struct {
+	Capture   capture.Capture
+	Refreshed bool
+}
+
 // LiveFleet assembles only successfully answered commands from this collection.
-func LiveFleet(ctx context.Context, in *fabric.Intent, bits int, rows []batch.Result[capture.Capture]) *Fleet {
+func LiveFleet(ctx context.Context, in *fabric.Intent, bits int, rows []batch.Result[Observation]) *Fleet {
 	f := &Fleet{Intent: in}
 	for _, row := range rows {
-		c := row.Value
-		meta := cache.Freshness{Device: row.Device, Refreshed: row.State == batch.StateSucceeded, Failure: failure.Primary(row.Err)}
+		c := row.Value.Capture
+		meta := cache.Freshness{Device: row.Device, Refreshed: row.Value.Refreshed, Failure: failure.Primary(row.Err)}
 		outs := make(map[string]string, len(c.Outputs))
 		for _, o := range c.Outputs {
 			if !o.OK() {
