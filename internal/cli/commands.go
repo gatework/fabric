@@ -149,7 +149,9 @@ func reportCollection(cmd *cobra.Command, e env, path string, results []workflow
 		if r.Error != "" {
 			failed++
 			if !machine {
-				fmt.Fprintf(e.stdout, "  %s 失败：%s（已保存 %d 条命令）\n", r.Mgmt, r.Error, r.Commands)
+				if _, err := fmt.Fprintf(e.stdout, "  %s 失败：%s（已保存 %d 条命令）\n", r.Mgmt, r.Error, r.Commands); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -158,7 +160,9 @@ func reportCollection(cmd *cobra.Command, e env, path string, results []workflow
 			return err
 		}
 	} else {
-		_, _ = fmt.Fprintf(e.stdout, "采集完成：%d 台成功，%d 台失败，快照目录 %s\n", len(results)-failed, failed, path)
+		if _, err := fmt.Fprintf(e.stdout, "采集完成：%d 台成功，%d 台失败，快照目录 %s\n", len(results)-failed, failed, path); err != nil {
+			return err
+		}
 	}
 	if failed > 0 {
 		return exit(ExitIncomplete, "")

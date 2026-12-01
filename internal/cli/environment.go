@@ -17,6 +17,7 @@ import (
 	"github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/fabric/adapter/netconnector"
+	"github.com/gatework/fabric/internal/workflow"
 	"github.com/gatework/fabric/vendors/nxos"
 )
 
@@ -48,24 +49,25 @@ func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Enviro
 	report, err := batch.Run(cmd.Context(), targets, batch.Options[int]{Workers: workers, Task: func(ctx context.Context, d device.Device) (int, error) {
 		c, err := netconnector.CollectEnvironment(ctx, configs, d)
 		if !c.Empty() {
-			err = errors.Join(err, snapshot.WriteDir(ctx, filepath.Join(st.Root(), d.Mgmt.String()), c))
+			if writeErr := snapshot.WriteDir(ctx, filepath.Join(st.Root(), d.Mgmt.String()), c); writeErr != nil {
+				return 0, errors.Join(err, writeErr)
+			}
 		}
 		return len(c.Outputs), err
 	}})
 	if err != nil {
 		return err
 	}
-	summary := report.Summary()
-	if jsonRequested(cmd) {
-		err = writeJSON(cmd, map[string]any{"path": st.Root(), "devices": report.Results, "failed": summary.Counts[batch.StateFailed]})
-	} else {
-		_, err = fmt.Fprintf(e.stdout, "采集完成：%d 台成功，%d 台失败，快照目录 %s\n", summary.Counts[batch.StateSucceeded], summary.Counts[batch.StateFailed], st.Root())
+	results := make([]workflow.CollectResult, 0, len(report.Results))
+	for _, r := range report.Results {
+		row := workflow.CollectResult{Mgmt: r.Device.Mgmt.String(), Commands: r.Value}
+		if r.State != batch.StateSucceeded {
+			row.Error = string(r.State)
+			if len(r.Codes) > 0 {
+				row.Error = string(r.Codes[0])
+			}
+		}
+		results = append(results, row)
 	}
-	if err != nil {
-		return err
-	}
-	if summary.Counts[batch.StateFailed] > 0 {
-		return exit(ExitIncomplete, "")
-	}
-	return nil
+	return reportCollection(cmd, e, st.Root(), results)
 }
