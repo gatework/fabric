@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/assess"
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/term"
 
@@ -44,7 +45,7 @@ func newStatus(e env) *cobra.Command {
 				return err
 			}
 			if asJSON {
-				return writeJSON(cmd, rep)
+				return ncli.WriteCommandResult(cmd, rep, fleet.Freshness)
 			}
 			printStatus(e, rep, topIssues(findings), verbose)
 			return nil

@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	nd "github.com/gatework/netops/device"
 	"maps"
 	"net/netip"
 	"path/filepath"
 	"slices"
+	"time"
+
+	"github.com/gatework/netops/cache"
+	nd "github.com/gatework/netops/device"
 
 	"github.com/gatework/netops/evidence"
 
@@ -26,8 +29,9 @@ const Unassigned = "unassigned"
 
 // Fleet is every observed switch with the intent that names them.
 type Fleet struct {
-	Intent   *fabric.Intent
-	Switches []*device.Switch
+	Intent    *fabric.Intent
+	Switches  []*device.Switch
+	Freshness []cache.Freshness
 }
 
 // LoadOptions tune LoadSnapshot.
@@ -69,37 +73,65 @@ func LoadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 		})
 	}
 	keep := commandFilter(opt.Dimensions)
-	switches, errs := parallel.Map(ctx, opt.Workers, dirs, func(ctx context.Context, d string) (*device.Switch, error) {
+	type observation struct {
+		sw     *device.Switch
+		oldest time.Time
+	}
+	observations, errs := parallel.Map(ctx, opt.Workers, dirs, func(ctx context.Context, d string) (observation, error) {
 		c, err := snapshot.ReadSome(d, keep)
 		if err != nil {
-			return nil, err
+			return observation{}, err
 		}
+		var oldest time.Time
+		missingTime := false
 		outs := make(map[string]string, len(c.Outputs))
 		for cmd, o := range c.Outputs {
 			outs[cmd] = o.Text
+			if o.RecordedAt.IsZero() {
+				missingTime = true
+			} else if oldest.IsZero() || o.RecordedAt.Before(oldest) {
+				oldest = o.RecordedAt
+			}
 		}
-		return nxos.Assemble(ctx, device.Identity{Mgmt: c.Mgmt}, outs), nil
+		if missingTime {
+			oldest = time.Time{}
+		}
+		return observation{nxos.Assemble(ctx, device.Identity{Mgmt: c.Mgmt}, outs), oldest}, nil
 	})
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
-	f := &Fleet{Intent: in, Switches: switches}
+	f := &Fleet{Intent: in, Switches: make([]*device.Switch, 0, len(observations))}
+	stamps := make(map[netip.Addr]time.Time, len(observations))
+	for _, o := range observations {
+		f.Switches = append(f.Switches, o.sw)
+		stamps[o.sw.Mgmt] = o.oldest
+	}
 	f.identify(opt.SubnetBits)
 	if opt.Selector != nil {
 		f.Switches = slices.DeleteFunc(f.Switches, func(sw *device.Switch) bool {
-			id := nd.Device{ID: sw.Key(), Mgmt: sw.Mgmt, Name: sw.Name, Platform: nxos.Platform, Role: sw.Role.String(), Site: sw.Region, Model: sw.Model}
-			var hostname string
-			if sw.Config != nil {
-				hostname = sw.Config.Hostname
-				id.Version = sw.Config.Version
-			}
+			id, hostname := snapshotIdentity(sw)
 			return !opt.Selector.MatchNames(id, hostname)
 		})
 		if len(f.Switches) == 0 {
 			return nil, fmt.Errorf("没有设备匹配选择器 %s", opt.Selector)
 		}
 	}
+	for _, sw := range f.Switches {
+		id, _ := snapshotIdentity(sw)
+		f.Freshness = append(f.Freshness, cache.Freshness{Device: id, Oldest: stamps[sw.Mgmt]})
+	}
 	return f, nil
+}
+
+func snapshotIdentity(sw *device.Switch) (nd.Device, string) {
+	id := nd.Device{ID: sw.Key(), Mgmt: sw.Mgmt, Name: sw.Name, Platform: nxos.Platform, Role: sw.Role.String(), Site: sw.Region, Model: sw.Model}
+	var hostname string
+	if sw.Config != nil {
+		hostname = sw.Config.Hostname
+		id.Version = sw.Config.Version
+	}
+	return id, hostname
 }
 
 // commandFilter accepts the commands of the requested dimensions.
