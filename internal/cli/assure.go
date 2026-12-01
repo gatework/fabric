@@ -26,18 +26,28 @@ import (
 
 func newStatus(e env) *cobra.Command {
 	var ff fleetFlags
+	var environment string
+	var live bool
 	var basePath, region string
 	var verbose, asJSON bool
 	c := &cobra.Command{
 		Use:   "status",
 		Short: "全网健康总览：控制面指标、合规偏差与健康评分（证据不完整显示未知）",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			fleet, err := ff.load(cmd, nil)
-			if err != nil {
-				return err
+			var fleet *workflow.Fleet
+			var readErr error
+			if live {
+				fleet, readErr = liveStatusFleet(cmd, e, ff, environment)
+			} else {
+				fleet, readErr = ff.load(cmd, nil)
 			}
+			if fleet == nil {
+				return readErr
+			}
+
 			base, err := bootstrap.ReadBaseline(basePath)
 			if err != nil {
+
 				return err
 			}
 			rep, findings, err := workflow.Status(cmd.Context(), workflow.CheckRequest{Fleet: fleet, Baseline: base, Region: region})
@@ -45,13 +55,20 @@ func newStatus(e env) *cobra.Command {
 				return err
 			}
 			if asJSON {
-				return ncli.WriteCommandResult(cmd, rep, fleet.Freshness)
+				if err := ncli.WriteCommandResult(cmd, rep, fleet.Freshness); err != nil {
+					return err
+				}
+				return readErr
 			}
 			printStatus(e, rep, topIssues(findings), verbose)
-			return nil
+			return readErr
 		},
 	}
 	ff.bind(c, false)
+	delete(c.Flags().Lookup("snapshot").Annotations, cobra.BashCompOneRequiredFlag)
+	c.Flags().BoolVar(&live, "live", false, "仅使用本次联机采集的配置和运行状态")
+	c.Flags().StringVar(&environment, "environment", "", "设备清单与缓存所属环境")
+	c.MarkFlagsMutuallyExclusive("snapshot", "live")
 	c.Flags().StringArray("select", nil, "仅分析匹配的设备，可重复")
 	c.Flags().StringVar(&basePath, "baseline", "", "基线文件")
 	c.Flags().StringVar(&region, "region", "", "只看一个区域")

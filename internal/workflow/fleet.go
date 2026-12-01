@@ -11,8 +11,11 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
 	nd "github.com/gatework/netops/device"
+	"github.com/gatework/netops/failure"
 
 	"github.com/gatework/netops/evidence"
 
@@ -122,6 +125,31 @@ func LoadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 		f.Freshness = append(f.Freshness, cache.Freshness{Device: id, Oldest: stamps[sw.Mgmt]})
 	}
 	return f, nil
+}
+
+// LiveFleet assembles only successfully answered commands from this collection.
+func LiveFleet(ctx context.Context, in *fabric.Intent, bits int, rows []batch.Result[capture.Capture]) *Fleet {
+	f := &Fleet{Intent: in}
+	for _, row := range rows {
+		c := row.Value
+		meta := cache.Freshness{Device: row.Device, Refreshed: row.State == batch.StateSucceeded, Failure: failure.Primary(row.Err)}
+		outs := make(map[string]string, len(c.Outputs))
+		for _, o := range c.Outputs {
+			if !o.OK() {
+				continue
+			}
+			outs[o.Command] = snapshot.Clean(o.Raw, o.Command, o.Prompt)
+			if meta.Oldest.IsZero() || o.RecordedAt.Before(meta.Oldest) {
+				meta.Oldest = o.RecordedAt
+			}
+		}
+		if len(outs) > 0 {
+			f.Switches = append(f.Switches, nxos.Assemble(ctx, device.Identity{Mgmt: row.Device.Mgmt, Name: row.Device.Name}, outs))
+		}
+		f.Freshness = append(f.Freshness, meta)
+	}
+	f.identify(bits)
+	return f
 }
 
 func snapshotIdentity(sw *device.Switch) (nd.Device, string) {
