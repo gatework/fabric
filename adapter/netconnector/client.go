@@ -7,9 +7,11 @@ import (
 
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/netops/apply"
+	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/change"
 	ndevice "github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/ops"
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/vendors/nxos"
@@ -42,24 +44,35 @@ func (c *Client) Run(ctx context.Context, commands []string) (map[string]string,
 // Collect reads every dimension the configuration does not prove absent,
 // the configuration first, and returns the raw outputs keyed by command.
 // Outputs read before a failure are kept.
-func (c *Client) Collect(ctx context.Context) (map[string]string, error) {
-	out := map[string]string{}
+func (c *Client) Collect(ctx context.Context) (capture.Capture, error) {
+	var out capture.Capture
 	err := c.with(ctx, func(ctx context.Context, s *connector.Session) error {
-		var cfg *device.Config
+		var config *device.Config
+		var assessed bool
+		var stages []ops.ProbeStage
 		for _, p := range nxos.Probes() {
-			if nxos.Absent(cfg, p.Dimension) {
-				continue
+			stage := ops.ProbeStage{Dimension: p.Dimension, Commands: []string{p.Command}}
+			if p.Dimension != device.DimConfig {
+				stage.When = func(got capture.Capture) bool {
+					if !assessed {
+						assessed = true
+						configCmd, _ := (nxos.Profile{}).Command(device.DimConfig)
+						if raw, ok := nxos.Outputs(ctx, got)[configCmd]; ok {
+							sw := &device.Switch{}
+							nxos.Observe(ctx, sw, device.DimConfig, raw)
+							if sw.Configured() {
+								config = sw.Config
+							}
+						}
+					}
+					return !nxos.Absent(config, p.Dimension)
+				}
 			}
-			got, err := collect(ctx, s, []string{p.Command})
-			if err != nil {
-				return err
-			}
-			out[p.Command] = got[p.Command]
-			if p.Dimension == device.DimConfig {
-				cfg, _ = nxos.ParseConfig(ctx, got[p.Command])
-			}
+			stages = append(stages, stage)
 		}
-		return nil
+		var err error
+		out, err = ops.RunProbes(ctx, s, c.dev, stages)
+		return err
 	})
 	return out, err
 }

@@ -101,6 +101,9 @@ type Input struct {
 	// Findings are the assessment findings; each is attributed to the
 	// switch named in its subject.
 	Findings []assess.Finding
+	// IncompletePeers means a targeted switch configuration was not
+	// observed, so the region's expected NVE and BGP peers are unknown.
+	IncompletePeers bool
 }
 
 // Build computes the report.
@@ -137,6 +140,9 @@ func region(in Input) Region {
 	}
 	r.Mean = total / known
 	r.Level = levelOf(r.Worst, false)
+	if in.IncompletePeers && r.Level == LevelHealthy && r.Levels[LevelUnknown.String()] > 0 {
+		r.Level = LevelUnknown
+	}
 	return r
 }
 
@@ -202,6 +208,15 @@ func health(in Input, sw *device.Switch, p peers, findings []assess.Finding) Swi
 	s.OSPF = ospf(in.Intent, sw, has(device.DimOSPF))
 	s.VPC = vpc(sw, has(device.DimVPC))
 	s.Bundles = bundles(sw, has(device.DimPortChannels))
+	if in.IncompletePeers {
+		s.Sessions.Known = false
+		if sw.Role != fabric.RoleSpine {
+			s.NVEPeers.Known = false
+		}
+		if sw.Role == fabric.RoleUnset {
+			s.VNIs.Known = false
+		}
+	}
 	for _, f := range findings {
 		s.Findings[f.Severity.String()]++
 		switch f.Rule {
@@ -211,7 +226,7 @@ func health(in Input, sw *device.Switch, p peers, findings []assess.Finding) Swi
 			s.Baseline++
 		}
 	}
-	s.Score, s.Level = score(s)
+	s.Score, s.Level = score(s, in.IncompletePeers)
 	return s
 }
 
@@ -325,7 +340,7 @@ func penalty(sev string) float64 {
 
 // score is 60 points of control plane (the mean of known indicators) and
 // 40 of compliance (minus weighted findings); see ADR 0009.
-func score(s Switch) (int, Level) {
+func score(s Switch, incompletePeers bool) (int, Level) {
 	var sum float64
 	n := 0
 	for _, r := range []Ratio{s.NVEPeers, s.Sessions, s.OSPF, s.VNIs, s.VPC, s.Bundles} {
@@ -334,7 +349,7 @@ func score(s Switch) (int, Level) {
 			n++
 		}
 	}
-	if n == 0 && len(s.Missing) > 0 {
+	if n == 0 && (len(s.Missing) > 0 || incompletePeers) {
 		return 0, LevelUnknown
 	}
 	control := 60.0

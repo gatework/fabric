@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +20,7 @@ func TestHelpIsChinese(t *testing.T) {
 	if code := run(context.Background(), []string{"--help"}, testEnv(&out, &errb)); code != ExitOK {
 		t.Fatalf("code %d %s", code, errb.String())
 	}
-	for _, want := range []string{"控制器", "plan", "deploy", "rollback"} {
+	for _, want := range []string{"控制器", "collection", "deploy", "rollback"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("help lacks %q", want)
 		}
@@ -35,7 +36,7 @@ func TestHelpWithInvalidConfig(t *testing.T) {
 	var out, errb bytes.Buffer
 	e := testEnv(&out, &errb)
 	e.environ = map[string]string{"FABRIC_CONFIG": config}
-	for _, args := range [][]string{{"--help"}, {"backup", "--help"}, {"help", "backup"}} {
+	for _, args := range [][]string{{"--help"}, {"check", "--help"}, {"help", "check"}} {
 		out.Reset()
 		errb.Reset()
 		if code := run(t.Context(), args, e); code != ExitOK || !strings.Contains(out.String(), "用法：") || errb.Len() != 0 {
@@ -44,7 +45,7 @@ func TestHelpWithInvalidConfig(t *testing.T) {
 	}
 	out.Reset()
 	errb.Reset()
-	if code := run(t.Context(), []string{"backup"}, e); code != ExitError || !strings.Contains(errb.String(), "field unknown_field not found") {
+	if code := run(t.Context(), []string{"check"}, e); code != ExitError || !strings.Contains(errb.String(), "field unknown_field not found") {
 		t.Fatalf("backup: code %d, stderr %q", code, errb.String())
 	}
 }
@@ -73,7 +74,7 @@ func snapshotDir(t *testing.T) string {
 		}
 		text := strings.ReplaceAll(string(cfg), "DC1-LEF01", []string{"DC1-LEF01", "DC1-LEF02"}[i])
 		_ = os.WriteFile(filepath.Join(dir, "03-show-running-config.output"), []byte(text), 0o600)
-		_ = os.WriteFile(filepath.Join(dir, "03-show-running-config.json"), []byte(`{"command":"show running-config"}`), 0o600)
+		_ = os.WriteFile(filepath.Join(dir, "03-show-running-config.json"), []byte(fmt.Sprintf(`{"command":"show running-config","bytes":%d,"success":true,"recorded_at":"2026-01-01T12:00:00Z"}`, len(text))), 0o600)
 	}
 	return root
 }
@@ -83,7 +84,7 @@ func TestPlanAndDryRunDeploy(t *testing.T) {
 	snap := snapshotDir(t)
 	plans := t.TempDir()
 	var out, errb bytes.Buffer
-	code := run(context.Background(), []string{"plan", "--snapshot", snap, "--intent", "../../testdata/intent.yaml", "-o", plans}, testEnv(&out, &errb))
+	code := run(context.Background(), []string{"deploy", "plan", "--snapshot", snap, "--intent", "../../testdata/intent.yaml", "-o", plans}, testEnv(&out, &errb))
 	if code != ExitOK || !strings.Contains(out.String(), "2 台需要变更") {
 		t.Fatalf("plan code %d\n%s\n%s", code, out.String(), errb.String())
 	}
@@ -92,11 +93,11 @@ func TestPlanAndDryRunDeploy(t *testing.T) {
 		t.Fatalf("plan dirs = %v", dirs)
 	}
 	out.Reset()
-	if code := run(context.Background(), []string{"deploy", "--plan", dirs[0]}, testEnv(&out, &errb)); code != ExitOK || !strings.Contains(out.String(), "预览模式") {
+	if code := run(context.Background(), []string{"deploy", "plan", "--plan", dirs[0]}, testEnv(&out, &errb)); code != ExitOK || !strings.Contains(out.String(), "预览模式") {
 		t.Fatalf("dry run code %d\n%s", code, out.String())
 	}
 	errb.Reset()
-	if code := run(context.Background(), []string{"deploy", "--plan", dirs[0], "--apply"}, testEnv(&out, &errb)); code != ExitError || !strings.Contains(errb.String(), "--confirm") {
+	if code := run(context.Background(), []string{"deploy", "apply", "--plan", dirs[0]}, testEnv(&out, &errb)); code != ExitError || !strings.Contains(errb.String(), "--confirm") {
 		t.Fatalf("unconfirmed apply code %d err %s", code, errb.String())
 	}
 }
@@ -105,7 +106,7 @@ func TestImportAndCheckExitCodes(t *testing.T) {
 	t.Parallel()
 	snap := snapshotDir(t)
 	var out, errb bytes.Buffer
-	if code := run(context.Background(), []string{"import", "--snapshot", snap}, testEnv(&out, &errb)); code != ExitOK {
+	if code := run(context.Background(), []string{"adopt", "--snapshot", snap}, testEnv(&out, &errb)); code != ExitOK {
 		t.Fatalf("import code %d %s", code, errb.String())
 	}
 	if !strings.Contains(out.String(), "schema: 1") {

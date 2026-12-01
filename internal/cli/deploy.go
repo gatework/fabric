@@ -23,14 +23,14 @@ func newDeploy(e env) *cobra.Command {
 	var planDir, confirm, journal string
 	var authzPath string
 	var leaseTTL time.Duration
-	var doApply, save bool
+	var save bool
 	var ssh bootstrap.SSH
 	var gf gateFlags
 	c := &cobra.Command{
-		Use:   "deploy",
-		Short: "按批次下发计划（默认只预览；--apply 才写入设备）",
+		Use:   "apply",
+		Short: "校验已有计划，并按批次下发到交换机",
 		Long: "按计划中的批次下发。每台交换机：变更前健康快照 → 校验配置指纹 → 打 checkpoint → 逐行写入 → 回读验证 → 健康门限对比。" +
-			"任何一台失败、不确定或健康退化都会停止后续批次；不会自动重试或回滚，请按报告中的 checkpoint 使用 fabric rollback。",
+			"任何一台失败、不确定或健康退化都会停止后续批次；不会自动重试或回滚，请按报告中的 checkpoint 使用 fabric rollback apply。",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			b, err := workflow.ReadBundle(planDir)
 			if err != nil {
@@ -39,13 +39,6 @@ func newDeploy(e env) *cobra.Command {
 			machine := jsonRequested(cmd)
 			if !machine {
 				printBundle(e, b)
-			}
-			if !doApply {
-				if machine {
-					return writeJSON(cmd, map[string]any{"preview": true, "plan": b})
-				}
-				_, _ = fmt.Fprintln(e.stdout, "\n预览模式：未连接设备。确认无误后加 --apply --confirm "+b.ID+" 执行。")
-				return nil
 			}
 			if err := confirmed(cmd.Context(), e, b.ID, confirm); err != nil {
 				return err
@@ -82,7 +75,6 @@ func newDeploy(e env) *cobra.Command {
 		},
 	}
 	c.Flags().StringVar(&planDir, "plan", "", "计划目录")
-	c.Flags().BoolVar(&doApply, "apply", false, "实际写入设备")
 	c.Flags().StringVar(&confirm, "confirm", "", "计划 ID；非交互执行时必须提供")
 	c.Flags().BoolVar(&save, "save", false, "验证通过后 copy running-config startup-config")
 	c.Flags().StringVar(&journal, "journal", "executions", "执行记录根目录")
@@ -91,7 +83,9 @@ func newDeploy(e env) *cobra.Command {
 	_ = c.MarkFlagRequired("plan")
 	sshFlags(c, &ssh)
 	gf.bind(c)
-	return c
+	group := &cobra.Command{Use: "deploy", Short: "生成下发计划或执行已确认的计划"}
+	group.AddCommand(newPlan(e), c)
+	return group
 }
 
 // confirmed requires the operator to name the plan: by flag, or by typing
@@ -143,7 +137,7 @@ func reportDeploy(cmd *cobra.Command, e env, journal string, rep workflow.Deploy
 		_, _ = fmt.Fprintf(e.stdout, "执行记录：%s\n", journal)
 	}
 	if !rep.OK() {
-		return exit(ExitFindings, "下发未全部完成，请先处理上面的失败项")
+		return exit(ExitIncomplete, "下发未全部完成，请先处理上面的失败项")
 	}
 	return nil
 }
@@ -170,7 +164,7 @@ func printDeploy(e env, rep workflow.DeployReport) {
 			line += " 丢失：" + strings.Join(r.Lost, "、")
 		}
 		if r.Checkpoint != "" && r.Outcome != workflow.OutcomeVerified {
-			line += " 回滚：fabric rollback --switch " + r.Mgmt + " --checkpoint " + r.Checkpoint
+			line += " 回滚：fabric rollback apply --switch " + r.Mgmt + " --checkpoint " + r.Checkpoint
 		}
 		_, _ = fmt.Fprintln(w, line)
 	}
@@ -180,10 +174,32 @@ func printDeploy(e env, rep workflow.DeployReport) {
 }
 
 func newRollback(e env) *cobra.Command {
+	group := &cobra.Command{Use: "rollback", Short: "预览或执行指定检查点的回滚"}
+	preview := &cobra.Command{Use: "plan", Short: "列出回滚目标与检查点", RunE: func(cmd *cobra.Command, _ []string) error {
+		addr, _ := cmd.Flags().GetString("switch")
+		checkpoint, _ := cmd.Flags().GetString("checkpoint")
+		if _, err := netip.ParseAddr(addr); err != nil {
+			return fmt.Errorf("管理地址 %q 无效", addr)
+		}
+		if jsonRequested(cmd) {
+			return writeJSON(cmd, map[string]string{"switch": addr, "checkpoint": checkpoint})
+		}
+		_, err := fmt.Fprintf(e.stdout, "目标 %s，回滚检查点 %s\n", addr, checkpoint)
+		return err
+	}}
+	preview.Flags().String("switch", "", "交换机管理地址")
+	preview.Flags().String("checkpoint", "", "检查点名称")
+	_ = preview.MarkFlagRequired("switch")
+	_ = preview.MarkFlagRequired("checkpoint")
+	group.AddCommand(preview, newRollbackApply(e))
+	return group
+}
+
+func newRollbackApply(e env) *cobra.Command {
 	var mgmt, checkpoint, confirm, authzPath string
 	var ssh bootstrap.SSH
 	c := &cobra.Command{
-		Use:   "rollback",
+		Use:   "apply",
 		Short: "将一台交换机原子回滚到指定 checkpoint",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			addr, err := netip.ParseAddr(mgmt)
@@ -207,16 +223,16 @@ func newRollback(e env) *cobra.Command {
 			}
 			target := bootstrap.Switch(addr)
 			if err := guard.authorize(authz.PermRollback)(target); err != nil {
-				return exit(ExitError, "%s", err)
+				return exit(ExitIncomplete, "%s", err)
 			}
 			release, err := guard.hold(cmd.Context(), target, "rollback "+checkpoint)
 			if err != nil {
-				return exit(ExitError, "%s", err)
+				return exit(ExitIncomplete, "%s", err)
 			}
 			defer release()
 			res, err := workflow.Rollback(cmd.Context(), dial(addr), checkpoint)
 			if err != nil {
-				return err
+				return exit(ExitIncomplete, "%s", err)
 			}
 			if jsonRequested(cmd) {
 				if err := writeJSON(cmd, res); err != nil {
@@ -231,7 +247,7 @@ func newRollback(e env) *cobra.Command {
 				}
 			}
 			if len(res.Lost) > 0 {
-				return exit(ExitFindings, "回滚后仍有丢失：%s", strings.Join(res.Lost, "、"))
+				return exit(ExitIncomplete, "回滚后仍有丢失：%s", strings.Join(res.Lost, "、"))
 			}
 			return nil
 		},

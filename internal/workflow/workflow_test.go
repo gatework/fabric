@@ -2,11 +2,15 @@ package workflow_test
 
 import (
 	"context"
+	"slices"
 	"testing"
 
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store"
 
+	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/workflow"
+	"github.com/gatework/fabric/status"
 )
 
 func writeBundle(tb testing.TB, b *workflow.Bundle) string {
@@ -19,6 +23,39 @@ func writeBundle(tb testing.TB, b *workflow.Bundle) string {
 		tb.Fatal(err)
 	}
 	return st.Root()
+}
+
+func TestStatusRetainsPartialCollection(t *testing.T) {
+	t.Parallel()
+	f := fleet(t)
+	first, second := f.Switches[0], f.Switches[1]
+	f.Switches = f.Switches[:1]
+	first.Coverage = first.Coverage.With(device.DimBGP, evidence.StatusComplete)
+	results := []workflow.CollectResult{
+		{Mgmt: first.Key(), Commands: 2, Error: "command_timeout"},
+		{Mgmt: second.Key(), Error: "authentication_failed"},
+	}
+	if err := f.RecordCollectionFailures(results, 24); err != nil {
+		t.Fatal(err)
+	}
+	rep, checks, err := workflow.Status(t.Context(), workflow.CheckRequest{Fleet: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Regions) != 1 || len(rep.Regions[0].Switches) != 2 || !checks.Incomplete() {
+		t.Fatalf("missing targets or incomplete rules: %+v", rep)
+	}
+	if first.Coverage.Status(device.DimBGP) != evidence.StatusComplete || first.Coverage.Status(device.DimMACs) != evidence.StatusFailed {
+		t.Fatal("partial session lost observed evidence or did not record the missing probe")
+	}
+	for _, sw := range rep.Regions[0].Switches {
+		if sw.Sessions.Known || sw.NVEPeers.Known {
+			t.Errorf("%s reports a known peer denominator with a missing peer configuration", sw.Name)
+		}
+		if sw.Name == second.Name && (sw.Level != status.LevelUnknown || !slices.Contains(sw.Missing, device.DimConfig)) {
+			t.Errorf("zero-output target health %+v", sw)
+		}
+	}
 }
 
 func TestPlanRefusesIncompleteEvidence(t *testing.T) {

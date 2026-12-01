@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -20,7 +21,7 @@ func TestSwitchShow(t *testing.T) {
 	t.Parallel()
 	snap := snapshotDir(t)
 	code, out, errb := runCLI(t, "switch", "show", "DC1-LEF01", "--snapshot", snap, "--intent", testIntent)
-	if code != ExitOK {
+	if code != ExitIncomplete {
 		t.Fatalf("code %d\n%s\n%s", code, out, errb)
 	}
 	for _, want := range []string{"DC1-LEF01", "健康：", "发现", "下一步：fabric topology --switch DC1-LEF01"} {
@@ -58,8 +59,8 @@ func TestTopologyAndStatusGuideTheOperator(t *testing.T) {
 	if !strings.Contains(out, "区域") || !strings.Contains(out, "VTEP") {
 		t.Errorf("topology:\n%s\n%s", out, errb)
 	}
-	_, out, _ = runCLI(t, "status", "--snapshot", snap, "--intent", testIntent)
-	if !strings.Contains(out, "主要问题") || !strings.Contains(out, "下一步：fabric switch show") {
+	_, out, _ = runCLI(t, "health", "--snapshot", snap, "--intent", testIntent)
+	if !strings.Contains(out, "主要问题") || !strings.Contains(out, "下一步：fabric health --collect") {
 		t.Errorf("status:\n%s", out)
 	}
 }
@@ -108,8 +109,8 @@ func TestImpactJudgesMaintenance(t *testing.T) {
 func TestPathReportsUnlearnedEndpoints(t *testing.T) {
 	t.Parallel()
 	snap := snapshotDir(t)
-	code, _, errb := runCLI(t, "path", "5254.dead.beef", "10.0.0.1", "--snapshot", snap, "--intent", testIntent)
-	if code != ExitFindings || !strings.Contains(errb, "fabric locate") {
+	code, out, errb := runCLI(t, "path", "5254.dead.beef", "10.0.0.1", "--snapshot", snap, "--intent", testIntent)
+	if code != ExitIncomplete || !strings.Contains(out, "fabric locate") {
 		t.Errorf("unlearned endpoint: code %d %s", code, errb)
 	}
 }
@@ -125,14 +126,22 @@ func TestDiffReportsConfigurationChanges(t *testing.T) {
 	if err := os.WriteFile(path, append(body, []byte("\nntp server 192.0.2.123 use-vrf management\nsnmp-server community s3cret group network-operator\n")...), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sidecar := strings.TrimSuffix(path, ".output") + ".json"
+	if err := os.WriteFile(sidecar, []byte(fmt.Sprintf(`{"command":"show running-config","success":true,"bytes":%d}`, info.Size())), 0600); err != nil {
+		t.Fatal(err)
+	}
 	code, out, errb := runCLI(t, "diff", "--from", before, "--snapshot", after, "--intent", testIntent, "-v")
-	if code != ExitFindings || !strings.Contains(out, "+ ntp server 192.0.2.123") || !strings.Contains(out, "配置变化 1 台") {
+	if code != ExitIncomplete || !strings.Contains(out, "+ ntp server 192.0.2.123") || !strings.Contains(out, "配置变化 1 台") {
 		t.Fatalf("diff: code %d\n%s\n%s", code, out, errb)
 	}
 	if strings.Contains(out, "s3cret") {
 		t.Errorf("diff leaked a community:\n%s", out)
 	}
-	if code, out, _ := runCLI(t, "diff", "--from", before, "--snapshot", before, "--intent", testIntent); code != ExitOK || !strings.Contains(out, "没有变化") {
+	if code, out, _ := runCLI(t, "diff", "--from", before, "--snapshot", before, "--intent", testIntent); code != ExitIncomplete || !strings.Contains(out, "没有变化") {
 		t.Errorf("identical snapshots: code %d\n%s", code, out)
 	}
 }

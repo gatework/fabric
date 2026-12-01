@@ -27,7 +27,6 @@ type changeFlags struct {
 	intent   string
 	snapshot string
 	output   string
-	dryRun   bool
 	record   recordFlags
 }
 
@@ -35,12 +34,24 @@ func (f *changeFlags) bind(c *cobra.Command) {
 	c.Flags().StringVar(&f.intent, "intent", "", "意图文件（就地更新，旧版本保存为 .bak）")
 	c.Flags().StringVar(&f.snapshot, "snapshot", "", "快照目录：校验现网冲突，并为受影响的交换机生成计划")
 	c.Flags().StringVarP(&f.output, "output", "o", "plans", "计划根目录")
-	c.Flags().BoolVar(&f.dryRun, "dry-run", false, "只显示变更，不写意图与计划")
 	_ = c.MarkFlagRequired("intent")
 	f.record.bind(c)
 }
 
+// intentAction gives the same domain operation an explicit preview and local
+// intent update. Device execution remains a separately confirmed deploy apply.
+func intentAction(op *cobra.Command) *cobra.Command {
+	group := &cobra.Command{Use: op.Use, Short: op.Short}
+	for _, stage := range []struct{ name, description string }{{"plan", "预览意图变更"}, {"apply", "更新意图并生成下发计划"}} {
+		c := &cobra.Command{Use: stage.name, Short: stage.description, Args: cobra.NoArgs, RunE: op.RunE}
+		c.Flags().AddFlagSet(op.Flags())
+		group.AddCommand(c)
+	}
+	return group
+}
+
 func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) error {
+	preview := cmd.Name() == "plan"
 	in, err := bootstrap.ReadIntent(f.intent)
 	if err != nil {
 		return err
@@ -64,12 +75,12 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	}
 	machine := jsonRequested(cmd)
 	result := func(path string) error {
-		return writeJSON(cmd, map[string]any{"changes": out.Result, "dry_run": f.dryRun, "plan_path": path})
+		return writeJSON(cmd, map[string]any{"changes": out.Result, "stage": cmd.Name(), "plan_path": path})
 	}
 	if !machine {
 		printProvisioned(e, out)
 	}
-	if f.dryRun {
+	if preview {
 		if machine {
 			return result("")
 		}
@@ -98,7 +109,7 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	if machine {
 		return result(st.Root())
 	}
-	_, _ = fmt.Fprintf(e.stdout, "计划 %s 已写入 %s\n下发：fabric deploy --plan %s --apply --confirm %s\n", out.Bundle.ID, st.Root(), st.Root(), out.Bundle.ID)
+	_, _ = fmt.Fprintf(e.stdout, "计划 %s 已写入 %s\n下发：fabric deploy apply --plan %s --confirm %s\n", out.Bundle.ID, st.Root(), st.Root(), out.Bundle.ID)
 	return nil
 }
 
@@ -173,7 +184,7 @@ func newNetwork(e env) *cobra.Command {
 	remove.Flags().BoolVar(&rq.Force, "force", false, "仍有在线终端时也下线")
 	_ = remove.MarkFlagRequired("region")
 	_ = remove.MarkFlagRequired("vlan")
-	c.AddCommand(add, remove)
+	c.AddCommand(intentAction(add), intentAction(remove))
 	return c
 }
 
@@ -197,7 +208,7 @@ func newTenant(e env) *cobra.Command {
 	add.Flags().UintVar(&vlan, "vlan", 0, "核心 VLAN（省略则自动分配）")
 	_ = add.MarkFlagRequired("region")
 	_ = add.MarkFlagRequired("name")
-	c.AddCommand(add)
+	c.AddCommand(intentAction(add))
 	return c
 }
 
@@ -226,7 +237,7 @@ func parseMembers(list []string) (map[string][]string, error) {
 
 func newSwitch(e env) *cobra.Command {
 	c := &cobra.Command{Use: "switch", Short: "交换机详情、上线、下线与 day-0 配置"}
-	c.AddCommand(newSwitchShow(e), newSwitchAdd(e), newSwitchRemove(e), newSwitchDay0(e))
+	c.AddCommand(newSwitchShow(e), intentAction(newSwitchAdd(e)), intentAction(newSwitchRemove(e)), newSwitchDay0(e))
 	return c
 }
 
@@ -326,7 +337,7 @@ func newSwitchDay0(e env) *cobra.Command {
 
 func newPort(e env) *cobra.Command {
 	c := &cobra.Command{Use: "port", Short: "接入端口分配、回收与空闲端口查询"}
-	c.AddCommand(newPortAssign(e), newPortRelease(e), newPortFree(e))
+	c.AddCommand(intentAction(newPortAssign(e)), intentAction(newPortRelease(e)), newPortFree(e))
 	return c
 }
 
@@ -402,22 +413,17 @@ func newPortRelease(e env) *cobra.Command {
 }
 
 func newPortFree(e env) *cobra.Command {
-	var intentPath, snapshot, name string
+	var ff fleetFlags
+	var name string
 	c := &cobra.Command{
 		Use:   "free",
 		Short: "列出可分配端口：空闲、已接入未纳管（up 或学到 MAC）、有描述的预留口分组显示",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			in, err := bootstrap.ReadIntent(intentPath)
+			fleet, err := ff.load(cmd, []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs})
 			if err != nil {
 				return err
 			}
-			fleet, err := workflow.LoadSnapshot(cmd.Context(), snapshot, in, workflow.LoadOptions{
-				Dimensions: []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs},
-			})
-			if err != nil {
-				return err
-			}
-			free, err := provision.Free(in, provision.NewObservation(fleet.Switches), name)
+			free, err := provision.Free(fleet.Intent, provision.NewObservation(fleet.Switches), name)
 			if err != nil {
 				return err
 			}
@@ -428,11 +434,9 @@ func newPortFree(e env) *cobra.Command {
 			return nil
 		},
 	}
-	c.Flags().StringVar(&intentPath, "intent", "", "意图文件")
-	c.Flags().StringVar(&snapshot, "snapshot", "", "快照目录")
+	ff.bindQuery(c, e, true)
 	c.Flags().StringVar(&name, "switch", "", "交换机")
 	_ = c.MarkFlagRequired("intent")
-	_ = c.MarkFlagRequired("snapshot")
 	_ = c.MarkFlagRequired("switch")
 	return c
 }

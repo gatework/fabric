@@ -36,7 +36,7 @@ func Check(ctx context.Context, req CheckRequest) (check.Report, error) {
 		if req.Region != "" && name != req.Region {
 			continue
 		}
-		f := &check.Fabric{Name: name, Switches: req.Fleet.Members(name), Baseline: req.Baseline}
+		f := &check.Fabric{Name: name, IncompletePeers: req.Fleet.incompletePeers[name], Switches: req.Fleet.Members(name), Baseline: req.Baseline}
 		if req.Fleet.Intent != nil {
 			f.Intent, _ = req.Fleet.Intent.Region(name)
 		}

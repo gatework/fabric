@@ -15,6 +15,7 @@ import (
 	"github.com/gatework/netops/term"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	nbootstrap "github.com/gatework/netops/bootstrap"
 
@@ -102,6 +103,9 @@ func run(ctx context.Context, args []string, e env) int {
 	if err == nil {
 		return ExitOK
 	}
+	if xe, ok := errors.AsType[*exitError](err); ok && xe.code == ExitSignal {
+		return ExitSignal
+	}
 	if ctx.Err() != nil {
 		_, _ = fmt.Fprintln(e.stderr, "已中断")
 		return ExitSignal
@@ -120,24 +124,46 @@ func newRoot(e env) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "fabric",
 		Short:         "多区域 Cisco Nexus VXLAN EVPN Fabric 控制器",
-		Long:          "多区域 Cisco Nexus VXLAN EVPN Fabric 控制器：采集并检查 fabric，按意图与基线规划配置，分批次安全下发。",
+		Long:          "多区域 Cisco Nexus VXLAN EVPN Fabric 控制器：采集并检查 fabric，按意图与基线规划配置，分批次安全下发。\n\n默认采集目录：~/.local/share/gatework/fabric/latest\n配置文件：~/.gatework/fabric.yml（可选）",
+		Example:       "  fabric collect\n  fabric check --collect\n  fabric health --collect",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
+	root.SetGlobalNormalizationFunc(func(_ *pflag.FlagSet, name string) pflag.NormalizedName {
+		switch name {
+		case "config":
+			name = "settings"
+		}
+		return pflag.NormalizedName(name)
+	})
 	root.Version = ncli.Version()
-	root.Flags().Bool("version", false, "显示版本")
+	root.Flags().BoolP("version", "v", false, "显示版本")
 	root.SetVersionTemplate("fabric {{.Version}}\n")
+	root.PersistentFlags().Bool("quiet", false, "隐藏采集进度")
 	root.PersistentFlags().Bool("json", false, "输出 JSON")
 	root.PersistentFlags().String("settings", "", "工具运行设置 YAML 文件")
 	root.PersistentFlags().Bool("no-settings", false, "跳过自动发现的设置与凭据文件")
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
 	root.AddCommand(settings.Command(nbootstrap.Env{App: "fabric", Environ: e.environ, Home: e.home}, settings.Schema[bootstrap.Config]))
 	root.AddCommand(
-		newParse(e), newCollect(e), newSnapshot(e), newCheck(e), newBackup(e), newBaseline(e),
-		newAdopt(e), newPlan(e), newDeploy(e), newRollback(e),
+		newParse(e), newCollect(e), newCollection(e), newSnapshot(e), newCheck(e), newBaseline(e),
+		newAdopt(e), newDeploy(e), newRollback(e),
 		newNetwork(e), newTenant(e), newSwitch(e), newPort(e),
+		ncli.RetiredCommand("status", "fabric health"), ncli.RetiredCommand("backup", "fabric check --snapshot <备份快照>"),
+		ncli.RetiredCommand("plan", "fabric deploy plan"), ncli.RetiredCommand("import", "fabric adopt"),
 		newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e), newReport(e),
 	)
+	root.AddGroup(&cobra.Group{ID: "data", Title: "采集与数据"}, &cobra.Group{ID: "inspect", Title: "查询与检查"}, &cobra.Group{ID: "changes", Title: "规划与变更"})
+	for _, child := range root.Commands() {
+		switch child.Name() {
+		case "collect", "collection", "snapshot", "parse":
+			child.GroupID = "data"
+		case "baseline", "adopt", "plan", "deploy", "rollback":
+			child.GroupID = "changes"
+		case "check", "health", "diff", "locate", "path", "topology", "impact", "capacity", "report", "network", "tenant", "switch", "port":
+			child.GroupID = "inspect"
+		}
+	}
 	setDefaultArgs(root)
 	return root
 }

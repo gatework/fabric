@@ -1,6 +1,11 @@
 STANDARDS_DIR ?=
 include standard.mk
 
+# Use the sibling netops checkout when a local Go workspace is present.
+ifneq ($(wildcard go.work),)
+export GOWORK := $(CURDIR)/go.work
+endif
+
 .PHONY: fuzz corpus bench synth
 
 CHECK_EXTRA += fuzz

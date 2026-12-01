@@ -2,93 +2,128 @@ package workflow
 
 import (
 	"context"
-	"log/slog"
+	"errors"
+	"io/fs"
 	"net/netip"
-	"sync"
+	"path/filepath"
 	"time"
 
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/batch"
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
+	ndevice "github.com/gatework/netops/device"
 
 	"github.com/gatework/fabric/adapter/snapshot"
+	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/vendors/nxos"
 )
 
-// Collector reads every dimension of one switch.
+// Collector reads the ordered NX-OS probes in a single session.
 type Collector interface {
-	Collect(ctx context.Context) (map[string]string, error)
+	Collect(ctx context.Context) (capture.Capture, error)
 }
 
-// CollectRequest collects switches into a snapshot directory.
+// CollectRequest collects into an immutable batch. Reused captures have been
+// verified against every applicable dimension and the caller's age limit.
 type CollectRequest struct {
-	Targets  []netip.Addr
+	Targets  []ndevice.Device
 	Dial     func(netip.Addr) Collector
-	Store    *store.Store
+	Root     string
+	Reused   map[netip.Addr]capture.Capture
 	Parallel int
-	Now      func() time.Time
-	Logger   *slog.Logger
+	Started  func(netip.Addr)
+	Finished func(netip.Addr, bool)
 }
 
-// CollectResult is one switch's collection outcome.
-type CollectResult struct {
-	Mgmt     string `json:"mgmt"`
-	Commands int    `json:"commands"`
-	Error    string `json:"error,omitempty"`
-}
+// CollectResult binds the device and per-command receipts to this batch.
+type CollectResult = snapshot.DeviceReceipt
 
-// Collect reads every target concurrently and publishes each switch's
-// receipts in the snapshot layout. A failed switch keeps the outputs read
-// before the failure; its missing dimensions stay not requested.
-func Collect(ctx context.Context, req CollectRequest) []CollectResult {
-	if req.Parallel <= 0 {
-		req.Parallel = 8
+// Reusable reads the immutable former batch once. A failed, unknown,
+// tampered, undated or stale response authorizes no reuse for its device.
+func Reusable(ctx context.Context, root string, targets []ndevice.Device, now time.Time, maxAge time.Duration) (map[netip.Addr]capture.Capture, error) {
+	out := make(map[netip.Addr]capture.Capture)
+	if maxAge <= 0 || root == "" {
+		return out, nil
 	}
-	if req.Now == nil {
-		req.Now = time.Now
+	batchDir, err := filepath.EvalSymlinks(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return out, nil
 	}
-	if req.Logger == nil {
-		req.Logger = slog.New(slog.DiscardHandler)
-	}
-	out := make([]CollectResult, len(req.Targets))
-	sem := make(chan struct{}, req.Parallel)
-	var wg sync.WaitGroup
-	for i, addr := range req.Targets {
-		wg.Go(func() {
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				out[i] = CollectResult{Mgmt: addr.String(), Error: code(ctx.Err())}
-				return
-			}
-			defer func() { <-sem }()
-			out[i] = collectOne(ctx, req, addr)
-		})
-	}
-	wg.Wait()
-	return out
-}
-
-func collectOne(ctx context.Context, req CollectRequest, addr netip.Addr) CollectResult {
-	res := CollectResult{Mgmt: addr.String()}
-	outs, err := req.Dial(addr).Collect(ctx)
 	if err != nil {
-		res.Error = code(err)
+		return nil, err
 	}
-	commands := make([]string, 0, len(nxos.Probes()))
-	for _, p := range nxos.Probes() {
-		commands = append(commands, p.Command)
+	b, err := snapshot.ReadBatch(ctx, batchDir)
+	if err != nil {
+		return nil, err
 	}
-	files, encErr := snapshot.Encode(addr.String(), commands, outs, "", req.Now())
-	if encErr != nil {
-		res.Error = encErr.Error()
-		return res
+	failed := make(map[string]bool)
+	for _, r := range b.Devices {
+		failed[r.Mgmt] = r.Error != "" || !r.Stored
 	}
-	for rel, body := range files {
-		if _, err := req.Store.Write(ctx, rel, body); err != nil {
-			res.Error = code(err)
-			return res
+	for _, d := range targets {
+		if blocked, selected := failed[d.Mgmt.String()]; blocked || b.Devices != nil && !selected {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c, err := snapshot.Raw(ctx, filepath.Join(batchDir, d.Mgmt.String()))
+		if err != nil || len(c.Failures()) > 0 {
+			continue
+		}
+		if reusableCapture(ctx, c, now, maxAge) {
+			out[d.Mgmt] = c
 		}
 	}
-	res.Commands = len(files) / 2
-	req.Logger.InfoContext(ctx, "switch collected", "mgmt", res.Mgmt, "commands", res.Commands, "error", res.Error)
-	return res
+	return out, ctx.Err()
+}
+
+func reusableCapture(ctx context.Context, c capture.Capture, now time.Time, maxAge time.Duration) bool {
+	sw := nxos.Assemble(ctx, device.Identity{Mgmt: c.Host}, nxos.Outputs(ctx, c))
+
+	for _, probe := range nxos.Probes() {
+		if !sw.Has(probe.Dimension) {
+			return false
+		}
+		o, ok := c.Answer(probe.Command)
+		if !ok && sw.Configured() && nxos.Absent(sw.Config, probe.Dimension) {
+			continue
+		}
+		if !ok || o.RecordedAt.IsZero() || o.RecordedAt.After(now) || now.Sub(o.RecordedAt) > maxAge {
+			return false
+		}
+	}
+	return true
+}
+
+// Collect executes a bounded batch, retaining successful commands on partial failure.
+func Collect(ctx context.Context, req CollectRequest) ([]CollectResult, error) {
+	run := func(ctx context.Context, d ndevice.Device) (CollectResult, error) {
+		c, reused := req.Reused[d.Mgmt]
+		source := cache.SourceReused
+		var err error
+		if !reused {
+			source = cache.SourceCollected
+			c, err = req.Dial(d.Mgmt).Collect(ctx)
+		}
+		return snapshot.StoreCapture(ctx, req.Root, d, c, source, err)
+	}
+	events := batch.Events[CollectResult]{
+		Started: func(d ndevice.Device) {
+			if req.Started != nil {
+				req.Started(d.Mgmt)
+			}
+		},
+		Finished: func(r batch.Result[CollectResult]) {
+			if req.Finished != nil {
+				req.Finished(r.Device.Mgmt, r.State == batch.StateSucceeded)
+			}
+		},
+	}
+	rep, err := batch.Run(ctx, req.Targets, batch.Options[CollectResult]{Workers: req.Parallel, Task: run, Events: events})
+	out := make([]CollectResult, 0, len(rep.Results))
+	for _, r := range rep.Results {
+		out = append(out, r.Value)
+	}
+	return out, err
 }

@@ -48,7 +48,7 @@ func newSwitchShow(e env) *cobra.Command {
 			return nil
 		},
 	}
-	ff.bind(c, false)
+	ff.bindQuery(c, e, false)
 	c.Flags().StringVar(&basePath, "baseline", "", "基线文件")
 	c.Flags().BoolVarP(&verbose, "verbose", "v", false, "列出全部发现与会话")
 	c.Flags().BoolVar(&asJSON, "json", false, "输出 JSON")
