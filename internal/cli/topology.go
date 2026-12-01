@@ -60,13 +60,11 @@ func newTopology(e env) *cobra.Command {
 				}
 				out = nil
 			}
-			if printTopology(out, audits, view) > 0 {
-				return exit(ExitFindings, "")
-			}
+			printTopology(out, audits, view)
 			return nil
 		},
 	}
-	ff.bind(c, true)
+	ff.bindQuery(c, e, true)
 	c.Flags().StringVar(&region, "region", "", "只看一个区域")
 	c.Flags().StringVar(&view.sw, "switch", "", "以一台交换机为根画出它的全部邻居")
 	c.Flags().BoolVar(&view.detail, "detail", false, "列出每个故障的两端详情、原因、影响与处置建议")

@@ -2,6 +2,8 @@
 
 多区域 Cisco Nexus VXLAN EVPN Fabric 控制器：采集与检查 fabric，按声明式意图与基线规划配置，分批次安全下发，并支持一键原子回滚。取代 go-vxlan（见 [ADR 0001](docs/adr/0001-replace-go-vxlan.md)）。
 
+查询默认读取 `~/.local/share/gatework/fabric/latest`。运行 `fabric health` 查看已有观测，运行 `fabric health --collect` 先采集再评估。用 `fabric collection status` 查看最近一次完成的采集或导入，即使全部目标失败也可检查其覆盖度、观测时间和失败目标。
+
 ## 能做什么
 
 | 能力 | 命令 | 说明 |
@@ -15,39 +17,40 @@
 | 检查 | `fabric check` | 42 条规则：VNI 配置链、运行状态、vPC/VTEP、安全、跨 VTEP 一致性、意图/基线偏差、相对上次采集的退化 |
 | 存量纳管 | `fabric adopt` | 从现网反推意图草稿，分歧列为冲突，不猜测 |
 | 基线 | `fabric baseline derive` | 按现网多数值生成黄金配置草稿（默认 → 角色 → 区域 → 区域内角色） |
-| 规划 | `fabric plan` | 意图（+基线）→ 每台交换机有序操作 → 模拟收敛 + 安全检查 → NX-OS 命令与回滚脚本 → 分批 |
-| 下发 | `fabric deploy` | 默认预览；`--apply --confirm <计划ID>` 才写入。checkpoint → 逐行写入 → 回读验证 → 健康门限；任一失败停止后续批次 |
-| 回滚 | `fabric rollback` | `rollback running-config checkpoint <名> atomic` |
+| 规划 | `fabric deploy plan` | 意图（+基线）→ 每台交换机有序操作 → 模拟收敛 + 安全检查 → NX-OS 命令与回滚脚本 → 分批 |
+| 下发 | `fabric deploy` | 以 `fabric deploy apply --plan <目录> --confirm <计划ID>` 执行。checkpoint → 逐行写入 → 回读验证 → 健康门限；任一失败停止后续批次 |
+| 回滚 | `fabric rollback plan`、`fabric rollback apply` | `rollback running-config checkpoint <名> atomic` |
 | 互斥与授权 | `--authz`、`--lease-ttl` | 下发与回滚前取跨工具设备租约（与 wireless、firemon 共享）；可选按角色和站点授权，见 `examples/authz.yml` |
 
-所有视图先给结论再给明细，末尾给出下一步命令。`check` 支持 `--switch`、`--severity` 过滤；`status` 列出每台交换机的主要问题。交换机名、区域名与级别支持 Tab 补全（`fabric completion zsh|bash|fish`），补全读取 `--intent` 或 `fabric.yml` 中的意图。
+所有视图先给结论再给明细，末尾给出下一步命令。`check` 支持 `--switch`、`--severity` 过滤；`health` 列出每台交换机的主要问题。交换机名、区域名与级别支持 Tab 补全（`fabric completion zsh|bash|fish`），补全读取 `--intent` 或 `fabric.yml` 中的意图。
 
 ## 日常业务（类似无线控制器的集中管理）
 
 ```sh
 # 新增分布式网关：所有 VTEP 无差别下发 VLAN + L2VNI + anycast 网关，主机就近接入、本地转发
-fabric network add --intent intent.yaml --snapshot snap/ --region dc1 --name db --tenant PROD --gateway 10.10.60.1/24
+fabric network add apply --intent intent.yaml --snapshot snap/ --region dc1 --name db --tenant PROD --gateway 10.10.60.1/24
 # 新 leaf 上线（自动分配 loopback、互联 /31、vPC 域），导出 day-0 配置
-fabric switch add  --intent intent.yaml --snapshot snap/ --region dc1 --name LEF31 --mgmt 10.0.0.31 --role leaf \
+fabric switch add apply  --intent intent.yaml --snapshot snap/ --region dc1 --name LEF31 --mgmt 10.0.0.31 --role leaf \
                    --vpc-peer LEF30 --uplink Ethernet1/49=SPN01:Ethernet1/31 --uplink Ethernet1/50=SPN02:Ethernet1/31
 fabric switch day0 --intent intent.yaml --name LEF31 -o LEF31.cfg
 # 服务器双归 vPC 接入（po/vPC 号自动分配，所需网络自动扩展）
 fabric port free   --intent intent.yaml --snapshot snap/ --switch LEF01
-fabric port assign --intent intent.yaml --snapshot snap/ --vpc LEF01 --member LEF01:Eth1/10 --member LEF02:Eth1/10 \
+fabric port assign apply --intent intent.yaml --snapshot snap/ --vpc LEF01 --member LEF01:Eth1/10 --member LEF02:Eth1/10 \
                    --profile server-trunk --description DB-01
 ```
 
-每条命令：校验（意图 + 现网）→ 自动分配 → 更新意图（保留 .bak）→ 只为这次变更生成计划（不夹带存量偏差）→ `fabric deploy` 分批下发。
+每个意图操作都支持 `plan` 预览和 `apply` 更新本地意图。例如 `fabric network add plan` 展示候选变更，`fabric network add apply` 保存意图及其备份，并为受影响的交换机生成计划。用 `fabric deploy apply` 单独执行设备下发。
 
 ## 保障与治理
 
 ```sh
-fabric status   --snapshot snap/ --intent intent.yaml           # 全网健康评分（证据不全显示未知）
+fabric health   --snapshot snap/ --intent intent.yaml           # 全网健康评分（证据不全显示未知）
+fabric health   --collect --intent intent.yaml --json --quiet   # 在线采集，输出健康数据与本批回执
 fabric locate   10.1.44.23 --snapshot snap/ --intent intent.yaml # 终端在哪台交换机哪个口
 fabric topology --snapshot snap/ --intent intent.yaml           # 布线审计 + leaf×spine 矩阵
 fabric capacity --snapshot snap/ --intent intent.yaml           # 资源池与单机规模
-fabric plan ... --ticket CHG-123 --reason "新增 DB 网段" --window 22:00-06:00
-fabric deploy --plan DIR --apply --confirm ID [--ack-risk] [--emergency --emergency-reason ...]
+fabric deploy plan ... --ticket CHG-123 --reason "新增 DB 网段" --window 22:00-06:00
+fabric deploy apply --plan DIR --confirm ID [--ack-risk] [--emergency --emergency-reason ...]
 fabric report deploy --journal executions/<批次> --format markdown  # 变更复盘
 ```
 
@@ -57,27 +60,29 @@ fabric report deploy --journal executions/<批次> --format markdown  # 变更�
 
 ```sh
 export NC_DEVICE_USERNAME=... NC_DEVICE_PASSWORD=...
-fabric collect --host 198.51.100.11 --host 198.51.100.12 -o snapshots
-fabric adopt  --snapshot snapshots/<批次> -o intent.yaml        # 审阅冲突，改区域名
-fabric baseline derive --snapshot snapshots/<批次> --intent intent.yaml -o baseline.yaml
-fabric check   --snapshot snapshots/<批次> --intent intent.yaml --baseline baseline.yaml
+fabric collect --select 198.51.100.11 --select 198.51.100.12
+fabric adopt  -o intent.yaml        # 审阅冲突，改区域名
+fabric baseline derive --intent intent.yaml -o baseline.yaml
+fabric check   --intent intent.yaml --baseline baseline.yaml
 # 在 intent.yaml 中新增网络后：
-fabric plan    --snapshot snapshots/<批次> --intent intent.yaml -o plans
-fabric deploy  --plan plans/<计划目录>                          # 预览
-fabric deploy  --plan plans/<计划目录> --apply --confirm <计划ID>
+fabric deploy plan --intent intent.yaml -o plans
+fabric deploy plan --plan plans/<计划目录>                          # 预览
+fabric deploy apply --plan plans/<计划目录> --confirm <计划ID>
 ```
 
-常用文件写进 `~/.gatework/fabric.yml` 后可省略对应参数：`intent`、`baseline`、`policy`、`snapshot`、`known_hosts` 是同名参数的默认值，采集快照、计划与执行记录默认写到 `~/.local/share/gatework/fabric/{snapshots,plans,executions}`；凭据放在同目录的 `.env`（0600）。用 `--settings FILE` 指定工具运行设置。省略时按 `$FABRIC_CONFIG` → `./fabric.yml` → `~/.gatework/fabric.yml` 查找，示例见 [examples/fabric.yml](examples/fabric.yml)。
+`collect` 使用意图中的交换机清单。`--select` 和 `--exclude` 对采集、本地查询和批次比较使用同一组选项。两者都可重复，支持名称、管理地址、网段、地址范围、厂家、型号、站点、角色和标签。排除优先。例如 `fabric health --select "site=dc1,role=leaf" --exclude "label:maintenance=yes"` 检查 dc1 中未标记维护的叶交换机，配合 `--collect` 时只连接这些设备。标签来自意图的 `switches[].labels` 或采集回执。`health --collect --max-age 10m` 可复用经过完整性校验、所有适用维度均完整且在十分钟内的观测。设备拒绝命令、会话中断或证据损坏时，结果标出失败和受影响的维度。依赖选区外交换机的健康指标显示为未知。
 
-用 `fabric snapshot import --backup-dir DIR` 将 NX-OS 配置备份导入独立快照。有 `plan.json` 时仅检查清单所选且有备份的文件，按清单中的管理 IP 写入；没有清单时，文件名以管理 IP 结尾（如 `leaf-192.0.2.1.txt`），支持 `.txt`、`.cfg` 与 `.conf`。导入仅记录运行配置；同一地址出现两份匹配配置时整批失败。命令在 `--output`（默认取设置项 `snapshots`）下创建新目录，将路径写到标准输出，可直接传给 `fabric status --snapshot`。
+文本采集在 stderr 输出并发、进度和耗时，在 stdout 输出一次采集目录。`--parallel 16` 覆盖设置项 `parallel`。`--collection-dir DIR` 指定批次根目录。按 Ctrl+C 后输出一次数量汇总。自动化可用 `--json --quiet`，其中 `result` 是领域结果。带采集的查询在 `freshness.collection.devices` 中给出设备、命令、维度、观测时间、证据来源和落盘回执。`freshness.path` 是可重放的批次路径。
 
-将备份快照目录配置为 `backup_snapshot` 后，运行 `fabric backup` 即可检查备份；`--json`、`--region` 等选项与 `fabric check` 相同。
+常用文件写进 `~/.gatework/fabric.yml` 后可省略对应参数：`intent`、`baseline`、`policy`、`snapshot`、`known_hosts` 是同名参数的默认值，`collection_dir` 可覆盖本工具的采集目录。配置与运行状态放在同一批次，默认通过 `~/.local/share/gatework/fabric/latest` 读取。每次正常结束且有可读设备回显时更新此入口，设备范围与本次采集目标一致。`GATEWORK_COLLECTIONS_DIR` 可更改公共根目录。计划与执行记录分别保存在 `~/.local/share/gatework/fabric/{plans,executions}`；凭据放在设置文件旁的 `.env`（0600）。用 `--settings FILE` 指定工具运行设置。省略时按 `$FABRIC_CONFIG` → `./fabric.yml` → `~/.gatework/fabric.yml` 查找，示例见 [examples/fabric.yml](examples/fabric.yml)。
+
+用 `fabric snapshot import <目录>` 导入 NX-OS 配置备份或逐设备的运行态快照。对于命令快照，导入会核验文件字节数与摘要，并保留每条命令的原始时间和失败回执。它使用公共备份清单与文件校验器，将原始观测时间写入快照。最新导入批次可用 `fabric check` 检查。查看指定历史批次可用 `fabric check --snapshot <批次目录>`。配置备份仅能提供配置维度的证据。
 
 意图示例见 [testdata/intent.yaml](testdata/intent.yaml)，整体设计见 [docs/design.md](docs/design.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
 
 ## 退出码
 
-`0` 成功；`1` 证据不完整（部分规则未运行或采集失败）；`2` 错误；`3` 存在发现、意图草稿未通过校验或下发未全部完成；`130` 中断。
+`0` 表示报告完成。`1` 表示执行失败或证据不完整。`2` 表示用法或配置有误。`check` 和 `health` 接受显式阈值，例如 `--fail-on high`。证据完整且有发现达到阈值时返回 `3`。中断返回 `130`。
 
 ## 开发
 

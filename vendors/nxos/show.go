@@ -79,6 +79,9 @@ func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, tex
 		return evidence.StatusUnsupported, []evidence.Issue{{Code: IssueUnsupported}}
 	}
 	if dim == device.DimConfig {
+		if blank(text) {
+			return evidence.StatusFailed, []evidence.Issue{{Code: IssueConfigMalformed}}
+		}
 		cfg, err := ParseConfig(ctx, text)
 		if err != nil {
 			return evidence.StatusFailed, []evidence.Issue{{Code: IssueConfigMalformed}}

@@ -2,10 +2,13 @@ package snapshot_test
 
 import (
 	"context"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/gatework/netops/capture"
 
 	"github.com/gatework/fabric/adapter/snapshot"
 )
@@ -17,21 +20,12 @@ func TestEncodeReadRoundTrip(t *testing.T) {
 		"show nve peers":      "show nve peers\r\nInterface Peer-IP State\r\nnve1 10.0.0.1 Up\r\nleaf1# ",
 		"show running-config": "hostname leaf1\n",
 	}
-	files, err := snapshot.Encode("192.0.2.1", []string{"show running-config", "show vpc brief", "show nve peers"}, outputs, "leaf1# ", time.Unix(0, 0))
-	if err != nil {
+	c := capture.Capture{Host: netip.MustParseAddr("192.0.2.1"), Prompt: "leaf1# "}
+	for _, command := range []string{"show running-config", "show nve peers"} {
+		c.Outputs = append(c.Outputs, capture.Output{Command: command, Raw: outputs[command], RecordedAt: time.Unix(0, 0)})
+	}
+	if err := snapshot.Write(t.Context(), root, c); err != nil {
 		t.Fatal(err)
-	}
-	for rel, body := range files {
-		p := filepath.Join(root, rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, body, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, ok := files["192.0.2.1/02-show-nve-peers.output"]; !ok {
-		t.Fatalf("numbering skips absent commands: %v", files)
 	}
 	caps, err := snapshot.ReadAll(context.Background(), root)
 	if err != nil {
@@ -64,5 +58,32 @@ func TestClean(t *testing.T) {
 	got := snapshot.Clean("show x\r\r\nline\r\n\rSW-1(config)# ", "show x", "")
 	if got != "line" {
 		t.Errorf("clean = %q", got)
+	}
+}
+
+func TestReadRejectsDeclaredFailureAndWrongSize(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "192.0.2.77")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "01-config")
+	if err := os.WriteFile(path+".output", []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".json", []byte(`{"command":"x","bytes":3,"success":false,"error":"rejected"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := snapshot.Read(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.Outputs["x"]; ok {
+		t.Fatal("declared failure was read as a successful configuration")
+	}
+	if err := os.WriteFile(path+".json", []byte(`{"command":"x","bytes":2,"success":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapshot.Read(dir); err == nil {
+		t.Fatal("declared length mismatch was accepted")
 	}
 }

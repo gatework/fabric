@@ -2,23 +2,20 @@ package cli
 
 import (
 	"fmt"
-	"net/netip"
 	"os"
 	"slices"
 	"strings"
 	"time"
 
-	nboot "github.com/gatework/netops/bootstrap"
 	ncli "github.com/gatework/netops/cli"
 
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/store/disk"
 
 	"github.com/gatework/fabric"
-	"github.com/gatework/fabric/adapter/snapshot"
 	"github.com/gatework/fabric/baseline"
 	"github.com/gatework/fabric/check"
 	"github.com/gatework/fabric/device"
@@ -27,6 +24,7 @@ import (
 	"github.com/gatework/fabric/report"
 	"github.com/gatework/fabric/rollout"
 	"github.com/gatework/fabric/vendors/nxos"
+	"github.com/gatework/netops/capture"
 )
 
 func jsonRequested(cmd *cobra.Command) bool {
@@ -35,6 +33,9 @@ func jsonRequested(cmd *cobra.Command) bool {
 }
 
 func writeJSON(cmd *cobra.Command, v any) error {
+	if o := observationOf(cmd); o != nil {
+		return ncli.WriteCommandResult(cmd, v, o)
+	}
 	return ncli.WriteCommandResult(cmd, v, nil)
 }
 
@@ -46,9 +47,12 @@ func newParse(e env) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			body, err := os.ReadFile(file)
 			if err != nil {
-				return err
+				return exit(ExitIncomplete, "%s", err)
 			}
-			text := snapshot.Clean(string(body), show, "")
+			text, err := nxos.Body(cmd.Context(), capture.Output{Raw: string(body), Command: show})
+			if err != nil {
+				return exit(ExitIncomplete, "%s", err)
+			}
 			if show == "" {
 				cfg, err := nxos.ParseConfig(cmd.Context(), text)
 				if err != nil {
@@ -80,169 +84,34 @@ func sshFlags(c *cobra.Command, s *bootstrap.SSH) {
 	c.Flags().DurationVar(&s.CommandTimeout, "command-timeout", 120*time.Second, "单条命令超时")
 }
 
-func newCollect(e env) *cobra.Command {
-	var environment string
-	var selectors []string
-	var intentPath, output string
-	var hosts []string
-	var parallel int
-	var ssh bootstrap.SSH
-	c := &cobra.Command{
-		Use:   "collect",
-		Short: "采集交换机运行配置与运行状态到快照目录",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			env := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
-			profile, err := env.ReadEnvironment(cmd.Context(), environment, "")
-			if err != nil {
-				return err
-			}
-			if profile != nil {
-				if cmd.Flags().Changed("intent") {
-					return fmt.Errorf("环境采集使用设备清单，请用 --select 选择设备")
-				}
-				return collectEnvironment(cmd, e, env, *profile, append(selectors, hosts...), output, parallel)
-			}
-			if len(selectors) > 0 {
-				return fmt.Errorf("--select 需要设备环境")
-			}
-			if len(hosts) > 0 && !cmd.Flags().Changed("intent") {
-				// A configured intent names the default targets; explicit
-				// hosts replace them instead of adding to them.
-				intentPath = ""
-			}
-			targets, err := collectTargets(intentPath, hosts)
-			if err != nil {
-				return err
-			}
-			creds, err := e.credentials(cmd.Context())
-			if err != nil {
-				return err
-			}
-			dial, err := ssh.Collector(creds)
-			if err != nil {
-				return err
-			}
-			st, err := store.NewBatch(output, time.Now())
-			if err != nil {
-				return err
-			}
-			results := workflow.Collect(cmd.Context(), workflow.CollectRequest{
-				Targets: targets, Dial: dial, Store: st, Parallel: parallel,
-			})
-			return reportCollection(cmd, e, st.Root(), results)
-		},
-	}
-	c.Flags().StringVar(&environment, "environment", "", "设备清单与缓存所属环境")
-	c.Flags().StringArrayVar(&selectors, "select", nil, "设备选择器，可重复")
-	c.Flags().StringVar(&intentPath, "intent", "", "意图文件（采集其中全部交换机）")
-	c.Flags().StringSliceVar(&hosts, "host", nil, "交换机管理地址，可重复")
-	c.Flags().StringVarP(&output, "output", "o", "snapshots", "快照根目录")
-	c.Flags().IntVarP(&parallel, "parallel", "p", 8, "并发数")
-	sshFlags(c, &ssh)
-	return c
-}
-
-func reportCollection(cmd *cobra.Command, e env, path string, results []workflow.CollectResult) error {
-	machine := jsonRequested(cmd)
-	failed := 0
-	for _, r := range results {
-		if r.Error != "" {
-			failed++
-			if !machine {
-				if _, err := fmt.Fprintf(e.stdout, "  %s 失败：%s（已保存 %d 条命令）\n", r.Mgmt, r.Error, r.Commands); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	if machine {
-		if err := writeJSON(cmd, map[string]any{"path": path, "devices": results, "failed": failed}); err != nil {
-			return err
-		}
-	} else {
-		if _, err := fmt.Fprintf(e.stdout, "采集完成：%d 台成功，%d 台失败，快照目录 %s\n", len(results)-failed, failed, path); err != nil {
-			return err
-		}
-	}
-	if failed > 0 {
-		return exit(ExitIncomplete, "")
-	}
-	return nil
-}
-
-func collectTargets(intentPath string, hosts []string) ([]netip.Addr, error) {
-	var out []netip.Addr
-	for _, h := range hosts {
-		a, err := netip.ParseAddr(h)
-		if err != nil {
-			return nil, fmt.Errorf("管理地址 %q 无效", h)
-		}
-		out = append(out, a)
-	}
-	in, err := bootstrap.ReadIntent(intentPath)
-	if err != nil {
-		return nil, err
-	}
-	if in != nil {
-		for _, r := range in.Regions {
-			for _, s := range r.Switches {
-				out = append(out, s.Mgmt.Addr)
-			}
-		}
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("请用 --intent 或 --host 指定交换机")
-	}
-	return out, nil
-}
-
-type fleetFlags struct {
-	snapshot string
-	intent   string
-	bits     int
-}
-
-func (f *fleetFlags) bind(c *cobra.Command, needIntent bool) {
-	c.Flags().StringVar(&f.snapshot, "snapshot", "", "快照目录（每台交换机一个子目录）")
-	c.Flags().StringVar(&f.intent, "intent", "", "意图文件")
-	c.Flags().IntVar(&f.bits, "subnet-bits", 24, "无意图时按管理地址前缀长度划分区域")
-	_ = c.MarkFlagRequired("snapshot")
-	if needIntent {
-		_ = c.MarkFlagRequired("intent")
-	}
-}
-
-// load reads the snapshot; dims limits parsing (nil reads everything).
-func (f *fleetFlags) load(cmd *cobra.Command, dims []evidence.Dimension) (*workflow.Fleet, error) {
-	in, err := bootstrap.ReadIntent(f.intent)
-	if err != nil {
-		return nil, err
-	}
-	return workflow.LoadSnapshot(cmd.Context(), f.snapshot, in, workflow.LoadOptions{SubnetBits: f.bits, Dimensions: dims})
-}
-
 func newCheck(e env) *cobra.Command {
-	var ff fleetFlags
+	var source fleetFlags
 	var basePath, prevPath, policyPath, region, only, minSeverity string
 	var verbose, asJSON bool
 	c := &cobra.Command{
-		Use:   "check",
-		Short: "检查配置关系、运行状态、一致性，以及与意图/基线的偏差",
+		Use: "check", Args: cobra.NoArgs,
+		Short: "按策略检查配置关系、意图一致性、基线偏差及运行约束",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			fleet, err := ff.load(cmd, nil)
-			if err != nil {
-				return err
-			}
-			req := workflow.CheckRequest{Fleet: fleet, Region: region}
+			var err error
+			req := workflow.CheckRequest{Region: region}
 			if req.Baseline, err = bootstrap.ReadBaseline(basePath); err != nil {
 				return err
 			}
 			if req.Policy, err = bootstrap.ReadPolicy(policyPath); err != nil {
 				return err
 			}
+			fleet, err := source.load(cmd, nil)
+			if err != nil {
+				return err
+			}
+			req.Fleet = fleet
 			if prevPath != "" {
-				if req.Previous, err = workflow.LoadSnapshot(cmd.Context(), prevPath, fleet.Intent, workflow.LoadOptions{SubnetBits: ff.bits}); err != nil {
+				sel, err := ncli.DeviceSelector(cmd)
+				if err != nil {
 					return err
+				}
+				if req.Previous, err = workflow.LoadSnapshot(cmd.Context(), prevPath, fleet.Intent, workflow.LoadOptions{SubnetBits: source.bits, Selector: sel}); err != nil {
+					return exit(ExitIncomplete, "%s", err)
 				}
 			}
 			if only != "" && region == "" {
@@ -254,28 +123,21 @@ func newCheck(e env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if rep, err = filterCheck(rep, fleet, only, minSeverity); err != nil {
+			if rep, err = filterCheck(rep, fleet, only, ""); err != nil {
 				return err
 			}
-			if asJSON {
-				err = writeJSON(cmd, rep)
-			} else {
-				err = report.Check(e.stdout, rep, report.CheckOptions{Verbose: verbose})
-			}
+			view, err := filterCheck(rep, fleet, "", minSeverity)
 			if err != nil {
 				return err
 			}
-			switch {
-			case rep.Incomplete():
-				return exit(ExitIncomplete, "")
-			case len(rep.Findings()) > 0:
-				return exit(ExitFindings, "")
-			default:
-				return nil
+			if err = renderCheck(cmd, e, view, asJSON, verbose); err != nil {
+				return err
 			}
+			return assessmentOutcome(cmd, rep.Incomplete() || (source.collection != nil && source.collection.Failed > 0), rep.Findings())
 		},
 	}
-	ff.bind(c, false)
+	source.bindQuery(c, e, false)
+	severityFlag(c)
 	c.Flags().StringVar(&basePath, "baseline", "", "基线文件")
 	c.Flags().StringVar(&prevPath, "previous", "", "上一次采集的快照目录，用于发现运行状态退化")
 	c.Flags().StringVar(&policyPath, "policy", "", "规则策略文件（启用/停用、级别、参数）")
@@ -290,12 +152,11 @@ func newCheck(e env) *cobra.Command {
 	return c
 }
 
-func newBackup(e env) *cobra.Command {
-	c := newCheck(e)
-	c.Use = "backup"
-	c.Short = "检查备份配置，默认读取 fabric.yml 的 backup_snapshot"
-	c.Args = cobra.NoArgs
-	return c
+func renderCheck(cmd *cobra.Command, e env, rep check.Report, asJSON, verbose bool) error {
+	if asJSON {
+		return writeJSON(cmd, rep)
+	}
+	return report.Check(e.stdout, rep, report.CheckOptions{Verbose: verbose})
 }
 
 func writeOutput(cmd *cobra.Command, path string, body []byte) error {
@@ -306,7 +167,7 @@ func writeOutput(cmd *cobra.Command, path string, body []byte) error {
 		_, err := cmd.OutOrStdout().Write(body)
 		return err
 	}
-	if err := os.WriteFile(path, body, 0o600); err != nil {
+	if _, err := disk.WriteFile(cmd.Context(), path, body); err != nil {
 		return exit(ExitIncomplete, "%s", err)
 	}
 	if jsonRequested(cmd) {
@@ -344,9 +205,8 @@ func newAdopt(e env) *cobra.Command {
 	var ff fleetFlags
 	var output string
 	c := &cobra.Command{
-		Use:     "adopt",
-		Aliases: []string{"import"},
-		Short:   "从现网反推意图草稿（存量 fabric 纳管）",
+		Use:   "adopt",
+		Short: "从现网反推意图草稿（存量 fabric 纳管）",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ff.intent = ""
 			fleet, err := ff.load(cmd, workflow.ConfigOnly())
@@ -369,7 +229,7 @@ func newAdopt(e env) *cobra.Command {
 				return err
 			}
 			if verr := in.Validate(); verr != nil {
-				return exit(ExitFindings, "草稿未通过校验，请先修正：%v", verr)
+				return exit(ExitIncomplete, "草稿未通过校验，请先修正：%v", verr)
 			}
 			return nil
 		},
@@ -381,7 +241,7 @@ func newAdopt(e env) *cobra.Command {
 
 func newPlan(e env) *cobra.Command {
 	var ff fleetFlags
-	var basePath, region, output string
+	var basePath, region, output, existing string
 	var switches []string
 	var prune bool
 	var strategy rollout.Strategy
@@ -390,6 +250,12 @@ func newPlan(e env) *cobra.Command {
 		Use:   "plan",
 		Short: "按意图（与基线）生成经过闭环验证的分批变更计划",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if existing != "" {
+				return previewPlan(cmd, e, existing)
+			}
+			if ff.intent == "" {
+				return fmt.Errorf("生成计划需要 --intent，预览已有计划使用 --plan")
+			}
 			fleet, err := ff.load(cmd, workflow.ImpactDimensions())
 			if err != nil {
 				return err
@@ -430,11 +296,12 @@ func newPlan(e env) *cobra.Command {
 			if machine {
 				return writeJSON(cmd, map[string]any{"plan": b, "path": st.Root()})
 			}
-			_, _ = fmt.Fprintf(e.stdout, "\n计划 %s 已写入 %s\n下发：fabric deploy --plan %s --apply --confirm %s\n", b.ID, st.Root(), st.Root(), b.ID)
+			_, _ = fmt.Fprintf(e.stdout, "\n计划 %s 已写入 %s\n下发：fabric deploy apply --plan %s --confirm %s\n", b.ID, st.Root(), st.Root(), b.ID)
 			return nil
 		},
 	}
-	ff.bind(c, true)
+	ff.bind(c, false)
+	c.Flags().StringVar(&existing, "plan", "", "预览已生成的计划目录")
 	c.Flags().StringVar(&basePath, "baseline", "", "基线文件（同时纠正基线偏差）")
 	c.Flags().StringVar(&region, "region", "", "只规划一个区域")
 	c.Flags().StringSliceVar(&switches, "switch", nil, "只规划这些交换机，可重复")
@@ -444,6 +311,19 @@ func newPlan(e env) *cobra.Command {
 	c.Flags().StringVarP(&output, "output", "o", "plans", "计划根目录")
 	rf.bind(c)
 	return c
+}
+
+func previewPlan(cmd *cobra.Command, e env, existing string) error {
+	b, err := workflow.ReadBundle(existing)
+	if err != nil {
+		return err
+	}
+	if jsonRequested(cmd) {
+		return writeJSON(cmd, map[string]any{"plan": b, "path": existing})
+	}
+	printBundle(e, b)
+	_, err = fmt.Fprintf(e.stdout, "预览模式，执行使用 fabric deploy apply --plan %s --confirm %s\n", existing, b.ID)
+	return err
 }
 
 func printBundle(e env, b *workflow.Bundle) {

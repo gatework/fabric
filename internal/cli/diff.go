@@ -3,7 +3,7 @@ package cli
 import (
 	"fmt"
 	"io"
-	"slices"
+
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -12,8 +12,8 @@ import (
 	"github.com/gatework/netops/term"
 
 	"github.com/gatework/fabric/delta"
-	"github.com/gatework/fabric/internal/bootstrap"
 	"github.com/gatework/fabric/internal/workflow"
+	ncli "github.com/gatework/netops/cli"
 )
 
 func newDiff(e env) *cobra.Command {
@@ -25,16 +25,20 @@ func newDiff(e env) *cobra.Command {
 		Short: "两次采集之间变了什么：逐台交换机的配置变更（按配置块）与运行状态变化（端口、OSPF、BGP EVPN、NVE、终端迁移）",
 		Long: "比较 --from 指定的旧快照与 --snapshot 指定的新快照（默认 fabric.yml 中的 snapshot）。\n" +
 			"配置按配置块对比（ACL 条目顺序敏感），密码、community 等敏感内容已遮蔽；运行状态只在两份快照都采集到时比较，否则显示未采集。\n" +
-			"有变化的交换机按“丢失项多、变更行多”排序；--switch 或 -v 显示配置明细。有变化时退出码为 3。",
-		Example: "  fabric diff --from ~/.local/share/gatework/fabric/snapshots/backup-2026-10-14\n  fabric diff --from <旧快照> --switch SHA2-BDR02",
+			"有变化的交换机按“丢失项多、变更行多”排序；--switch 或 -v 显示配置明细。",
+		Example: "  fabric diff --from ~/.local/share/gatework/fabric/2026-10-14_09-00-00\n  fabric diff --from <旧快照> --switch SHA2-BDR02",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			in, err := bootstrap.ReadIntent(ff.intent)
+			current, err := ff.load(cmd, nil)
 			if err != nil {
 				return err
 			}
-			rep, err := workflow.Diff(cmd.Context(), workflow.DiffRequest{From: from, To: ff.snapshot, Intent: in, SubnetBits: ff.bits, Switch: only})
+			sel, err := ncli.DeviceSelector(cmd)
 			if err != nil {
 				return err
+			}
+			rep, err := workflow.Diff(cmd.Context(), workflow.DiffRequest{From: from, To: ff.snapshot, Intent: current.Intent, SubnetBits: ff.bits, Switch: only, Current: current, Selector: sel})
+			if err != nil {
+				return exit(ExitIncomplete, "%s", err)
 			}
 			if asJSON {
 				if err := writeJSON(cmd, rep); err != nil {
@@ -43,13 +47,10 @@ func newDiff(e env) *cobra.Command {
 			} else {
 				printDiff(e.stdout, rep, from, verbose || only != "")
 			}
-			if slices.ContainsFunc(rep.Switches, delta.Switch.Changed) {
-				return exit(ExitFindings, "")
-			}
 			return nil
 		},
 	}
-	ff.bind(c, false)
+	ff.bindQuery(c, e, false)
 	c.Flags().StringVar(&from, "from", "", "旧快照目录（对比基准）")
 	c.Flags().StringVar(&only, "switch", "", "只看一台交换机，并显示配置明细")
 	c.Flags().BoolVarP(&verbose, "verbose", "v", false, "显示每台交换机的配置明细")

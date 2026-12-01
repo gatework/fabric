@@ -61,15 +61,15 @@ Every rule can be disabled, re-graded or tuned with a netops policy file (`--pol
 ## Day-2 operations (provisioning)
 
 ```
-fabric network add | remove      distributed anycast gateway on every VTEP (or a subset)
-fabric tenant add                tenant VRF with allocated L3VNI and core VLAN
-fabric switch add | remove       leaf / border / spine on- and off-boarding, uplinks, vPC pairing
+fabric network add|remove plan|apply      distributed anycast gateway on every VTEP (or a subset)
+fabric tenant add plan|apply     tenant VRF with allocated L3VNI and core VLAN
+fabric switch add|remove plan|apply       leaf / border / spine on- and off-boarding, uplinks, vPC pairing
 fabric switch day0               full configuration for a factory switch (POAP / console)
-fabric port assign | release     port, LACP bundle or vPC bundle; profile or explicit VLANs
+fabric port assign|release plan|apply     port, LACP bundle or vPC bundle; profile or explicit VLANs
 fabric port free                 assignable ports, quiet ones first
 ```
 
-Each command: validate against intent (+ snapshot) → allocate from region pools → write the intent (`.bak` kept) → plan only the change on the affected observed switches (ADR 0006). Underlay management and day-0 are ADR 0007; ports and vPC are ADR 0008.
+The plan subcommand previews allocations and affected switches. The apply subcommand updates the local intent, preserves its previous version as `.bak`, and saves the plan for the affected devices (ADR 0006). Underlay management and day-0 are ADR 0007; ports and vPC are ADR 0008.
 
 | Package | Role | May import |
 |---|---|---|
@@ -79,7 +79,7 @@ Each command: validate against intent (+ snapshot) → allocate from region pool
 ## Assure and govern
 
 ```
-fabric status     health per switch and region: control-plane ratios, findings, 0-100 score (ADR 0009)
+fabric health     health per switch and region: control-plane ratios, findings, 0-100 score (ADR 0009)
 fabric locate     MAC/IP → attaching switch and port (vPC aware), remote VTEPs, anomalies
 fabric topology   intent links vs CDP and both ends' config; leaf × spine matrix
 fabric capacity   pools and per-switch scale (VLAN, ports, MAC, NVE peers, bundles)

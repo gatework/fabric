@@ -26,11 +26,11 @@ func newReport(e env) *cobra.Command {
 			}
 			body, err := os.ReadFile(filepath.Join(journal, "deploy.json"))
 			if err != nil {
-				return err
+				return exit(ExitIncomplete, "%s", err)
 			}
 			var rep workflow.DeployReport
 			if err := json.Unmarshal(body, &rep); err != nil {
-				return exit(ExitError, "执行记录无法解析：%v", err)
+				return exit(ExitIncomplete, "执行记录无法解析：%v", err)
 			}
 			if jsonRequested(cmd) {
 				return writeJSON(cmd, rep)
@@ -114,7 +114,7 @@ func renderPIR(rep workflow.DeployReport, md bool) string {
 			line("第 %d 批 %-16s %-10s %-8s %s %s", r.Wave, r.Switch, outcomeText(r.Outcome), dur, healthDelta(r.Before, r.After), note)
 		}
 		if r.Checkpoint != "" && r.Outcome != workflow.OutcomeVerified && r.Outcome != workflow.OutcomeSkipped {
-			rollbacks = append(rollbacks, fmt.Sprintf("fabric rollback --switch %s --checkpoint %s", r.Mgmt, r.Checkpoint))
+			rollbacks = append(rollbacks, fmt.Sprintf("fabric rollback apply --switch %s --checkpoint %s", r.Mgmt, r.Checkpoint))
 		}
 	}
 	if len(rollbacks) > 0 {

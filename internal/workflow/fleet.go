@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"path/filepath"
 	"slices"
+	"time"
 
+	ndevice "github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 
 	"github.com/gatework/fabric"
@@ -24,12 +27,19 @@ const Unassigned = "unassigned"
 
 // Fleet is every observed switch with the intent that names them.
 type Fleet struct {
+	identity map[netip.Addr]switchIdentity
+	Batch    *snapshot.Batch
 	Intent   *fabric.Intent
 	Switches []*device.Switch
+
+	ReadErrors      map[netip.Addr]string    // stable, payload-free diagnostics for unreadable device receipts
+	Observed        map[netip.Addr]time.Time // oldest known command time used per device
+	incompletePeers map[string]bool          // online regions with an unobserved peer configuration
 }
 
 // LoadOptions tune LoadSnapshot.
 type LoadOptions struct {
+	Selector ndevice.Selector
 	// SubnetBits groups switches into regions by management prefix when
 	// there is no intent.
 	SubnetBits int
@@ -38,6 +48,8 @@ type LoadOptions struct {
 	Dimensions []evidence.Dimension
 	// Workers bounds concurrency; zero uses every CPU.
 	Workers int
+	// AllowPartial lets read-only queries report other devices when one receipt is corrupt.
+	AllowPartial bool
 }
 
 // ImpactDimensions loads configurations and the tables that locate
@@ -54,28 +66,143 @@ func ConfigOnly() []evidence.Dimension { return []evidence.Dimension{device.DimC
 // model from it; without one, roles are inferred from configuration and
 // regions are the management subnets.
 func LoadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOptions) (*Fleet, error) {
-	dirs, err := snapshot.List(dir)
+	b, err := snapshot.ReadBatch(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
-	keep := commandFilter(opt.Dimensions)
-	switches, errs := parallel.Map(ctx, opt.Workers, dirs, func(ctx context.Context, d string) (*device.Switch, error) {
-		c, err := snapshot.ReadSome(d, keep)
-		if err != nil {
-			return nil, err
-		}
-		outs := make(map[string]string, len(c.Outputs))
-		for cmd, o := range c.Outputs {
-			outs[cmd] = o.Text
-		}
-		return nxos.Assemble(ctx, device.Identity{Mgmt: c.Mgmt}, outs), nil
-	})
-	if err := errors.Join(errs...); err != nil {
+	dirs, err := b.Directories()
+	if err != nil {
 		return nil, err
 	}
-	f := &Fleet{Intent: in, Switches: switches}
-	f.identify(opt.SubnetBits)
+	identities := switchIdentities(in, b)
+	var omitted []netip.Addr
+	dirs = slices.DeleteFunc(dirs, func(dir string) bool {
+		addr, err := netip.ParseAddr(filepath.Base(dir))
+		if err != nil {
+			return false
+		}
+		id := identities[addr]
+		id.device.Mgmt = addr
+		if opt.Selector.MayMatchKnown(id.device, id.receiptName) {
+			return false
+		}
+		omitted = append(omitted, addr)
+		return true
+	})
+	keep := commandFilter(opt.Dimensions)
+	switches, errs := parallel.Map(ctx, opt.Workers, dirs, func(ctx context.Context, d string) (switchObservation, error) {
+		return readObservedSwitch(ctx, d, keep)
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !opt.AllowPartial {
+		if err := errors.Join(errs...); err != nil {
+			return nil, err
+		}
+	}
+	f := &Fleet{identity: identities, Batch: b, Intent: in, Observed: make(map[netip.Addr]time.Time, len(switches)), ReadErrors: make(map[netip.Addr]string)}
+	for i, o := range switches {
+		if readErr := errs[i]; readErr != nil {
+			addr, err := netip.ParseAddr(filepath.Base(dirs[i]))
+			if err != nil {
+				return nil, err
+			}
+			o.sw = &device.Switch{Identity: device.Identity{Mgmt: addr, Name: addr.String()}}
+			for _, dim := range device.Dimensions() {
+				o.sw.Coverage = o.sw.Coverage.With(dim, evidence.StatusFailed)
+			}
+			f.ReadErrors[addr] = "read_failed"
+			if errors.Is(readErr, snapshot.ErrCorrupt) {
+				f.ReadErrors[addr] = "integrity_mismatch"
+			}
+		}
+		id := identities[o.sw.Mgmt]
+		id.observedName = o.sw.Name
+		identities[o.sw.Mgmt] = id
+		f.Switches = append(f.Switches, o.sw)
+		f.Observed[o.sw.Mgmt] = o.at
+	}
+	if err := f.RecordCollectionFailures(b.Devices, opt.SubnetBits); err != nil {
+		return nil, err
+	}
+	f.Select(opt.Selector)
+	for _, addr := range omitted {
+		f.incompletePeers[f.regionFor(addr, opt.SubnetBits)] = true
+	}
 	return f, nil
+}
+
+type switchIdentity struct {
+	device       ndevice.Device
+	receiptName  string
+	observedName string
+}
+
+// IntentDevice maps an intent switch to its management inventory attributes.
+func IntentDevice(r *fabric.Region, s *fabric.Switch) ndevice.Device {
+	return ndevice.Device{ID: s.Mgmt.String(), Mgmt: s.Mgmt.Addr, Name: s.Name, Model: s.Model, Role: s.Role.String(), Site: r.Name, Platform: nxos.Platform, Vendor: "cisco", Labels: s.Labels}
+}
+
+func switchIdentities(in *fabric.Intent, b *snapshot.Batch) map[netip.Addr]switchIdentity {
+	out := make(map[netip.Addr]switchIdentity)
+	for _, r := range b.Devices {
+		addr, _ := netip.ParseAddr(r.Mgmt)
+		d := r.Device
+		d.Mgmt = addr
+		out[addr] = switchIdentity{device: d, receiptName: d.Name}
+	}
+	if in != nil {
+		for _, region := range in.Regions {
+			for _, s := range region.Switches {
+				id := out[s.Mgmt.Addr]
+				d := IntentDevice(region, s)
+				d.ID = cmp.Or(id.device.ID, d.ID)
+				d.Model = cmp.Or(d.Model, id.device.Model)
+				if id.device.Labels != nil {
+					labels := maps.Clone(id.device.Labels)
+					maps.Copy(labels, d.Labels)
+					d.Labels = labels
+				}
+				id.device = d
+				out[d.Mgmt] = id
+			}
+		}
+	}
+	return out
+}
+
+type switchObservation struct {
+	sw *device.Switch
+	at time.Time
+}
+
+func readObservedSwitch(ctx context.Context, d string, keep func(string) bool) (switchObservation, error) {
+	c, err := snapshot.ReadSome(ctx, d, keep)
+	if err != nil {
+		return switchObservation{}, err
+	}
+	var oldest time.Time
+	unknownTime := false
+	outs := make(map[string]string, len(c.Outputs))
+	for cmd, o := range c.Outputs {
+		outs[cmd] = o.Text
+		if o.RecordedAt.IsZero() {
+			unknownTime = true
+		} else if oldest.IsZero() || o.RecordedAt.Before(oldest) {
+			oldest = o.RecordedAt
+		}
+	}
+	sw := nxos.Assemble(ctx, device.Identity{Mgmt: c.Mgmt}, outs)
+	for _, p := range nxos.Probes() {
+		if _, failed := c.Failures[p.Command]; failed {
+			sw.Coverage = sw.Coverage.With(p.Dimension, evidence.StatusFailed)
+		}
+	}
+	if unknownTime {
+		oldest = time.Time{}
+	}
+	return switchObservation{sw, oldest}, nil
 }
 
 // commandFilter accepts the commands of the requested dimensions.
@@ -121,6 +248,79 @@ func (f *Fleet) ByKey() map[string]*device.Switch {
 	return out
 }
 
+// RecordCollectionFailures restores failed targets that had no output files
+// and marks missing probes on failed sessions. Dimensions proved absent by
+// a configuration remain complete.
+func (f *Fleet) RecordCollectionFailures(results []CollectResult, bits int) error {
+	byKey := f.ByKey()
+	for _, r := range results {
+		sw := byKey[r.Mgmt]
+		if r.Error == "" && sw != nil {
+			continue
+		}
+		if sw == nil {
+			addr, err := netip.ParseAddr(r.Mgmt)
+			if err != nil {
+				return fmt.Errorf("workflow: invalid collection address %q: %w", r.Mgmt, err)
+			}
+			sw = &device.Switch{Identity: device.Identity{Mgmt: addr, Name: cmp.Or(r.Device.Name, r.Mgmt)}}
+			if r.Error == "" {
+				if f.ReadErrors == nil {
+					f.ReadErrors = make(map[netip.Addr]string)
+				}
+				f.ReadErrors[addr] = "file_missing"
+			}
+			f.Switches = append(f.Switches, sw)
+			byKey[r.Mgmt] = sw
+		}
+		for _, dim := range device.Dimensions() {
+			if sw.Coverage.Status(dim) == evidence.StatusNotRequested {
+				sw.Coverage = sw.Coverage.With(dim, evidence.StatusFailed)
+			}
+		}
+	}
+	f.identify(bits)
+	f.incompletePeers = make(map[string]bool)
+	for _, sw := range f.Switches {
+		if !sw.Configured() {
+			f.incompletePeers[sw.Region] = true
+		}
+	}
+	return nil
+}
+
+// Select limits the observed fleet while preserving intent peers as unknown.
+func (f *Fleet) Select(sel ndevice.Selector) {
+	if f.incompletePeers == nil {
+		f.incompletePeers = make(map[string]bool)
+	}
+	for _, sw := range f.Switches {
+		if !sw.Configured() {
+			f.incompletePeers[sw.Region] = true
+		}
+	}
+	f.Switches = slices.DeleteFunc(f.Switches, func(sw *device.Switch) bool {
+		id := f.identity[sw.Mgmt]
+		d := id.device
+		d.ID, d.Mgmt, d.Name = cmp.Or(d.ID, sw.Key()), sw.Mgmt, cmp.Or(d.Name, sw.Name)
+		d.Model, d.Role, d.Site = cmp.Or(d.Model, sw.Model), cmp.Or(d.Role, sw.Role.String()), cmp.Or(d.Site, sw.Region)
+		d.Vendor, d.Platform = cmp.Or(d.Vendor, "cisco"), cmp.Or(d.Platform, nxos.Platform)
+		if sel.MatchNames(d, sw.Name, id.receiptName, id.observedName) {
+			return false
+		}
+		f.incompletePeers[sw.Region] = true
+		return true
+	})
+	if f.Intent != nil {
+		seen := f.ByKey()
+		for _, r := range f.Intent.Regions {
+			if slices.ContainsFunc(r.Switches, func(sw *fabric.Switch) bool { return seen[sw.Mgmt.String()] == nil }) {
+				f.incompletePeers[r.Name] = true
+			}
+		}
+	}
+}
+
 // Switch returns the switch with name.
 func (f *Fleet) Switch(name string) (*device.Switch, error) {
 	for _, sw := range f.Switches {
@@ -142,18 +342,36 @@ func (f *Fleet) identify(bits int) {
 			sw.Region = Unassigned
 			continue
 		}
-		if sw.Configured() {
+		d := f.identity[sw.Mgmt].device
+		sw.Name = cmp.Or(d.Name, sw.Name)
+		sw.Model = cmp.Or(d.Model, sw.Model)
+		if role, err := fabric.ParseRole(d.Role); err == nil {
+			sw.Role = role
+		} else if sw.Configured() {
 			sw.Role = adopt.InferRole(sw.Config)
 		}
-		if p, err := sw.Mgmt.Prefix(bits); err == nil && bits > 0 {
-			sw.Region = p.String()
-		} else {
-			sw.Region = Unassigned
-		}
+		sw.Region = f.regionFor(sw.Mgmt, bits)
 	}
 	slices.SortFunc(f.Switches, func(a, b *device.Switch) int {
 		return cmp.Or(cmp.Compare(a.Region, b.Region), cmp.Compare(a.Name, b.Name), a.Mgmt.Compare(b.Mgmt))
 	})
+}
+
+// regionFor also locates an excluded peer from inventory or its management subnet.
+func (f *Fleet) regionFor(addr netip.Addr, bits int) string {
+	if f.Intent != nil {
+		if r, _, ok := f.locate(addr); ok {
+			return r.Name
+		}
+		return Unassigned
+	}
+	if site := f.identity[addr].device.Site; site != "" {
+		return site
+	}
+	if p, err := addr.Prefix(bits); err == nil && bits > 0 {
+		return p.String()
+	}
+	return Unassigned
 }
 
 func (f *Fleet) locate(mgmt netip.Addr) (*fabric.Region, *fabric.Switch, bool) {

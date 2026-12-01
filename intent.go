@@ -60,10 +60,11 @@ type Numbering struct {
 
 // Switch is one managed Nexus switch.
 type Switch struct {
-	Name  string `yaml:"name" json:"name"`
-	Mgmt  Addr   `yaml:"mgmt" json:"mgmt"`
-	Role  Role   `yaml:"role" json:"role"`
-	Model string `yaml:"model,omitempty" json:"model,omitempty"`
+	Labels map[string]string `yaml:"labels,omitempty" json:"labels,omitempty"`
+	Name   string            `yaml:"name" json:"name"`
+	Mgmt   Addr              `yaml:"mgmt" json:"mgmt"`
+	Role   Role              `yaml:"role" json:"role"`
+	Model  string            `yaml:"model,omitempty" json:"model,omitempty"`
 	// RouterID is the loopback0 address: OSPF and BGP router-id and BGP
 	// update source. Required when the region manages its underlay.
 	RouterID Addr `yaml:"router_id,omitempty" json:"router_id,omitzero"`

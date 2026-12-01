@@ -24,18 +24,19 @@ import (
 )
 
 func newStatus(e env) *cobra.Command {
-	var ff fleetFlags
+	var source fleetFlags
 	var basePath, region string
 	var verbose, asJSON bool
 	c := &cobra.Command{
-		Use:   "status",
-		Short: "全网健康总览：控制面指标、合规偏差与健康评分（证据不完整显示未知）",
+		Use:   "health",
+		Short: "评估 Fabric 运行健康、控制面邻接和冗余（证据不完整显示未知）",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			fleet, err := ff.load(cmd, nil)
+			base, err := bootstrap.ReadBaseline(basePath)
 			if err != nil {
 				return err
 			}
-			base, err := bootstrap.ReadBaseline(basePath)
+			fleet, err := source.load(cmd, nil)
+			batch := source.collection
 			if err != nil {
 				return err
 			}
@@ -44,13 +45,17 @@ func newStatus(e env) *cobra.Command {
 				return err
 			}
 			if asJSON {
-				return writeJSON(cmd, rep)
+				if err := writeJSON(cmd, rep); err != nil {
+					return err
+				}
+			} else {
+				printStatus(e, rep, topIssues(findings), verbose)
 			}
-			printStatus(e, rep, topIssues(findings), verbose)
-			return nil
+			return assessmentOutcome(cmd, findings.Incomplete() || (batch != nil && batch.Failed > 0), findings.Findings())
 		},
 	}
-	ff.bind(c, false)
+	source.bindQuery(c, e, false)
+	severityFlag(c)
 	c.Flags().StringVar(&basePath, "baseline", "", "基线文件")
 	c.Flags().StringVar(&region, "region", "", "只看一个区域")
 	c.Flags().BoolVarP(&verbose, "verbose", "v", false, "列出每台交换机")
@@ -120,6 +125,9 @@ func printStatus(e env, rep status.Report, issues map[string]string, verbose boo
 			worst, worstScore = s.Name, s.Score
 		}
 	}
+	if worst == "" && len(rep.Regions) > 0 {
+		_ = term.Printf(w, "\n下一步：fabric health --collect 补齐控制面观测。\n")
+	}
 	if worst != "" {
 		_ = term.Printf(w, "\n下一步：fabric switch show %s（最低分）· fabric topology · fabric check --severity high\n", worst)
 	}
@@ -145,13 +153,10 @@ func newLocate(e env) *cobra.Command {
 			} else {
 				printLocate(e, res)
 			}
-			if len(res.Attached)+len(res.Remote) == 0 {
-				return exit(ExitFindings, "")
-			}
 			return nil
 		},
 	}
-	ff.bind(c, false)
+	ff.bindQuery(c, e, false)
 	c.Flags().BoolVar(&asJSON, "json", false, "输出 JSON")
 	return c
 }
@@ -200,7 +205,7 @@ func newCapacity(e env) *cobra.Command {
 			return nil
 		},
 	}
-	ff.bind(c, false)
+	ff.bindQuery(c, e, false)
 	d := capacity.DefaultLimits()
 	c.Flags().StringVar(&region, "region", "", "只看一个区域")
 	c.Flags().IntVar(&lim.VLANs, "max-vlans", d.VLANs, "单机 VLAN 上限")

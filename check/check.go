@@ -19,8 +19,9 @@ import (
 // Fabric is the evidence of one region, with the expectations it is
 // checked against.
 type Fabric struct {
-	Name     string
-	Switches []*device.Switch
+	Name            string
+	IncompletePeers bool // at least one peer lies outside the evidence scope
+	Switches        []*device.Switch
 	// Intent is the region's declared state; nil skips intent drift.
 	Intent *fabric.Region
 	// Baseline is the golden configuration; nil skips baseline drift.
@@ -56,6 +57,9 @@ func (f *Fabric) Coverage() evidence.Coverage {
 				status = s
 				break
 			}
+		}
+		if f.IncompletePeers && status.Complete() {
+			status = evidence.StatusPartial
 		}
 		if len(f.Switches) == 0 {
 			status = evidence.StatusNotRequested

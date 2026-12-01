@@ -1,0 +1,171 @@
+package cli
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/gatework/fabric"
+	"github.com/gatework/fabric/adapter/snapshot"
+	"github.com/gatework/fabric/internal/bootstrap"
+	"github.com/gatework/fabric/internal/synth"
+	"github.com/gatework/fabric/vendors/nxos"
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/store"
+)
+
+func TestAcquisitionVocabularyAndScope(t *testing.T) {
+	for _, name := range []string{"check", "health", "locate", "capacity", "topology"} {
+		code, help, _ := runCLI(t, name, "--help")
+		if code != ExitOK || !strings.Contains(help, "--collect") || !strings.Contains(help, "--select") || strings.Contains(help, "--online") {
+			t.Errorf("%s acquisition flags", name)
+		}
+	}
+	for _, legacy := range []string{"--online", "--refresh", "--offline", "--live", "--workers"} {
+		code, _, msg := runCLI(t, "health", legacy)
+		if code != ExitError || !strings.Contains(msg, "--") {
+			t.Errorf("%s: %d %s", legacy, code, msg)
+		}
+	}
+	code, out, _ := runCLI(t, "health", "--snapshot", snapshotDir(t), "--select", "198.51.100.12", "--json")
+	if code == ExitError || strings.Contains(out, "DC1-LEF01") || !strings.Contains(out, "DC1-LEF02") {
+		t.Fatalf("scope: %d %.300s", code, out)
+	}
+	code, _, msg := runCLI(t, "locate", "10.0.0.3", "--no-settings", "--snapshot", filepath.Join(t.TempDir(), "missing"))
+	if code != ExitIncomplete || !strings.Contains(msg, "collect") {
+		t.Fatalf("missing evidence: %d %s", code, msg)
+	}
+	code, out, _ = runCLI(t, "health", "--no-settings", "--snapshot", filepath.Join(t.TempDir(), "missing"), "--json")
+	if code != ExitIncomplete || !strings.Contains(out, `"source": "unavailable"`) || !strings.Contains(out, `"regions": []`) {
+		t.Fatalf("missing stored evidence returned %d %q", code, out)
+	}
+
+}
+
+func TestCollectionStatusSeparateFromHealth(t *testing.T) {
+	code, out, diag := runCLI(t, "collection", "status", "--snapshot", snapshotDir(t), "--json")
+	var v struct {
+		Schema string
+		Result struct{ Devices []json.RawMessage }
+	}
+	if code == ExitError || json.Unmarshal([]byte(out), &v) != nil || v.Schema != "fabric.collection.status.v1" || len(v.Result.Devices) != 2 {
+		t.Fatalf("status: %d %.180s %s", code, out, diag)
+	}
+}
+
+func TestCollectIntersectionWithIntent(t *testing.T) {
+	in, err := bootstrap.ReadIntent(testIntent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &cobra.Command{}
+	c.Flags().String("region", "dc1", "")
+	c.Flags().String("switch", "", "")
+	selector := c.Flags().StringArray("select", nil, "")
+	*selector = []string{"198.51.100.11"}
+	targets, err := collectTargets(in, c)
+	if err != nil || len(targets) != 1 || targets[0].Name != "DC1-LEF01" {
+		t.Fatalf("targets %+v %v", targets, err)
+	}
+	*selector = []string{"192.0.2.222"}
+	if _, err := collectTargets(in, c); err == nil {
+		t.Fatal("unknown target widened the collection")
+	}
+	*selector = []string{"site=unknown"}
+	if _, err := collectTargets(in, c); err == nil {
+		t.Fatal("unknown site widened the collection")
+	}
+}
+
+func TestQueryKeepsValidTargetWhenAnotherReceiptIsDamaged(t *testing.T) {
+	dir := snapshotDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "198.51.100.12", "03-show-running-config.output"), []byte("bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, _ := runCLI(t, "collection", "status", "--snapshot", dir, "--json")
+	if code != ExitIncomplete || !strings.Contains(out, "DC1-LEF01") || !strings.Contains(out, "integrity_mismatch") {
+		t.Fatalf("status %d %s", code, out)
+	}
+}
+
+func TestMaxAgeReusesVerifiedCompleteReceiptsWithoutCredentials(t *testing.T) {
+	root := t.TempDir()
+	b, err := store.NewCollectionBatch(root, time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := synth.Generate(synth.Spec{Regions: 1, Spines: 2, Leaves: 2, Networks: 2, LocalHosts: 2, RemoteHosts: 2})
+	target := g.Intent.Regions[0].Switches[0]
+	c := capture.Capture{Host: target.Mgmt.Addr}
+	now := time.Now().Add(-time.Minute).UTC()
+	for _, p := range nxos.Probes() {
+		if raw, ok := g.Outputs[c.Host][p.Command]; ok {
+			c.Outputs = append(c.Outputs, capture.Output{Command: p.Command, Raw: raw, RecordedAt: now})
+		}
+	}
+	if err := snapshot.Write(t.Context(), b.Root(), c); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Publish(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	code, out, diag := runCLI(t, "collect", "--no-settings", "--select", c.Host.String(), "--collection-dir", root, "--max-age", "5m", "--json")
+	var v struct{ Result collectedBatch }
+	if err := json.Unmarshal([]byte(out), &v); err != nil || code != 0 || len(v.Result.Devices) != 1 || v.Result.Devices[0].Source != "reused" {
+		t.Fatalf("code %d diag %s result %.200s error %v", code, diag, out, err)
+	}
+	fetched, err := snapshot.Raw(t.Context(), filepath.Join(v.Result.Path, c.Host.String()))
+	if err != nil || !fetched.RecordedAt().Equal(now) {
+		t.Fatalf("wrong reuse time %v %v", fetched.RecordedAt(), err)
+	}
+	if code, _, _ := runCLI(t, "collect", "--no-settings", "--select", c.Host.String(), "--collection-dir", root, "--max-age", "1s"); code != ExitError {
+		t.Fatalf("stale evidence reused without credentials: %d", code)
+	}
+}
+
+func TestThresholdIsExplicitAndIncompleteTakesPriority(t *testing.T) {
+	g := synth.Generate(synth.Spec{Regions: 1, Spines: 2, Leaves: 2, Networks: 2, LocalHosts: 2, RemoteHosts: 2})
+	target := g.Intent.Regions[0].Switches[0].Mgmt.Addr
+	g.Outputs[target]["show running-config"] += "\nsnmp-server community test-fixture group network-operator\n"
+	dir := t.TempDir()
+	if err := g.Write(dir); err != nil {
+		t.Fatal(err)
+	}
+	intent := filepath.Join(t.TempDir(), "intent.yaml")
+	body, err := fabric.EncodeIntent(g.Intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(intent, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"check", "--no-settings", "--snapshot", dir, "--intent", intent, "--json"}
+	for _, tt := range []struct {
+		floor string
+		want  int
+	}{{"", 0}, {"critical", 0}, {"medium", 3}} {
+		opts := append([]string{}, args...)
+		if tt.floor != "" {
+			opts = append(opts, "--fail-on", tt.floor)
+		}
+		code, out, diag := runCLI(t, opts...)
+		if code != tt.want || !strings.Contains(out, "fabric.snmp_weak") {
+			t.Fatalf("floor %q code %d diag %s", tt.floor, code, diag)
+		}
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, target.String(), "*-show-cdp-neighbors-detail.output"))
+	if len(files) != 1 {
+		t.Fatalf("unexpected fixture: %v", files)
+	}
+	if err := os.Remove(files[0]); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := runCLI(t, append(args, "--fail-on", "medium")...); code != ExitIncomplete {
+		t.Fatalf("partial result exited %d", code)
+	}
+}

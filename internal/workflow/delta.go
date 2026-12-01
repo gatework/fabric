@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/gatework/netops/config"
+	ndevice "github.com/gatework/netops/device"
 	"github.com/gatework/netops/diff"
 	"github.com/gatework/netops/parse"
 
@@ -24,25 +26,30 @@ type DiffRequest struct {
 	Intent     *fabric.Intent
 	SubnetBits int
 	// Switch limits the comparison to one switch; empty compares all.
-	Switch string
+	Switch   string
+	Selector ndevice.Selector
+	Current  *Fleet // already loaded by the calling query
 }
 
 // Diff reports what changed between two collections: configuration
 // block by block, masked, and the operational state both observed.
 func Diff(ctx context.Context, req DiffRequest) (delta.Report, error) {
-	before, err := LoadSnapshot(ctx, req.From, req.Intent, LoadOptions{SubnetBits: req.SubnetBits})
+	before, err := LoadSnapshot(ctx, req.From, req.Intent, LoadOptions{SubnetBits: req.SubnetBits, Selector: req.Selector})
 	if err != nil {
 		return delta.Report{}, fmt.Errorf("workflow: %s: %w", req.From, err)
 	}
-	after, err := LoadSnapshot(ctx, req.To, req.Intent, LoadOptions{SubnetBits: req.SubnetBits})
-	if err != nil {
-		return delta.Report{}, fmt.Errorf("workflow: %s: %w", req.To, err)
+	after := req.Current
+	if after == nil {
+		after, err = LoadSnapshot(ctx, req.To, req.Intent, LoadOptions{SubnetBits: req.SubnetBits, Selector: req.Selector})
+		if err != nil {
+			return delta.Report{}, fmt.Errorf("workflow: %s: %w", req.To, err)
+		}
 	}
-	textA, err := runningConfigs(ctx, req.From)
+	textA, err := runningConfigs(ctx, before)
 	if err != nil {
 		return delta.Report{}, err
 	}
-	textB, err := runningConfigs(ctx, req.To)
+	textB, err := runningConfigs(ctx, after)
 	if err != nil {
 		return delta.Report{}, err
 	}
@@ -95,15 +102,17 @@ func Diff(ctx context.Context, req DiffRequest) (delta.Report, error) {
 // ErrUnknownSwitch reports a switch neither collection has.
 var ErrUnknownSwitch = errors.New("unknown switch")
 
-// runningConfigs reads every switch's running configuration by address.
-func runningConfigs(ctx context.Context, dir string) (map[string]string, error) {
-	dirs, err := snapshot.List(dir)
+// runningConfigs reads running configurations only for switches selected in this fleet.
+func runningConfigs(ctx context.Context, fleet *Fleet) (map[string]string, error) {
+	dirs, err := fleet.Batch.Directories()
 	if err != nil {
 		return nil, err
 	}
+	selected := fleet.ByKey()
+	dirs = slices.DeleteFunc(dirs, func(dir string) bool { return selected[filepath.Base(dir)] == nil })
 	keep := func(cmd string) bool { return cmd == "show running-config" }
-	caps, errs := parallel.Map(ctx, 0, dirs, func(_ context.Context, d string) (snapshot.Capture, error) {
-		return snapshot.ReadSome(d, keep)
+	caps, errs := parallel.Map(ctx, 0, dirs, func(ctx context.Context, d string) (snapshot.Capture, error) {
+		return snapshot.ReadSome(ctx, d, keep)
 	})
 	if err := errors.Join(errs...); err != nil {
 		return nil, err

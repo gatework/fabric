@@ -31,6 +31,7 @@ func Status(ctx context.Context, req CheckRequest) (status.Report, check.Report,
 			continue
 		}
 		in := status.Input{Name: name, Switches: req.Fleet.Members(name), Findings: regionFindings(rep, req.Fleet, name)}
+		in.IncompletePeers = req.Fleet.incompletePeers[name]
 		if req.Fleet.Intent != nil {
 			in.Intent, _ = req.Fleet.Intent.Region(name)
 		}

@@ -18,9 +18,15 @@ func isPrompt(line string) bool { return len(line) < 80 && promptLine.MatchStrin
 // Text returns a command response without echo, closing prompt and
 // trailing blank lines: the text the show parsers read.
 func Text(ctx context.Context, o capture.Output) string {
+	text, _ := Body(ctx, o)
+	return text
+}
+
+// Body normalizes a command response and reports cancellation or parser limits.
+func Body(ctx context.Context, o capture.Output) (string, error) {
 	lines, err := o.Body(ctx, isPrompt)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	var b strings.Builder
 	for i, l := range lines {
@@ -29,7 +35,7 @@ func Text(ctx context.Context, o capture.Output) string {
 		}
 		b.WriteString(l.Text)
 	}
-	return strings.TrimRight(b.String(), " \t\n")
+	return strings.TrimRight(b.String(), " \t\n"), nil
 }
 
 // Outputs returns the text of every successful output of c, by command.

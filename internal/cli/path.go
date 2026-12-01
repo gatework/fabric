@@ -38,9 +38,10 @@ func newPath(e env) *cobra.Command {
 					if err := writeJSON(cmd, map[string]string{"code": "endpoint_not_found", "source": args[0], "destination": args[1], "detail": err.Error()}); err != nil {
 						return err
 					}
-					return exit(ExitFindings, "")
+					return nil
 				}
-				return exit(ExitFindings, "%v：没有任何 VTEP 本地学到它（终端离线、静默，或不在 fabric 内）；可用 fabric locate 查看", err)
+				_, err = fmt.Fprintf(e.stdout, "%v；可用 fabric locate 查看终端位置。\n", err)
+				return err
 			case err != nil:
 				return err
 			}
@@ -51,13 +52,10 @@ func newPath(e env) *cobra.Command {
 			} else {
 				printTrace(e.stdout, t)
 			}
-			if t.Verdict != topology.VerdictOK {
-				return exit(ExitFindings, "")
-			}
 			return nil
 		},
 	}
-	ff.bind(c, false)
+	ff.bindQuery(c, e, false)
 	c.Flags().BoolVar(&asJSON, "json", false, "输出 JSON")
 	return c
 }

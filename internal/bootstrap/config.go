@@ -5,8 +5,10 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 
 	nbootstrap "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/store"
 )
 
 // App is the tool name in the shared gatework layout.
@@ -21,19 +23,21 @@ type Config struct {
 	Path string `yaml:"-"`
 
 	Network    string `yaml:"environment,omitempty"`
+	Parallel   int    `yaml:"parallel,omitempty"`
+	Workers    int    `yaml:"workers,omitempty"`     // collect --parallel
 	Intent     string `yaml:"intent,omitempty"`      // --intent
 	Baseline   string `yaml:"baseline,omitempty"`    // --baseline
 	Policy     string `yaml:"policy,omitempty"`      // --policy
 	Snapshot   string `yaml:"snapshot,omitempty"`    // --snapshot: the snapshot directory to read
 	KnownHosts string `yaml:"known_hosts,omitempty"` // --known-hosts
-	// BackupSnapshot is the snapshot directory used by fabric backup.
+	// BackupSnapshot is the historical default for checking an imported backup.
 	BackupSnapshot string `yaml:"backup_snapshot,omitempty"`
 
-	// Output roots; each defaults to a directory under
-	// ~/.local/share/gatework/fabric.
-	Snapshots string `yaml:"snapshots,omitempty"` // collect --output
-	Plans     string `yaml:"plans,omitempty"`     // plan --output
-	Journal   string `yaml:"journal,omitempty"`   // deploy --journal
+	// Collections, plans and execution journals have separate output roots.
+	CollectionDir string `yaml:"collection_dir,omitempty"` // collect --collection-dir
+	Snapshots     string `yaml:"snapshots,omitempty"`      // historical collection root
+	Plans         string `yaml:"plans,omitempty"`          // plan --output
+	Journal       string `yaml:"journal,omitempty"`        // deploy --journal
 
 }
 
@@ -55,11 +59,12 @@ func LoadSettings(ctx context.Context, environ map[string]string, home, settings
 	if c.Path != "" {
 		base = filepath.Dir(c.Path)
 	}
-	for _, p := range []*string{&c.Intent, &c.Baseline, &c.Policy, &c.Snapshot, &c.KnownHosts, &c.BackupSnapshot, &c.Snapshots, &c.Plans, &c.Journal} {
+	for _, p := range []*string{&c.Intent, &c.Baseline, &c.Policy, &c.Snapshot, &c.KnownHosts, &c.BackupSnapshot, &c.CollectionDir, &c.Snapshots, &c.Plans, &c.Journal} {
 		*p = nbootstrap.ResolvePath(*p, base, home)
 	}
+	c.CollectionDir = cmp.Or(c.CollectionDir, c.Snapshots, e.CollectionDir())
+	c.Snapshot = cmp.Or(c.Snapshot, store.LatestDir(c.CollectionDir))
 	if data := e.DataDir(); data != "" {
-		c.Snapshots = cmp.Or(c.Snapshots, filepath.Join(data, "snapshots"))
 		c.Plans = cmp.Or(c.Plans, filepath.Join(data, "plans"))
 		c.Journal = cmp.Or(c.Journal, filepath.Join(data, "executions"))
 	}
@@ -74,11 +79,16 @@ func (c Config) Defaults() (shared map[string]string, byCommand map[string]map[s
 		"intent": c.Intent, "baseline": c.Baseline, "policy": c.Policy, "snapshot": c.Snapshot, "known-hosts": c.KnownHosts,
 	}
 	byCommand = map[string]map[string]string{
-		"fabric backup":          {"snapshot": c.BackupSnapshot},
-		"fabric snapshot import": {"output": c.Snapshots},
-		"fabric collect":         {"output": c.Snapshots, "environment": c.Network},
-		"fabric plan":            {"output": c.Plans},
-		"fabric deploy":          {"journal": c.Journal},
+		"fabric collection status": {"snapshot": store.LatestDir(c.CollectionDir)},
+		"fabric snapshot import":   {"collection-dir": c.CollectionDir},
+		"fabric deploy plan":       {"output": c.Plans},
+		"fabric deploy apply":      {"journal": c.Journal},
+	}
+	if n := cmp.Or(c.Parallel, c.Workers); n != 0 {
+		shared["parallel"] = strconv.Itoa(n)
+	}
+	for _, name := range []string{"collect", "check", "health", "diff", "capacity", "locate", "path", "topology", "impact", "switch show", "port free"} {
+		byCommand["fabric "+name] = map[string]string{"collection-dir": c.CollectionDir, "environment": c.Network}
 	}
 	return shared, byCommand
 }

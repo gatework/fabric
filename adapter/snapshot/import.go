@@ -4,141 +4,131 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
-	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/ops"
+
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/backup"
+	shared "github.com/gatework/netops/store/snapshot"
 )
 
-// ImportBackups publishes one new snapshot containing only configuration receipts.
-// It prints no device data and leaves existing snapshots untouched.
+// ImportBackups imports the verified configuration bytes with their original
+// observation time. The immutable batch becomes latest only after verification.
 func ImportBackups(ctx context.Context, src, root, command string, matches func([]byte) bool) (string, error) {
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		return "", fmt.Errorf("snapshot: prepare destination: %w", err)
-	}
-	stage, err := os.MkdirTemp(root, ".import-")
-	if err != nil {
-		return "", fmt.Errorf("snapshot: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(stage) }()
-	count := 0
-	write := func(addr netip.Addr, raw []byte) error {
-		if !matches(raw) {
-			return nil
-		}
-		if err := writeConfig(stage, addr, command, raw); err != nil {
-			return err
-		}
-		count++
-		return nil
-	}
-	if err := readBackups(ctx, src, write); err != nil {
-		return "", fmt.Errorf("snapshot: import %s: %w", src, err)
-	}
-	if count == 0 {
-		return "", fmt.Errorf("snapshot: no NX-OS configuration backups in %s", src)
-	}
-	if err := ctx.Err(); err != nil {
-		return "", fmt.Errorf("snapshot: %w", err)
-	}
-	dest := filepath.Join(root, strings.TrimPrefix(filepath.Base(stage), "."))
-	if err := os.Rename(stage, dest); err != nil {
-		return "", fmt.Errorf("snapshot: %w", err)
-	}
-	return dest, nil
-}
-
-// A plan is authoritative, including when it selects no available devices.
-// Without one, retain the broader filename conventions supported by Fabric.
-func readBackups(ctx context.Context, src string, write func(netip.Addr, []byte) error) error {
-	_, err := os.Lstat(filepath.Join(src, "plan.json"))
-	if errors.Is(err, fs.ErrNotExist) {
-		return readFlatBackups(ctx, src, write)
-	}
-	if err != nil {
-		return fmt.Errorf("inspect plan: %w", err)
-	}
 	index, err := backup.Open(ctx, src)
 	if err != nil {
-		return err
+		return "", fmt.Errorf("snapshot: open backups: %w", err)
 	}
 	counts := index.Counts()
-	if counts.Invalid != 0 || counts.Conflicts != 0 {
-		return fmt.Errorf("plan.json: %d invalid entries, %d conflicting addresses", counts.Invalid, counts.Conflicts)
+	if counts.Conflicts > 0 {
+		return "", fmt.Errorf("snapshot: %d conflicting backup records", counts.Conflicts)
 	}
-	for _, entry := range index.Entries() {
-		raw, _, found, err := index.Read(ctx, entry.Host, maxOutput)
-		if err != nil {
-			return err
+	return importBatch(ctx, root, func(out string, manifest *Batch) error {
+		for _, record := range index.Records() {
+			if !record.Host.IsValid() {
+				return errors.New("备份清单含无效管理地址")
+			}
+			d := record.Device()
+			raw, selected, readErr := readBackup(ctx, index, record)
+			if !selected {
+				if readErr != nil {
+					return readErr
+				}
+				continue
+			}
+			probes := ops.ProbeTable{"configuration": command}
+			dims := []evidence.Dimension{"configuration"}
+			if readErr != nil {
+				rec := ops.Receipt(d, probes, dims, capture.Capture{}, cache.SourceUnavailable, readErr)
+				manifest.Devices = append(manifest.Devices, DeviceReceipt{Mgmt: d.Mgmt.String(), Error: string(rec.Failure), Receipt: rec})
+				manifest.Failed++
+				continue
+			}
+			if !matches([]byte(raw)) {
+				continue
+			}
+			c := capture.Capture{Host: record.Host, Outputs: []capture.Output{{Command: command, Raw: raw, RecordedAt: record.CapturedAt}}}
+			if err := shared.WriteDir(ctx, filepath.Join(out, record.Host.String()), c); err != nil {
+				return err
+			}
+			rec := ops.Receipt(d, probes, dims, c, cache.SourceStored, nil)
+			rec.Stored = true
+			manifest.Devices = append(manifest.Devices, DeviceReceipt{Mgmt: d.Mgmt.String(), Commands: 1, Receipt: rec})
 		}
-		if !found {
-			return fmt.Errorf("plan.json: missing configuration for %s", entry.Host)
-		}
-		if err := write(entry.Host, []byte(raw)); err != nil {
-			return err
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
-func readFlatBackups(ctx context.Context, src string, write func(netip.Addr, []byte) error) error {
-	entries, err := os.ReadDir(src)
+func importBatch(ctx context.Context, root string, write func(out string, manifest *Batch) error) (string, error) {
+	b, err := store.NewCollectionBatch(root, time.Now())
 	if err != nil {
-		return fmt.Errorf("list backups: %w", err)
+		return "", err
 	}
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("snapshot: %w", err)
+	manifest := Batch{Path: b.Root(), StartedAt: time.Now().UTC()}
+	published := false
+	defer func() {
+		if !published {
+			_ = os.RemoveAll(b.Root())
 		}
-		ext := filepath.Ext(entry.Name())
-		switch strings.ToLower(ext) {
-		case ".txt", ".cfg", ".conf":
+	}()
+	if err := write(b.Root(), &manifest); err != nil {
+		return "", err
+	}
+	if len(manifest.Devices) == 0 {
+		return "", errors.New("没有可导入的 NX-OS 运行配置或回显")
+	}
+	manifest.FinishedAt = time.Now().UTC()
+	if _, err = b.WriteJSON(ctx, "collection.json", manifest); err != nil {
+		return "", err
+	}
+	// Publication can fail after changing latest (for example on directory sync).
+	// Keep the completed batch available in either case.
+	published = true
+	if slices.ContainsFunc(manifest.Devices, func(r DeviceReceipt) bool { return r.Stored && r.Commands > 0 }) {
+		if _, err = b.Publish(ctx); err != nil {
+			return "", err
+		}
+	}
+	return b.Root(), nil
+}
+
+func readBackup(ctx context.Context, index *backup.Directory, record backup.Record) (string, bool, error) {
+	var readErr error
+	var raw string
+	if record.Status != backup.StatusAvailable {
+		switch strings.ToLower(record.Vendor) {
+		case "", "cisco", "nxos", "cisco_nxos", "cisco_nexus":
 		default:
-			continue
+			return "", false, nil
 		}
-		if !entry.Type().IsRegular() {
-			continue
+		readErr = unavailable(record.Reason)
+	} else {
+		var found bool
+		raw, _, found, readErr = index.Read(ctx, record.Host, shared.MaxOutput)
+		if ctx.Err() != nil {
+			return "", false, fmt.Errorf("snapshot: import: %w", ctx.Err())
 		}
-		stem := strings.TrimSuffix(entry.Name(), ext)
-		addr, err := netip.ParseAddr(stem[strings.LastIndexByte(stem, '-')+1:])
-		if err != nil {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return fmt.Errorf("snapshot: %w", err)
-		}
-		if info.Size() > maxOutput {
-			return fmt.Errorf("snapshot: %s exceeds size limit", entry.Name())
-		}
-		raw, err := os.ReadFile(filepath.Join(src, entry.Name()))
-		if err != nil {
-			return fmt.Errorf("snapshot: %w", err)
-		}
-		if err := write(addr, raw); err != nil {
-			return err
+		if readErr != nil || !found {
+			readErr = failure.New(failure.CodeInvalid, "verify backup")
 		}
 	}
-	return nil
+
+	return raw, true, readErr
 }
 
-func writeConfig(stage string, addr netip.Addr, command string, raw []byte) error {
-	dir := addr.String()
-	if err := os.Mkdir(filepath.Join(stage, dir), 0700); err != nil {
-		return fmt.Errorf("snapshot: %s: %w", addr, err)
+func unavailable(reason string) error {
+	code := failure.Code(reason)
+	if !code.Valid() {
+		code = failure.CodeIncomplete
 	}
-	files, err := Encode(dir, []string{command}, map[string]string{command: string(raw)}, "", time.Time{})
-	if err != nil {
-		return fmt.Errorf("snapshot: %w", err)
-	}
-	for path, data := range files {
-		if err := os.WriteFile(filepath.Join(stage, path), data, 0600); err != nil {
-			return fmt.Errorf("snapshot: %w", err)
-		}
-	}
-	return nil
+	return failure.New(code, "backup")
 }

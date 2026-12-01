@@ -1,12 +1,13 @@
 package synth
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/gatework/netops/capture"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/adapter/snapshot"
@@ -54,18 +55,14 @@ func (f *Fleet) Write(root string) error {
 		commands = append(commands, p.Command)
 	}
 	for addr, outs := range f.Outputs {
-		files, err := snapshot.Encode(addr.String(), commands, outs, "", time.Unix(0, 0))
-		if err != nil {
-			return err
+		c := capture.Capture{Host: addr}
+		for _, cmd := range commands {
+			if raw, ok := outs[cmd]; ok {
+				c.Outputs = append(c.Outputs, capture.Output{Command: cmd, Raw: raw, RecordedAt: time.Unix(0, 0)})
+			}
 		}
-		for rel, body := range files {
-			p := filepath.Join(root, rel)
-			if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-				return err
-			}
-			if err := os.WriteFile(p, body, 0o600); err != nil {
-				return err
-			}
+		if err := snapshot.Write(context.Background(), root, c); err != nil {
+			return err
 		}
 	}
 	return nil
