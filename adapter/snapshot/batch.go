@@ -26,12 +26,13 @@ type DeviceReceipt struct {
 
 // Batch names the immutable input to subsequent queries.
 type Batch struct {
-	StartedAt  time.Time       `json:"started_at,omitzero"`
-	FinishedAt time.Time       `json:"finished_at,omitzero"`
-	Path       string          `json:"path"`
-	Latest     string          `json:"latest,omitempty"`
-	Devices    []DeviceReceipt `json:"devices"`
-	Failed     int             `json:"failed"`
+	Environment string          `json:"environment,omitempty"`
+	StartedAt   time.Time       `json:"started_at,omitzero"`
+	FinishedAt  time.Time       `json:"finished_at,omitzero"`
+	Path        string          `json:"path"`
+	Latest      string          `json:"latest,omitempty"`
+	Devices     []DeviceReceipt `json:"devices"`
+	Failed      int             `json:"failed"`
 }
 
 // ReadBatch is read-only. Historical batches without a manifest return an empty receipt list.

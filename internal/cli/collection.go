@@ -72,6 +72,7 @@ func (f *collectFlags) run(cmd *cobra.Command, e env, intent string) (collectedB
 	var targets []ndevice.Device
 	var dial func(netip.Addr) workflow.Collector
 	if profile != nil {
+		b.Environment = profile.Name
 		if cmd.Flags().Changed("intent") && cmd.Name() == "collect" {
 			return b, errors.New("环境采集使用设备清单，请用 --select 选择设备")
 		}
@@ -87,7 +88,7 @@ func (f *collectFlags) run(cmd *cobra.Command, e env, intent string) (collectedB
 		return b, err
 	}
 	now := time.Now()
-	reused, err := workflow.Reusable(cmd.Context(), store.LatestDir(f.output), targets, now, f.maxAge)
+	reused, err := workflow.Reusable(cmd.Context(), store.LatestDir(f.output), b.Environment, targets, now, f.maxAge)
 	if err != nil {
 		return b, err
 	}

@@ -40,7 +40,7 @@ type CollectResult = snapshot.DeviceReceipt
 
 // Reusable reads the immutable former batch once. A failed, unknown,
 // tampered, undated or stale response authorizes no reuse for its device.
-func Reusable(ctx context.Context, root string, targets []ndevice.Device, now time.Time, maxAge time.Duration) (map[netip.Addr]capture.Capture, error) {
+func Reusable(ctx context.Context, root, environment string, targets []ndevice.Device, now time.Time, maxAge time.Duration) (map[netip.Addr]capture.Capture, error) {
 	out := make(map[netip.Addr]capture.Capture)
 	if maxAge <= 0 || root == "" {
 		return out, nil
@@ -56,12 +56,18 @@ func Reusable(ctx context.Context, root string, targets []ndevice.Device, now ti
 	if err != nil {
 		return nil, err
 	}
-	failed := make(map[string]bool)
+	if b.Environment != environment {
+		return out, nil
+	}
+	recorded := make(map[string]ndevice.Device, len(b.Devices))
 	for _, r := range b.Devices {
-		failed[r.Mgmt] = r.Error != "" || !r.Stored
+		if r.Stored && r.Error == "" && r.Failure == "" && r.Device.ID != "" {
+			recorded[r.Mgmt] = r.Device
+		}
 	}
 	for _, d := range targets {
-		if blocked, selected := failed[d.Mgmt.String()]; blocked || b.Devices != nil && !selected {
+		id, ok := recorded[d.Mgmt.String()]
+		if !ok || id.ID != d.ID || id.Mgmt != d.Mgmt || id.Platform != d.Platform || id.Labels["view"] != d.Labels["view"] {
 			continue
 		}
 		if err := ctx.Err(); err != nil {

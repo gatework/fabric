@@ -70,7 +70,7 @@ fabric deploy plan --plan plans/<计划目录>                          # 预览
 fabric deploy apply --plan plans/<计划目录> --confirm <计划ID>
 ```
 
-`collect` 使用意图中的交换机清单。`--select` 和 `--exclude` 对采集、本地查询和批次比较使用同一组选项。两者都可重复，支持名称、管理地址、网段、地址范围、厂家、型号、站点、角色和标签。排除优先。例如 `fabric health --select "site=dc1,role=leaf" --exclude "label:maintenance=yes"` 检查 dc1 中未标记维护的叶交换机，配合 `--collect` 时只连接这些设备。标签来自意图的 `switches[].labels` 或采集回执。`health --collect --max-age 10m` 可复用经过完整性校验、所有适用维度均完整且在十分钟内的观测。设备拒绝命令、会话中断或证据损坏时，结果标出失败和受影响的维度。依赖选区外交换机的健康指标显示为未知。
+`collect` 使用意图中的交换机清单。`--select` 和 `--exclude` 对采集、本地查询和批次比较使用同一组选项。两者都可重复，支持名称、管理地址、网段、地址范围、厂家、型号、站点、角色和标签。排除优先。例如 `fabric health --select "site=dc1,role=leaf" --exclude "label:maintenance=yes"` 检查 dc1 中未标记维护的叶交换机，配合 `--collect` 时只连接这些设备。标签来自意图的 `switches[].labels` 或采集回执。`health --collect --max-age 10m` 可复用经过完整性校验、所有适用维度均完整且在十分钟内的观测。复用还会比对批次环境、设备 ID、平台及逻辑视图。缺少身份回执的旧快照可以离线查看，再次采集时会重新读取。设备拒绝命令、会话中断或证据损坏时，结果标出失败和受影响的维度。依赖选区外交换机的健康指标显示为未知。
 
 命名环境可以先运行 `fabric cache import DIR --environment lab` 导入设备回显，再用 `fabric health --environment lab` 或 `fabric check --environment lab --offline` 读取相同清单中的已存证据。环境缺少回显时，结果标出缺失设备。显式 `--collect` 或兼容参数 `--live` 才连接设备。
 

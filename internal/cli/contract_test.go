@@ -16,8 +16,11 @@ import (
 	"github.com/gatework/fabric/adapter/snapshot"
 	"github.com/gatework/fabric/internal/bootstrap"
 	"github.com/gatework/fabric/internal/synth"
+	"github.com/gatework/fabric/internal/workflow"
 	"github.com/gatework/fabric/vendors/nxos"
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
+	ndevice "github.com/gatework/netops/device"
 	"github.com/gatework/netops/store"
 )
 
@@ -113,6 +116,29 @@ func TestMaxAgeReusesVerifiedCompleteReceiptsWithoutCredentials(t *testing.T) {
 	if err := snapshot.Write(t.Context(), b.Root(), c); err != nil {
 		t.Fatal(err)
 	}
+	d := bootstrap.Switch(c.Host)
+	mustMiss := func(environment string, device ndevice.Device) {
+		t.Helper()
+		hits, err := workflow.Reusable(t.Context(), b.Root(), environment, []ndevice.Device{device}, time.Now(), 5*time.Minute)
+		if err != nil || len(hits) > 0 {
+			t.Fatalf("unexpected reuse for %s %+v: %v %v", environment, device, hits, err)
+		}
+	}
+	mustMiss("", d) // historical exports remain readable but have no proof of target identity
+	batch := collectedBatch{Devices: []snapshot.DeviceReceipt{{Mgmt: c.Host.String(), Receipt: cache.Receipt{Device: d, Stored: true, Source: cache.SourceCollected}}}}
+	if _, err := b.WriteJSON(t.Context(), "collection.json", batch); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func(*ndevice.Device){
+		func(d *ndevice.Device) { d.ID = "replacement" },
+		func(d *ndevice.Device) { d.Platform = "replacement" },
+		func(d *ndevice.Device) { d.Labels = map[string]string{"view": "replacement"} },
+	} {
+		other := d
+		change(&other)
+		mustMiss("", other)
+	}
+	mustMiss("another-environment", d)
 	if _, err := b.Publish(t.Context()); err != nil {
 		t.Fatal(err)
 	}
