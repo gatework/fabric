@@ -43,4 +43,4 @@
 | **PIR** | Post-implementation review: results, timings and health before/after per switch. |
 | **Conflict** | A disagreement between switches found while adopting; the majority becomes the draft. |
 
-`collect` 采集设备的运行配置与状态。`collection status` 查看已保存证据。`health` 评估运行健康。`check` 检查策略与意图约束。`snapshot import` 导入备份。`adopt` 从现有快照生成意图草稿。共享术语见 [NetOps 开发契约](https://github.com/gatework/netops/blob/v0.5.3/GLOSSARY.md)。
+`collect` 采集设备的运行配置与状态。`collection status` 查看已保存证据。`health` 评估运行健康。`check` 检查策略与意图约束。`snapshot import` 导入备份。`adopt` 从现有快照生成意图草稿，原先调用 `fabric import` 的脚本请改用 `fabric adopt`。共享术语与命令约定见 [NetOps 开发契约](https://github.com/gatework/netops/blob/HEAD/GLOSSARY.md)。
