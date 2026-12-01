@@ -59,6 +59,25 @@ func TestReadRejectsDigestMismatch(t *testing.T) {
 	}
 }
 
+func TestFailedReceiptCannotSupplyAnAnswer(t *testing.T) {
+	dir := t.TempDir()
+	for name, meta := range map[string]string{"old": `{"command":"old"}`, "failed": `{"command":"failed","success":false}`} {
+		if err := os.WriteFile(filepath.Join(dir, name+".json"), []byte(meta), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name+".output"), []byte("partial"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := snapshot.Read(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.Outputs["failed"]; ok || c.Outputs["old"].Text != "partial" {
+		t.Fatalf("answers: %+v", c.Outputs)
+	}
+}
+
 func TestClean(t *testing.T) {
 	t.Parallel()
 	got := snapshot.Clean("show x\r\r\nline\r\n\rSW-1(config)# ", "show x", "")

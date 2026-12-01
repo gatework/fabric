@@ -127,7 +127,11 @@ func readOne(dir, name string, keep func(string) bool) (Output, error) {
 	if err != nil {
 		return Output{}, fmt.Errorf("snapshot: %w", err)
 	}
-	var sc Sidecar
+	var sc struct {
+		Sidecar
+		// Legacy exports may omit the success field.
+		Success *bool `json:"success"`
+	}
 	if err := json.Unmarshal(meta, &sc); err != nil {
 		return Output{}, fmt.Errorf("snapshot: %s: %w", name, err)
 	}
@@ -150,6 +154,9 @@ func readOne(dir, name string, keep func(string) bool) (Output, error) {
 	digest := hex.EncodeToString(sum[:])
 	if sc.SHA256 != "" && !strings.EqualFold(sc.SHA256, digest) {
 		return Output{}, fmt.Errorf("%w: %s digest mismatch", ErrCorrupt, rawPath)
+	}
+	if sc.Success != nil && !*sc.Success {
+		return Output{}, nil
 	}
 	return Output{
 		Command:    sc.Command,
