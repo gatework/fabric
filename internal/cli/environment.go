@@ -119,7 +119,7 @@ func observeSwitch(ctx context.Context, d device.Device, read ncli.ReadOptions, 
 		if err != nil || !ok {
 			return workflow.Observation{}, false, err
 		}
-		return workflow.Observation{Capture: c}, netconnector.Reusable(ctx, c, *profile), nil
+		return workflow.Observation{Capture: c}, workflow.Reusable(ctx, c, *profile), nil
 	}
 	o, fresh, err := load()
 	if err != nil {

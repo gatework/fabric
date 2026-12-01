@@ -3,10 +3,6 @@ package netconnector
 import (
 	"context"
 	"errors"
-	"time"
-
-	"github.com/gatework/fabric/adapter/snapshot"
-	nboot "github.com/gatework/netops/bootstrap"
 
 	ncboot "github.com/gatework/net-connector/bootstrap"
 	"github.com/gatework/net-connector/connector"
@@ -38,32 +34,4 @@ func CollectEnvironment(ctx context.Context, configs *ncboot.Configurations, d d
 		}
 		return c, err
 	})
-}
-
-// Reusable checks every applicable probe against the configuration and runtime TTLs.
-func Reusable(ctx context.Context, c capture.Capture, p nboot.Environment) bool {
-	config, ok := c.Answer("show running-config")
-	if !ok {
-		return false
-	}
-	cfg, err := nxos.ParseConfig(ctx, snapshot.Clean(config.Raw, config.Command, config.Prompt))
-	if err != nil {
-		return false
-	}
-	now := time.Now()
-	for _, probe := range nxos.Probes() {
-		if nxos.Absent(cfg, probe.Dimension) {
-			continue
-		}
-		o, ok := c.Answer(probe.Command)
-		ttl := p.RuntimeTTL
-		if probe.Dimension == fd.DimConfig {
-			ttl = p.ConfigTTL
-		}
-		age := now.Sub(o.RecordedAt)
-		if !ok || age < 0 || age > ttl {
-			return false
-		}
-	}
-	return true
 }

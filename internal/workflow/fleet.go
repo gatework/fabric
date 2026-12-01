@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/batch"
+	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	nd "github.com/gatework/netops/device"
@@ -255,4 +256,32 @@ func (f *Fleet) locate(mgmt netip.Addr) (*fabric.Region, *fabric.Switch, bool) {
 		}
 	}
 	return nil, nil, false
+}
+
+// Reusable checks every applicable probe against the configuration and runtime TTLs.
+func Reusable(ctx context.Context, c capture.Capture, p nboot.Environment) bool {
+	config, ok := c.Answer("show running-config")
+	if !ok {
+		return false
+	}
+	cfg, err := nxos.ParseConfig(ctx, snapshot.Clean(config.Raw, config.Command, config.Prompt))
+	if err != nil {
+		return false
+	}
+	now := time.Now()
+	for _, probe := range nxos.Probes() {
+		if nxos.Absent(cfg, probe.Dimension) {
+			continue
+		}
+		o, ok := c.Answer(probe.Command)
+		ttl := p.RuntimeTTL
+		if probe.Dimension == device.DimConfig {
+			ttl = p.ConfigTTL
+		}
+		age := now.Sub(o.RecordedAt)
+		if !ok || age < 0 || age > ttl {
+			return false
+		}
+	}
+	return true
 }
