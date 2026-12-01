@@ -6,6 +6,9 @@ ifneq ($(wildcard go.work),)
 export GOWORK := $(CURDIR)/go.work
 endif
 
+# archcheck resolves its rules against a single module.
+arch: export GOWORK := off
+
 .PHONY: fuzz corpus bench synth
 
 CHECK_EXTRA += fuzz
