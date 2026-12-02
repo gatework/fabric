@@ -107,24 +107,28 @@ func run(ctx context.Context, args []string, e env) int {
 		fmt.Fprintln(e.stderr, writeErr)
 		return ncli.ExitCode(writeErr)
 	}
+	return reportExit(ctx, e.stderr, err)
+}
+
+func reportExit(ctx context.Context, stderr io.Writer, err error) int {
 	if err == nil {
 		return ncli.ExitCode(nil)
 	}
 	if ctx.Err() != nil {
-		_, _ = fmt.Fprintln(e.stderr, "已中断")
+		_, _ = fmt.Fprintln(stderr, "已中断")
 		return ncli.ExitCode(ctx.Err())
 	}
 	if errors.Is(err, ncli.ErrNoData) {
-		_, _ = fmt.Fprintln(e.stderr, term.SingleLine(err.Error()))
+		_, _ = fmt.Fprintln(stderr, term.SingleLine(err.Error()))
 		return ExitIncomplete
 	}
 	if xe, ok := errors.AsType[*exitError](err); ok {
 		if xe.msg != "" {
-			_, _ = fmt.Fprintln(e.stderr, xe.msg)
+			_, _ = fmt.Fprintln(stderr, xe.msg)
 		}
 		return xe.code
 	}
-	_, _ = fmt.Fprintln(e.stderr, "错误："+err.Error())
+	_, _ = fmt.Fprintln(stderr, "错误："+err.Error())
 	return ncli.ExitCode(err)
 }
 
