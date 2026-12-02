@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/gatework/expect v0.6.0
-	github.com/gatework/net-connector v0.17.0
+	github.com/gatework/net-connector v0.18.0
 	github.com/gatework/netops v0.18.1
 	github.com/google/go-cmp v0.7.0
 	github.com/spf13/cobra v1.10.2

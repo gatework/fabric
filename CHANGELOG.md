@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.12.0（2026-12-02）
+
+- `fabric collect` 保存所有 VRF 的 IPv4 BGP 和路由摘要原文。设备拒绝其中一条命令时，快照仍保留其他结果以及失败回执。
+- 更新 Net Connector 至 v0.18.0。
+
 ## v0.11.0（2026-12-02）
 
 - 查询默认读取设置中的固定快照，`--offline` 可在当前缓存为空时重放相同结果与观测时间。备份核查独立使用 `backup_snapshot`。
@@ -61,8 +66,6 @@
 - 更新 NetOps v0.5.3、Net Connector v0.12.0、Expect v0.4.1。
 
 ### Added
-
-- `fabric collect` 在全部维度采集完成后，额外按原文采集 `show bgp ipv4 unicast summary vrf all` 与 `show ip route summary vrf all`，为 border 南北向的 BGP 评估积累真实数据。这两条只保存不解析；设备拒绝命令时保留带失败原因的回执，其他采集结果仍可读取。尚未在真机上验证。
 
 - `fabric impact` 对 border 增加南北向评估。列出本机 VRF 的出口路由（静态路由及下一跳），并逐条判断同区域其他 border 能否接替：
   - 有自己的 fabric 外 FULL 邻接：有效备份；
