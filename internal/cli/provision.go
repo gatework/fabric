@@ -66,7 +66,7 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	}
 	preq := workflow.ProvisionRequest{Intent: in, Snapshot: snapshotDigest(f.snapshot), Request: req, Now: now, Change: rec}
 	if f.snapshot != "" {
-		if preq.Fleet, err = workflow.LoadSnapshot(cmd.Context(), f.snapshot, in, workflow.LoadOptions{
+		if preq.Fleet, err = workflow.LoadSnapshot(cmd.Context(), f.snapshot, in, workflow.LoadOptions{Set: e.sets[f.snapshot],
 			Dimensions: workflow.AssignmentDimensions(),
 		}); err != nil {
 			return err

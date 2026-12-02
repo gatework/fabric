@@ -19,8 +19,9 @@ import (
 // Fabric is the evidence of one region, with the expectations it is
 // checked against.
 type Fabric struct {
-	Name     string
-	Switches []*device.Switch
+	UnobservedRoles []fabric.Role // known peers missing from both the observations and intent
+	Name            string
+	Switches        []*device.Switch
 	// Intent is the region's declared state; nil skips intent drift.
 	Intent *fabric.Region
 	// Baseline is the golden configuration; nil skips baseline drift.

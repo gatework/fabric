@@ -231,7 +231,7 @@ func checkAssignmentPeers(f *Fleet, b *Bundle, selected []*device.Switch) error 
 				return err
 			}
 			if _, planned := b.Item(peer.Name); !planned {
-				id, _ := snapshotIdentity(peer)
+				id := (snapshotIdentity{}).observed(peer).device
 				id.ID = peer.Name
 				it.Peer = &PeerBaseline{Device: id, Hostname: peer.Config.Hostname, Fingerprint: evidence.Digest(peer.Config.Fingerprint), Domain: peer.Config.VPC.ID}
 			}

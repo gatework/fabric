@@ -27,7 +27,7 @@ func TestApplyDefaults(t *testing.T) {
 	t.Parallel()
 	var out bytes.Buffer
 	root := newRoot(env{stdin: strings.NewReader(""), stdout: &out, stderr: &out, lookup: func(string) (string, bool) { return "", false }})
-	cfg := bootstrap.Config{Intent: "/i.yaml", Snapshot: "/snap", BackupSnapshot: "/backups", Plans: "/plans", Journal: "/journal", Snapshots: "/snaps"}
+	cfg := bootstrap.Config{Parallel: 3, Intent: "/i.yaml", Snapshot: "/snap", BackupSnapshot: "/backups", Plans: "/plans", Journal: "/journal", Snapshots: "/snaps"}
 	applyDefaults(root, cfg)
 	tests := []struct{ cmd, flag, want string }{
 		{"check", "intent", "/i.yaml"},
@@ -38,6 +38,7 @@ func TestApplyDefaults(t *testing.T) {
 		{"change", "plans", "/plans"},
 		{"change", "journal", "/journal"},
 		{"collect", "output", "/snaps"},
+		{"collect", "parallel", "3"},
 		{"adopt", "output", "-"},
 	}
 	for _, tt := range tests {

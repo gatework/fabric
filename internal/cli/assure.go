@@ -28,6 +28,7 @@ import (
 func newStatus(e env) *cobra.Command {
 	var ff fleetReadFlags
 	var basePath, region string
+	var threshold assess.Severity
 	var verbose, asJSON bool
 	c := &cobra.Command{
 		Use:   "status",
@@ -46,13 +47,17 @@ func newStatus(e env) *cobra.Command {
 				if err := ncli.WriteCommandResult(cmd, rep, fleet.Freshness); err != nil {
 					return err
 				}
-				return nil
+			} else {
+				printStatus(e, rep, topIssues(findings), verbose)
 			}
-			printStatus(e, rep, topIssues(findings), verbose)
+			if threshold.Valid() {
+				return checkExit(findings, threshold)
+			}
 			return nil
 		}),
 	}
 	ff.bindRead(c, false)
+	c.Flags().TextVar(&threshold, "fail-on", assess.SeverityUnset, "发现达到此级别时返回 3，证据不完整时返回 1")
 	c.Flags().StringVar(&basePath, "baseline", "", "基线文件")
 	c.Flags().StringVar(&region, "region", "", "只看一个区域")
 	c.Flags().BoolVarP(&verbose, "verbose", "v", false, "列出每台交换机")

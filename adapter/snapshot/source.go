@@ -11,6 +11,7 @@ import (
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/store/backup"
+	shared "github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/fabric/vendors/nxos"
 )
@@ -55,4 +56,43 @@ func OpenSource(ctx context.Context, root string) ([]string, CaptureReader, erro
 		c.Outputs = []capture.Output{o}
 		return c, nil
 	}, nil
+}
+
+// SetSource reads only recorded members of a bound immutable set. The shared
+// reader checks selected bodies against the manifest before returning them.
+func SetSource(set *shared.Set, includeMissing bool) ([]string, CaptureReader) {
+	hosts := make([]string, 0, len(set.Manifest.Members))
+	for _, m := range set.Manifest.Members {
+		if m.Device.Platform != nxos.Platform {
+			continue
+		}
+		// A runtime export has no switch directory for a missing target.
+		// Preserve the distinction between unobserved and refused plan targets.
+		if !includeMissing && set.Manifest.Kind == "runtime" && m.Status != "available" && m.Status != "partial" {
+			continue
+		}
+		hosts = append(hosts, m.Device.Mgmt.String())
+	}
+	return hosts, func(ctx context.Context, name string, keep func(string) bool) (capture.Capture, error) {
+		host, err := netip.ParseAddr(name)
+		if err != nil {
+			return capture.Capture{}, fmt.Errorf("snapshot: invalid member address: %w", err)
+		}
+		if set.Manifest.Kind == "runtime" {
+			return set.ReadCommands(ctx, host, keep)
+		}
+		c := capture.Capture{Host: host}
+		if keep != nil && !keep(nxos.RunningConfig) {
+			return c, nil
+		}
+		raw, m, err := set.ReadConfig(ctx, host)
+		if !includeMissing && err != nil && m.Status != "available" && errors.Is(err, os.ErrNotExist) {
+			c.Outputs = []capture.Output{{Command: nxos.RunningConfig, Failure: failure.CodeIncomplete}}
+			return c, nil
+		}
+		if err == nil {
+			c.Outputs = []capture.Output{{Command: nxos.RunningConfig, Raw: raw, RecordedAt: m.ObservedAt}}
+		}
+		return c, err
+	}
 }

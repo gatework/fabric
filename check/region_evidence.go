@@ -1,6 +1,8 @@
 package check
 
 import (
+	"slices"
+
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/evidence"
 
@@ -69,6 +71,9 @@ func (r regionalRequirement) includes(role fabric.Role) bool {
 
 func (r regionalRequirement) status(f *Fabric, absent []*fabric.Switch) evidence.Status {
 	if len(f.Switches) == 0 {
+		return evidence.StatusNotRequested
+	}
+	if slices.ContainsFunc(f.UnobservedRoles, r.includes) {
 		return evidence.StatusNotRequested
 	}
 	for _, sw := range absent {

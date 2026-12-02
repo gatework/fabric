@@ -8,8 +8,10 @@ import (
 	"strings"
 
 	"github.com/gatework/netops/config"
+	nd "github.com/gatework/netops/device"
 	"github.com/gatework/netops/diff"
 	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/delta"
@@ -18,9 +20,11 @@ import (
 
 // DiffRequest compares two snapshot directories.
 type DiffRequest struct {
-	From, To   string
-	Intent     *fabric.Intent
-	SubnetBits int
+	From, To       string
+	FromSet, ToSet *snapshot.Set
+	Selector       *nd.Selector
+	Intent         *fabric.Intent
+	SubnetBits     int
 	// Switch limits the comparison to one switch; empty compares all.
 	Switch string
 }
@@ -28,12 +32,13 @@ type DiffRequest struct {
 // Diff reports what changed between two collections: configuration
 // block by block, masked, and the operational state both observed.
 func Diff(ctx context.Context, req DiffRequest) (delta.Report, error) {
-	opt := LoadOptions{SubnetBits: req.SubnetBits}
+	opt := LoadOptions{SubnetBits: req.SubnetBits, Selector: req.Selector, Set: req.FromSet}
 	textA, textB := map[string]string{}, map[string]string{}
 	before, err := loadSnapshot(ctx, req.From, req.Intent, opt, textA)
 	if err != nil {
 		return delta.Report{}, fmt.Errorf("workflow: %s: %w", req.From, err)
 	}
+	opt.Set = req.ToSet
 	after, err := loadSnapshot(ctx, req.To, req.Intent, opt, textB)
 	if err != nil {
 		return delta.Report{}, fmt.Errorf("workflow: %s: %w", req.To, err)
@@ -81,7 +86,17 @@ func Diff(ctx context.Context, req DiffRequest) (delta.Report, error) {
 	if req.Switch != "" && len(pairs) == 0 {
 		return delta.Report{}, fmt.Errorf("workflow: %w: %s", ErrUnknownSwitch, req.Switch)
 	}
-	return delta.Compare(filepath.Base(req.From), filepath.Base(req.To), pairs), nil
+	if req.Selector != nil && len(pairs) == 0 {
+		return delta.Report{}, fmt.Errorf("没有设备匹配选择器 %s", req.Selector)
+	}
+	from, to := filepath.Base(req.From), filepath.Base(req.To)
+	if req.FromSet != nil {
+		from = req.FromSet.ID
+	}
+	if req.ToSet != nil {
+		to = req.ToSet.ID
+	}
+	return delta.Compare(from, to, pairs), nil
 }
 
 // ErrUnknownSwitch reports a switch neither collection has.

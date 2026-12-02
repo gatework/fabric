@@ -5,6 +5,9 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
+
+	"github.com/gatework/netops/batch"
 
 	nbootstrap "github.com/gatework/netops/bootstrap"
 )
@@ -20,6 +23,7 @@ type Config struct {
 	// Path is the configuration file read, or "" when none was found.
 	Path string `yaml:"-"`
 
+	Parallel   int    `yaml:"parallel,omitempty"` // collect --parallel
 	Network    string `yaml:"environment,omitempty"`
 	Intent     string `yaml:"intent,omitempty"`      // --intent
 	Baseline   string `yaml:"baseline,omitempty"`    // --baseline
@@ -50,6 +54,9 @@ func LoadSettings(ctx context.Context, environ map[string]string, home, settings
 			return Config{}, fmt.Errorf("bootstrap: %s: %w", document.Path, err)
 		}
 		c.Path = document.Path
+	}
+	if c.Parallel < 0 || c.Parallel > batch.MaxWorkers {
+		return Config{}, fmt.Errorf("%w: parallel must be between 1 and %d", nbootstrap.ErrConfig, batch.MaxWorkers)
 	}
 	base := "."
 	if c.Path != "" {
@@ -82,6 +89,9 @@ func (c Config) Defaults() (shared map[string]string, byCommand map[string]map[s
 
 		"fabric collect": {"output": c.Snapshots},
 		"fabric change":  {"journal": c.Journal, "plans": c.Plans},
+	}
+	if c.Parallel != 0 {
+		byCommand["fabric collect"]["parallel"] = strconv.Itoa(c.Parallel)
 	}
 	for _, command := range []string{"network add", "network remove", "tenant add", "switch add", "switch remove", "port assign", "port release"} {
 		byCommand["fabric "+command] = map[string]string{"output": c.Plans}

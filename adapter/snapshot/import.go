@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/store/backup"
@@ -27,11 +28,11 @@ func ImportBackups(ctx context.Context, src, root, command string, matches func(
 	}
 	defer func() { _ = os.RemoveAll(stage) }()
 	count := 0
-	write := func(addr netip.Addr, raw []byte) error {
+	write := func(addr netip.Addr, raw []byte, at time.Time) error {
 		if !matches(raw) {
 			return nil
 		}
-		if err := writeConfig(ctx, stage, addr, command, raw); err != nil {
+		if err := writeConfig(ctx, stage, addr, command, raw, at); err != nil {
 			return err
 		}
 		count++
@@ -55,7 +56,7 @@ func ImportBackups(ctx context.Context, src, root, command string, matches func(
 
 // A plan is authoritative, including when it selects no available devices.
 // Without one, retain the broader filename conventions supported by Fabric.
-func readBackups(ctx context.Context, src string, write func(netip.Addr, []byte) error) error {
+func readBackups(ctx context.Context, src string, write func(netip.Addr, []byte, time.Time) error) error {
 	_, err := os.Lstat(filepath.Join(src, "plan.json"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return readFlatBackups(ctx, src, write)
@@ -72,21 +73,21 @@ func readBackups(ctx context.Context, src string, write func(netip.Addr, []byte)
 		return fmt.Errorf("plan.json: %d invalid entries, %d conflicting addresses", counts.Invalid, counts.Conflicts)
 	}
 	for _, entry := range index.Entries() {
-		raw, _, found, err := index.Read(ctx, entry.Host, maxOutput)
+		raw, at, found, err := index.Read(ctx, entry.Host, maxOutput)
 		if err != nil {
 			return err
 		}
 		if !found {
 			return fmt.Errorf("plan.json: missing configuration for %s", entry.Host)
 		}
-		if err := write(entry.Host, []byte(raw)); err != nil {
+		if err := write(entry.Host, []byte(raw), at); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func readFlatBackups(ctx context.Context, src string, write func(netip.Addr, []byte) error) error {
+func readFlatBackups(ctx context.Context, src string, write func(netip.Addr, []byte, time.Time) error) error {
 	entries, err := os.ReadDir(src)
 	if err != nil {
 		return fmt.Errorf("list backups: %w", err)
@@ -120,18 +121,18 @@ func readFlatBackups(ctx context.Context, src string, write func(netip.Addr, []b
 		if err != nil {
 			return fmt.Errorf("snapshot: %w", err)
 		}
-		if err := write(addr, raw); err != nil {
+		if err := write(addr, raw, info.ModTime()); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func writeConfig(ctx context.Context, stage string, addr netip.Addr, command string, raw []byte) error {
+func writeConfig(ctx context.Context, stage string, addr netip.Addr, command string, raw []byte, at time.Time) error {
 	dir := filepath.Join(stage, addr.String())
 	// Reserve the address before WriteDir, which would replace an earlier backup.
 	if err := os.Mkdir(dir, 0700); err != nil {
 		return fmt.Errorf("snapshot: %s: %w", addr, err)
 	}
-	return shared.WriteDir(ctx, dir, capture.Capture{Host: addr, Outputs: []capture.Output{{Command: command, Raw: string(raw)}}})
+	return shared.WriteDir(ctx, dir, capture.Capture{Host: addr, Outputs: []capture.Output{{Command: command, Raw: string(raw), RecordedAt: at}}})
 }

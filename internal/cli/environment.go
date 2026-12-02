@@ -17,6 +17,7 @@ import (
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/inventory"
+	"github.com/gatework/netops/store/snapshot"
 	"github.com/gatework/netops/term"
 
 	"github.com/gatework/fabric/internal/bootstrap"
@@ -157,7 +158,7 @@ func nxosTargets(inv *device.Inventory, sel device.Selector) []device.Device {
 	return targets
 }
 
-func resolveSnapshots(ctx context.Context, cmd *cobra.Command, env nboot.Env, configured string) error {
+func resolveSnapshots(ctx context.Context, cmd *cobra.Command, env nboot.Env, configured string, sets map[string]*snapshot.Set) error {
 	if cmd.Name() == "change" {
 		planning, _ := cmd.Flags().GetBool("plan")
 		if !planning || cmd.Flags().Changed("rollback-from") {
@@ -189,6 +190,7 @@ func resolveSnapshots(ctx context.Context, cmd *cobra.Command, env nboot.Env, co
 		if set.Manifest.Kind == "configuration" {
 			path = set.ConfigDir()
 		}
+		sets[path] = set
 		if err := f.Value.Set(path); err != nil {
 			return err
 		}

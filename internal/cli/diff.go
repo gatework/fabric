@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/diff"
 	"github.com/gatework/netops/term"
 
@@ -32,7 +33,15 @@ func newDiff(e env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			rep, err := workflow.Diff(cmd.Context(), workflow.DiffRequest{From: from, To: ff.snapshot, Intent: in, SubnetBits: ff.bits, Switch: only})
+			req := workflow.DiffRequest{From: from, To: ff.snapshot, FromSet: e.sets[from], ToSet: e.sets[ff.snapshot], Intent: in, SubnetBits: ff.bits, Switch: only}
+			if cmd.Flags().Changed("select") || cmd.Flags().Changed("exclude") {
+				sel, err := ncli.DeviceSelector(cmd)
+				if err != nil {
+					return err
+				}
+				req.Selector = &sel
+			}
+			rep, err := workflow.Diff(cmd.Context(), req)
 			if err != nil {
 				return err
 			}
@@ -50,6 +59,7 @@ func newDiff(e env) *cobra.Command {
 		},
 	}
 	ff.bind(c, false)
+	c.Flags().StringArray("select", nil, "选择两份快照中的设备")
 	c.Flags().StringVar(&from, "from", "", "旧快照目录（对比基准）")
 	c.Flags().StringVar(&only, "switch", "", "只看一台交换机，并显示配置明细")
 	c.Flags().BoolVarP(&verbose, "verbose", "v", false, "显示每台交换机的配置明细")

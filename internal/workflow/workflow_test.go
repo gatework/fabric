@@ -138,6 +138,9 @@ func TestCollectPublishesOriginalReceipts(t *testing.T) {
 	if err != nil || len(fixed.Freshness) != 1 {
 		t.Fatal("read fixed history", err)
 	}
+	if fixed.Switches[0].Coverage.Status(device.DimCDP) != evidence.StatusFailed {
+		t.Fatal("failed CDP probe lost its coverage status")
+	}
 	r := fixed.Freshness[0].Receipt
 	if r == nil || len(r.Dimensions) != 5 {
 		t.Fatal("fixed history lost commands")

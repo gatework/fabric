@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/gatework/fabric/adapter/snapshot"
 )
@@ -22,6 +23,10 @@ func TestImportManifestSelectsFileAndAddress(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	at := time.Date(2025, 9, 8, 7, 6, 5, 0, time.UTC)
+	if err := os.Chtimes(filepath.Join(src, "arbitrary.dump"), at, at); err != nil {
+		t.Fatal(err)
+	}
 	matches := func(b []byte) bool { return bytes.Contains(b, []byte("hostname")) }
 	path, err := snapshot.ImportBackups(t.Context(), src, dst, cmd, matches)
 	if err != nil {
@@ -33,6 +38,9 @@ func TestImportManifestSelectsFileAndAddress(t *testing.T) {
 	}
 	if len(captures) != 1 || captures[0].Mgmt.String() != "192.0.2.1" {
 		t.Fatalf("unexpected captures: %+v", captures)
+	}
+	if got := captures[0].Outputs[cmd].RecordedAt; !got.Equal(at) {
+		t.Fatalf("observation time = %v, want %v", got, at)
 	}
 	saved, err := os.ReadFile(filepath.Join(path, "192.0.2.1", snapshot.FileName(1, cmd)+".output"))
 	if err != nil || string(saved) != raw {

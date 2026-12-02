@@ -86,6 +86,10 @@ fabric change --apply ROLLBACK_PLAN_ID --confirm ROLLBACK_PLAN_ID
 
 将已导入的备份快照 ID 配置为 `backup_snapshot` 后，运行 `fabric backup` 即可检查备份；`--json`、`--region` 等选项与 `fabric check` 相同。
 
+固定快照支持按清单属性、意图中的 `labels` 和主机别名选择设备。例如，`fabric diff --from OLD_ID --snapshot NEW_ID --select label:rack=blue` 对两份快照使用同一选择条件。
+
+`check`、`backup` 和 `status` 可用 `--fail-on high` 在高危及以上发现时返回 3，证据不完整时优先返回 1。`--severity` 控制检查报告显示的级别。采集并发可在设置中填写 `parallel`，命令行 `--parallel` 优先。每次采集的输出目录包含 `collection.json`，记录各目标的完成状态。
+
 意图示例见 [testdata/intent.yaml](testdata/intent.yaml)，整体设计见 [docs/design.md](docs/design.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
 
 ## 服务器端口快速分配

@@ -18,7 +18,7 @@ func applyDefaults(root *cobra.Command, cfg bootstrap.Config) {
 			if f == nil {
 				f = c.PersistentFlags().Lookup(name)
 			}
-			if f == nil || f.Changed || value == "" || f.Value.Type() != "string" {
+			if f == nil || f.Changed || value == "" {
 				return
 			}
 			if err := f.Value.Set(value); err != nil {

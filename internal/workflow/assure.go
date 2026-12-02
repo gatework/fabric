@@ -26,7 +26,7 @@ func Status(ctx context.Context, req CheckRequest) (status.Report, check.Report,
 	inputs := make(map[string]status.Input)
 	for name, switches := range groups {
 		if req.Region == "" || req.Region == name {
-			inputs[name] = status.Input{Name: name, Switches: switches}
+			inputs[name] = status.Input{Name: name, Switches: switches, UnobservedRoles: req.Fleet.unseen[name]}
 		}
 	}
 	hasObservations := len(inputs) > 0

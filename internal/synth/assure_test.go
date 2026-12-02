@@ -89,6 +89,11 @@ func TestStatusIncludesMissingSelectedSwitches(t *testing.T) {
 	if len(r.Switches) != 1 || r.Level != status.LevelHealthy || r.Switches[0].Sessions.Total != len(ir.VTEPs()) {
 		t.Fatalf("filtered scope lost expected peers: %+v", r)
 	}
+	input.UnobservedRoles = []fabric.Role{fabric.RoleLeaf}
+	r = status.Build([]status.Input{input}).Regions[0]
+	if r.Switches[0].Sessions.Known {
+		t.Fatal("unobserved leaf with unknown router ID counted as a known peer denominator")
+	}
 }
 
 func TestLocate(t *testing.T) {

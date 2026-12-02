@@ -51,7 +51,7 @@ func Check(ctx context.Context, req CheckRequest) (check.Report, error) {
 		if req.Region != "" && name != req.Region {
 			continue
 		}
-		f := &check.Fabric{Name: name, Switches: regions[name], Baseline: req.Baseline, Previous: prev}
+		f := &check.Fabric{Name: name, UnobservedRoles: req.Fleet.unseen[name], Switches: regions[name], Baseline: req.Baseline, Previous: prev}
 		if req.Fleet.Intent != nil {
 			f.Intent, _ = req.Fleet.Intent.Region(name)
 		}

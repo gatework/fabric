@@ -13,6 +13,7 @@ import (
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/cachecmd"
 	"github.com/gatework/netops/cli/settings"
+	"github.com/gatework/netops/store/snapshot"
 	"github.com/gatework/netops/term"
 
 	"github.com/gatework/fabric/internal/bootstrap"
@@ -41,6 +42,7 @@ func exit(code int, format string, args ...any) error {
 
 // env abstracts process state for tests.
 type env struct {
+	sets        map[string]*snapshot.Set // bound immutable sets for this invocation
 	stdin       io.Reader
 	stdout      io.Writer
 	stderr      io.Writer
@@ -72,6 +74,7 @@ func run(ctx context.Context, args []string, e env) int {
 		}
 		return bootstrap.CredentialsFromEnv(effective)
 	}
+	e.sets = make(map[string]*snapshot.Set)
 	root := newRoot(e) //nolint:contextcheck // Cobra passes ctx to every command through cmd.Context().
 	// Cobra handles --help before pre-run hooks and validates required flags after them.
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
@@ -95,7 +98,7 @@ func run(ctx context.Context, args []string, e env) int {
 		if err := cmd.ValidateRequiredFlags(); err != nil {
 			return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
 		}
-		return resolveSnapshots(ctx, cmd, nbootstrap.Env{App: "fabric", Home: e.home, Environ: e.environ}, cfg.Network)
+		return resolveSnapshots(ctx, cmd, nbootstrap.Env{App: "fabric", Home: e.home, Environ: e.environ}, cfg.Network, e.sets)
 	}
 	ncli.Configure(root)
 	root.SetArgs(args)

@@ -61,7 +61,8 @@ type Numbering struct {
 
 // Switch is one managed Nexus switch.
 type Switch struct {
-	Name string `yaml:"name" json:"name"`
+	Labels map[string]string `yaml:"labels,omitempty" json:"labels,omitempty"`
+	Name   string            `yaml:"name" json:"name"`
 	// Aliases are additional running hostnames accepted at this management address.
 	Aliases []string `yaml:"aliases,omitempty" json:"aliases,omitempty"`
 	Mgmt    Addr     `yaml:"mgmt" json:"mgmt"`

@@ -113,7 +113,7 @@ func (f *assignFlags) runAssign(cmd *cobra.Command, e env) error {
 	if f.snapshot == "" {
 		return exit(ExitIncomplete, "缺少目标运行快照，请先运行 fabric collect")
 	}
-	fleet, err := workflow.LoadSnapshot(ctx, f.snapshot, in, workflow.LoadOptions{Dimensions: workflow.AssignmentDimensions()})
+	fleet, err := workflow.LoadSnapshot(ctx, f.snapshot, in, workflow.LoadOptions{Set: e.sets[f.snapshot], Dimensions: workflow.AssignmentDimensions()})
 	if err != nil {
 		return exit(ExitIncomplete, "读取目标运行快照：%v", err)
 	}

@@ -95,9 +95,10 @@ type Report struct {
 
 // Input is what one region's health is computed from.
 type Input struct {
-	Name     string
-	Intent   *fabric.Region
-	Switches []*device.Switch
+	UnobservedRoles []fabric.Role // unobserved peers without declared addresses
+	Name            string
+	Intent          *fabric.Region
+	Switches        []*device.Switch
 	// Expected is the selected inventory. A nil slice uses all switches in Intent.
 	Expected []*fabric.Switch
 	// Findings are the assessment findings; each is attributed to the
@@ -186,17 +187,42 @@ func expectedPeers(in Input) peers {
 			}
 		}
 	}
+	for _, role := range in.UnobservedRoles {
+		p.missing(role, true, true)
+	}
+	if in.Intent != nil {
+		observed := map[string]bool{}
+		for _, sw := range in.Switches {
+			observed[sw.Name] = sw.Configured()
+		}
+		for _, sw := range in.Intent.Switches {
+			if !observed[sw.Name] {
+				p.missing(sw.Role, !declaredIDs[sw.Name], !p.vteps[sw.Name].IsValid())
+			}
+		}
+	}
 	return p
 }
 
 // peers is what a switch is expected to peer with.
 type peers struct {
-	vteps   map[string]netip.Addr
-	spines  map[string]bool
-	vtepIDs map[string]bool
+	unknownSpines, unknownVTEPIDs, unknownVTEPs bool
+	vteps                                       map[string]netip.Addr
+	spines                                      map[string]bool
+	vtepIDs                                     map[string]bool
 }
 
-func (p peers) addRouterID(role fabric.Role, id string) {
+func (p *peers) missing(role fabric.Role, routerID, vtep bool) {
+	if role == fabric.RoleSpine || !role.Valid() {
+		p.unknownSpines = p.unknownSpines || routerID
+	}
+	if role.VTEP() || !role.Valid() {
+		p.unknownVTEPIDs = p.unknownVTEPIDs || routerID
+		p.unknownVTEPs = p.unknownVTEPs || vtep
+	}
+}
+
+func (p *peers) addRouterID(role fabric.Role, id string) {
 	switch {
 	case role == fabric.RoleSpine:
 		p.spines[id] = true
@@ -205,7 +231,7 @@ func (p peers) addRouterID(role fabric.Role, id string) {
 	}
 }
 
-func (p peers) declaredAddresses(intent *fabric.Region) map[string]bool {
+func (p *peers) declaredAddresses(intent *fabric.Region) map[string]bool {
 	declaredIDs := map[string]bool{}
 	if intent == nil {
 		return declaredIDs
@@ -238,15 +264,16 @@ func health(in Input, sw *device.Switch, p peers, findings []assess.Finding) Swi
 	}
 	has := sw.Has
 	if sw.Role.VTEP() {
-		s.NVEPeers = nvePeers(sw, p.vteps, has(device.DimNVEPeers))
-		s.Sessions = sessionsTo(sw, p.spines, len(p.spines), has(device.DimBGP))
+		s.NVEPeers = nvePeers(sw, p.vteps, !p.unknownVTEPs && has(device.DimNVEPeers))
+		s.Sessions = sessionsTo(sw, p.spines, len(p.spines), !p.unknownSpines && has(device.DimBGP))
 		s.VNIs = vnis(sw, has(device.DimNVEVNIs))
 	} else {
-		// Spines carry no overlay: nothing is expected there.
-		s.NVEPeers, s.VNIs = Ratio{Known: true}, Ratio{Known: true}
-		s.Sessions = Ratio{Known: true}
+		// Spines and out-of-band switches carry no overlay. An unknown role
+		// has no evidence establishing that these dimensions are inapplicable.
+		s.NVEPeers, s.VNIs = Ratio{Known: sw.Role.Valid()}, Ratio{Known: sw.Role.Valid()}
+		s.Sessions = Ratio{Known: sw.Role.Valid()}
 		if sw.Role == fabric.RoleSpine {
-			s.Sessions = sessionsTo(sw, p.vtepIDs, len(p.vtepIDs), has(device.DimBGP))
+			s.Sessions = sessionsTo(sw, p.vtepIDs, len(p.vtepIDs), !p.unknownVTEPIDs && has(device.DimBGP))
 		}
 	}
 	s.OSPF = ospf(in.Intent, sw, has(device.DimOSPF))

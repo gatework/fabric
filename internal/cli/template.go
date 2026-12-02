@@ -35,7 +35,7 @@ func newTemplate(e env) *cobra.Command {
 					return exit(ExitError, "意图文件：%s", err)
 				}
 			}
-			fleet, err := workflow.LoadSnapshot(cmd.Context(), snapshot, in, workflow.LoadOptions{Dimensions: workflow.ConfigOnly()})
+			fleet, err := workflow.LoadSnapshot(cmd.Context(), snapshot, in, workflow.LoadOptions{Set: e.sets[snapshot], Dimensions: workflow.ConfigOnly()})
 			if err != nil {
 				return exit(ExitIncomplete, "读取备份：%s", err)
 			}

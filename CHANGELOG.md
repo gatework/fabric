@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.17.0（2026-12-03）
+
+- `fabric diff` 支持用 `--select` 和 `--exclude` 同时筛选两份固定快照。可按清单属性、交换机别名和意图中的 `labels` 选取设备。
+- 固定快照中的一台交换机回显损坏时，`fabric status` 仍列出其他设备的结果，并以退出码 1 提示证据不完整。缺少对端地址时，对应的 EVPN 会话或 NVE 对端总数显示为未知。
+- `check`、`backup` 和 `status` 支持 `--fail-on`。巡检脚本可保留低级别发现，只在达到指定级别时以 3 退出。
+- `collect` 支持在设置中指定默认并发数 `parallel`，并将逐设备结果保存到批次目录的 `collection.json`，供中断后核查。
+
 ## v0.16.0（2026-12-03）
 
 - `fabric change` 通过 `--plan`、`--show REF`、`--apply PLAN_ID --confirm PLAN_ID` 和 `--verify EXECUTION_ID` 选择动作。恢复 checkpoint 时用 `--plan --rollback-from EXECUTION_ID --switch IP` 生成单独的恢复计划。

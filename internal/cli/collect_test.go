@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -58,10 +61,21 @@ func TestCollectBatchInterrupted(t *testing.T) {
 		t.Fatalf("calls=%d, err=%v, stdout=%q stderr=%q", calls, err, out.String(), diag.String())
 	}
 	var report struct {
-		Result struct{ Devices []workflow.CollectResult }
+		Result struct {
+			Devices []workflow.CollectResult
+			Path    string
+		}
 	}
 	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
 		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(report.Result.Path, "collection.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved struct{ Devices []workflow.CollectResult }
+	if err := json.Unmarshal(data, &saved); err != nil || !reflect.DeepEqual(saved.Devices, report.Result.Devices) {
+		t.Fatalf("interrupted batch summary lost target outcomes: %v", err)
 	}
 	for _, row := range report.Result.Devices {
 		if row.Error == "" && row.Succeeded == 1 && row.Rejected == 1 && len(row.Failures) == 1 && row.Failures[0] == (workflow.CommandFailure{Command: vrf[1], Code: failure.CodeRejected}) {
