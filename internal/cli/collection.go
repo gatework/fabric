@@ -71,18 +71,21 @@ func (f *collectFlags) run(cmd *cobra.Command, e env, intent string) (collectedB
 	}
 	var targets []ndevice.Device
 	var dial func(netip.Addr) workflow.Collector
+	var in *fabric.Intent
+	if profile == nil || cmd.Name() != "collect" {
+		in, err = bootstrap.ReadIntent(intent)
+		if err != nil {
+			return b, err
+		}
+	}
 	if profile != nil {
 		b.Environment = profile.Name
 		if cmd.Flags().Changed("intent") && cmd.Name() == "collect" {
 			return b, errors.New("环境采集使用设备清单，请用 --select 选择设备")
 		}
-		targets, dial, err = environmentTargets(cmd, layout, *profile)
+		targets, dial, err = environmentTargets(cmd, layout, *profile, in)
 	} else {
-		var in *fabric.Intent
-		in, err = bootstrap.ReadIntent(intent)
-		if err == nil {
-			targets, err = collectTargets(in, cmd)
-		}
+		targets, err = collectTargets(in, cmd)
 	}
 	if err != nil {
 		return b, err
@@ -146,42 +149,42 @@ func publishCollection(ctx context.Context, b collectedBatch, st *store.Collecti
 }
 
 func collectTargets(in *fabric.Intent, cmd *cobra.Command) ([]ndevice.Device, error) {
+	var candidates []ndevice.Device
+	if in != nil {
+		for _, r := range in.Regions {
+			for _, s := range r.Switches {
+				candidates = append(candidates, workflow.IntentDevice(r, s))
+			}
+		}
+	} else {
+		region, _ := cmd.Flags().GetString("region")
+		only, _ := cmd.Flags().GetString("switch")
+		if region != "" || only != "" {
+			return nil, fmt.Errorf("按区域或交换机名称采集需要 --intent 或 --environment")
+		}
+		expr, _ := cmd.Flags().GetStringArray("select")
+		var err error
+		if candidates, err = directTargets(expr); err != nil {
+			return nil, err
+		}
+	}
+	return selectedSwitches(cmd, candidates, nil)
+}
+
+// selectedSwitches intersects the query's region and switch with every inventory selector before dialing.
+func selectedSwitches(cmd *cobra.Command, candidates []ndevice.Device, in *fabric.Intent) ([]ndevice.Device, error) {
 	sel, err := ncli.DeviceSelector(cmd)
 	if err != nil {
 		return nil, err
 	}
 	region, _ := cmd.Flags().GetString("region")
 	only, _ := cmd.Flags().GetString("switch")
-	var ds []ndevice.Device
-	if in != nil {
-		for _, r := range in.Regions {
-			for _, s := range r.Switches {
-				d := workflow.IntentDevice(r, s)
-				if sel.Match(d) && (region == "" || region == d.Site) && (only == "" || only == d.Name) {
-					ds = append(ds, d)
-				}
-			}
-		}
-	} else {
-		expr, _ := cmd.Flags().GetStringArray("select")
-		candidates, err := directTargets(expr)
-		if err != nil {
-			return nil, err
-		}
-		for _, d := range candidates {
-			if sel.Match(d) {
-				ds = append(ds, d)
-			}
-		}
-
-		if region != "" || only != "" {
-			return nil, fmt.Errorf("按区域或交换机名称采集需要 --intent")
-		}
+	bits, _ := cmd.Flags().GetInt("subnet-bits")
+	targets := workflow.CollectionTargets(in, candidates, sel, region, only, bits)
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("没有匹配的采集目标，请检查设备范围")
 	}
-	if len(ds) == 0 {
-		return nil, fmt.Errorf("没有匹配的采集目标，请检查 --select 或设置 --intent")
-	}
-	return ds, nil
+	return targets, nil
 }
 
 // Direct collection needs at least one concrete management address per include clause.

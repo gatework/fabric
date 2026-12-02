@@ -204,6 +204,11 @@ func switchIdentities(in *fabric.Intent, b *snapshot.Batch) map[netip.Addr]switc
 		d.Mgmt = addr
 		out[addr] = switchIdentity{device: d, receiptName: d.Name}
 	}
+	applyIntentIdentities(in, out)
+	return out
+}
+
+func applyIntentIdentities(in *fabric.Intent, out map[netip.Addr]switchIdentity) {
 	if in != nil {
 		for _, region := range in.Regions {
 			for _, s := range region.Switches {
@@ -221,7 +226,27 @@ func switchIdentities(in *fabric.Intent, b *snapshot.Batch) map[netip.Addr]switc
 			}
 		}
 	}
-	return out
+}
+
+// CollectionTargets resolves names, regions and selectors against the same identities used by the report.
+// The returned devices retain their inventory identity for connecting and recording receipts.
+func CollectionTargets(in *fabric.Intent, candidates []ndevice.Device, sel ndevice.Selector, region, name string, bits int) []ndevice.Device {
+	f := Fleet{Intent: in, identity: make(map[netip.Addr]switchIdentity, len(candidates))}
+	for _, d := range candidates {
+		f.identity[d.Mgmt] = switchIdentity{device: d, receiptName: d.Name}
+	}
+	applyIntentIdentities(in, f.identity)
+	var selected []ndevice.Device
+	for _, target := range candidates {
+		d := f.identity[target.Mgmt].device
+		if name != "" && d.Name != name || region != "" && f.regionFor(target.Mgmt, bits) != region {
+			continue
+		}
+		if sel.MatchNames(d, target.Name) {
+			selected = append(selected, target)
+		}
+	}
+	return selected
 }
 
 type switchObservation struct {
