@@ -376,6 +376,14 @@ func renderVLAN(s *script, o plan.VLANOp) {
 			s.add(1, "vn-segment %s", o.Want.VNI)
 		}
 	}
+	toggle(s, 1, have.Shutdown, o.Want.Shutdown, "shutdown")
+	if have.Suspended != o.Want.Suspended {
+		if o.Want.Suspended {
+			s.add(1, "state suspend")
+		} else {
+			s.add(1, "state active")
+		}
+	}
 }
 
 func renderEVPN(s *script, o plan.EVPNOp) {
@@ -563,13 +571,22 @@ func renderPort(s *script, o plan.PortOp) {
 	if o.Have == nil || have.Mode != w.Mode {
 		s.add(1, "switchport mode %s", w.Mode)
 	}
-	if w.Mode == fabric.PortAccess {
-		if w.Access != have.Access || o.Have == nil {
+	if have.Native != w.Native {
+		if w.Native == 0 {
+			s.add(1, "no switchport trunk native vlan")
+		} else {
+			s.add(1, "switchport trunk native vlan %s", w.Native)
+		}
+	}
+	if w.Mode == fabric.PortTrunk {
+		renderAllowed(s, have, w, o.Have == nil || have.Mode != fabric.PortTrunk)
+	} else if w.Access != have.Access || o.Have == nil {
+		if w.Access == 0 {
+			s.add(1, "no switchport access vlan")
+		} else {
 			s.add(1, "switchport access vlan %s", w.Access)
 		}
-		return
 	}
-	renderAllowed(s, have, w, o.Have == nil || have.Mode != fabric.PortTrunk)
 }
 
 func renderAllowed(s *script, have, want plan.Port, fresh bool) {

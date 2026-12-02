@@ -107,9 +107,14 @@ func (c *Config) Clone() *Config {
 
 // VLAN is one "vlan N" block.
 type VLAN struct {
-	Name string     `json:"name,omitempty"`
-	VNI  fabric.VNI `json:"vni,omitempty"`
+	Name      string     `json:"name,omitempty"`
+	VNI       fabric.VNI `json:"vni,omitempty"`
+	Suspended bool       `json:"suspended,omitempty"`
+	Shutdown  bool       `json:"shutdown,omitempty"`
 }
+
+// Unavailable reports a VLAN that cannot forward traffic on the switch.
+func (v VLAN) Unavailable() bool { return v.Suspended || v.Shutdown }
 
 // VRF is one "vrf context" block.
 type VRF struct {
@@ -168,7 +173,12 @@ type Interface struct {
 	OSPF        *InterfaceOSPF `json:"ospf,omitempty"`
 	DHCPRelays  []netip.Addr   `json:"dhcp_relays,omitempty"`
 	// Layer2 is set when "switchport" is configured.
-	Layer2       bool             `json:"layer2,omitempty"`
+	Layer2     bool `json:"layer2,omitempty"`
+	Routed     bool `json:"routed,omitempty"`
+	ModeSet    bool `json:"mode_set,omitempty"`
+	AllowedSet bool `json:"allowed_set,omitempty"`
+	// Unsupported names interface settings that cannot be used in a server-port template.
+	Unsupported  []string         `json:"unsupported,omitempty"`
 	Mode         fabric.PortMode  `json:"mode"`
 	AccessVLAN   fabric.VLAN      `json:"access_vlan,omitempty"`
 	TrunkAllowed *set.Set[uint16] `json:"trunk_allowed,omitempty"`
@@ -292,6 +302,7 @@ func (v VRF) clone() VRF {
 }
 
 func (i Interface) clone() Interface {
+	i.Unsupported = slices.Clone(i.Unsupported)
 	i.Addresses = slices.Clone(i.Addresses)
 	i.Secondary = slices.Clone(i.Secondary)
 	i.DHCPRelays = slices.Clone(i.DHCPRelays)

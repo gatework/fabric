@@ -1,6 +1,7 @@
 package nxos
 
 import (
+	"net/netip"
 	"regexp"
 	"strings"
 
@@ -108,8 +109,9 @@ func vpcHead(v *device.VPCStatus, key, val string) {
 }
 
 func parseInterfaces(st *device.State, text string) *result {
-	r := &result{empty: blank(text)}
+	r := &result{}
 	st.Interfaces = []device.InterfaceStatus{}
+	seen := map[string]bool{}
 	for line := range parse.Lines(text) {
 		t := strings.TrimSpace(line.Text)
 		f := strings.Fields(t)
@@ -119,17 +121,18 @@ func parseInterfaces(st *device.State, text string) *result {
 		name, kind := device.CanonicalInterface(f[0])
 		if kind == device.KindOther {
 			if isHeaderWord(f[0]) {
-				r.header = true
+				r.header = r.header || strings.Contains(t, "Status")
 				continue
 			}
 			r.scan.Issue(parse.IssueUnparsed, line.Number)
 			continue
 		}
 		s, ok := interfaceRow(name, kind, f)
-		if !ok {
+		if !ok || seen[name] {
 			r.scan.Issue(parse.IssueUnparsed, line.Number)
 			continue
 		}
+		seen[name] = true
 		st.Interfaces = append(st.Interfaces, s)
 	}
 	return r
@@ -163,7 +166,13 @@ func interfaceRow(name string, kind device.InterfaceKind, f []string) (device.In
 		s.Reason = strings.Join(f[5:len(f)-2], " ")
 		s.Speed = f[len(f)-2]
 		if kind == device.KindEthernet {
-			s.PortChannel = max(atoiStrict(f[len(f)-1]), 0)
+			member := f[len(f)-1]
+			if member != "--" {
+				s.PortChannel = atoiStrict(member)
+				if s.PortChannel < 1 || s.PortChannel > 4096 {
+					return s, false
+				}
+			}
 		}
 	case device.KindSVI, device.KindNVE:
 		s.Reason = strings.Join(f[at+1:], " ")
@@ -218,7 +227,7 @@ func addMembers(ms []device.PortChannelMember, text string) []device.PortChannel
 }
 
 func parseMACs(st *device.State, text string) *result {
-	r := &result{empty: blank(text)}
+	r := &result{}
 	st.MACs = make([]device.MACEntry, 0, strings.Count(text, "\n"))
 	legend := true
 	var tok tokens
@@ -226,9 +235,9 @@ func parseMACs(st *device.State, text string) *result {
 		t := strings.TrimSpace(line.Text)
 		switch {
 		case t == "" || dashes(t):
-		case strings.HasPrefix(t, "VLAN") && strings.Contains(t, "MAC Address"):
+		case strings.Join(strings.Fields(t), " ") == "VLAN MAC Address Type age Secure NTFY Ports":
 			r.header, legend = true, false
-		case legend:
+		case legend && macLegend(t):
 		default:
 			e, ok := macRow(tok.split(t))
 			if !ok {
@@ -240,6 +249,13 @@ func parseMACs(st *device.State, text string) *result {
 	}
 	return r
 }
+
+func macLegend(t string) bool {
+	return t == "Legend:" || strings.HasPrefix(t, "* - ") || strings.HasPrefix(t, "age - ") ||
+		strings.HasPrefix(t, "(T) - ") || strings.HasPrefix(t, "(NA)- ") || strings.HasPrefix(t, "TL - ")
+}
+
+var macPort = regexp.MustCompile(`^(?i:(Eth(ernet)?[0-9]+(/[0-9]+){1,2}|Po(rt-channel)?[0-9]+|Lo(opback)?[0-9]+|Vlan[0-9]+|sup-eth[0-9]+))(\(R\))?$`)
 
 // macRow reads "[marker] VLAN MAC type age secure ntfy port...".
 func macRow(f []string) (device.MACEntry, bool) {
@@ -253,6 +269,8 @@ func macRow(f []string) (device.MACEntry, bool) {
 	e.MAC, e.Type = fabric.MAC(f[1]), f[2]
 	if v, err := fabric.ParseVLAN(f[0]); err == nil {
 		e.VLAN = v
+	} else if f[0] != "-" {
+		return e, false
 	}
 	port := f[6]
 	if len(f) > 7 {
@@ -260,11 +278,21 @@ func macRow(f []string) (device.MACEntry, bool) {
 	}
 	switch {
 	case strings.HasPrefix(port, "nve") && strings.HasSuffix(port, ")"):
-		if open := strings.IndexByte(port, '('); open > 0 {
-			e.RemoteVTEP = port[open+1 : len(port)-1]
+		name, remote, ok := strings.Cut(strings.TrimSuffix(port, ")"), "(")
+		if !ok || !isDigits(strings.TrimPrefix(name, "nve")) {
+			return e, false
 		}
-	case !strings.Contains(port, " "):
-		port, _ = device.CanonicalInterface(port)
+		if _, err := netip.ParseAddr(remote); err != nil {
+			return e, false
+		}
+		e.RemoteVTEP = remote
+	case macPort.MatchString(port):
+		port, _ = device.CanonicalInterface(strings.TrimSuffix(port, "(R)"))
+	case strings.EqualFold(strings.TrimSuffix(port, "(R)"), "vPC Peer-Link"):
+	case len(f) == 8 && strings.HasPrefix(port, "Lo") && macPort.MatchString(f[6]) &&
+		macPort.MatchString(strings.Trim(f[7], "()")):
+	default:
+		return e, false
 	}
 	e.Port = port
 	return e, true

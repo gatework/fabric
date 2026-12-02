@@ -15,6 +15,10 @@ func overlayFeatures() []string {
 // its tenants, networks and attachments.
 func Compile(r *fabric.Region, sw *fabric.Switch) *Desired {
 	d := NewDesired()
+	if sw.Role == fabric.RoleOOB {
+		compileAccess(d, r, sw)
+		return d
+	}
 	d.BGPASN = r.Fabric.ASN
 	if r.Underlay != nil {
 		compileUnderlay(d, r, sw)

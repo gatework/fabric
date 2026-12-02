@@ -185,12 +185,14 @@ const (
 	RoleLeaf
 	// RoleBorder is a VTEP that also connects the fabric to the outside.
 	RoleBorder
+	// RoleOOB is a standalone layer-2 switch serving out-of-band host ports.
+	RoleOOB
 )
 
-var roleNames = [...]string{RoleUnset: "", RoleSpine: "spine", RoleLeaf: "leaf", RoleBorder: "border"}
+var roleNames = [...]string{RoleUnset: "", RoleSpine: "spine", RoleLeaf: "leaf", RoleBorder: "border", RoleOOB: "oob"}
 
 // Roles lists the valid roles.
-func Roles() []Role { return []Role{RoleSpine, RoleLeaf, RoleBorder} }
+func Roles() []Role { return []Role{RoleSpine, RoleLeaf, RoleBorder, RoleOOB} }
 
 // ParseRole reads a role name.
 func ParseRole(text string) (Role, error) {
@@ -203,7 +205,7 @@ func ParseRole(text string) (Role, error) {
 }
 
 // Valid reports whether r is a declared role.
-func (r Role) Valid() bool { return r >= RoleSpine && r <= RoleBorder }
+func (r Role) Valid() bool { return r >= RoleSpine && r <= RoleOOB }
 
 // VTEP reports whether switches in this role terminate VXLAN tunnels.
 func (r Role) VTEP() bool { return r == RoleLeaf || r == RoleBorder }

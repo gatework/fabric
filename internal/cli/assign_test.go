@@ -1,0 +1,154 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gatework/netops/capture"
+
+	"github.com/gatework/fabric/internal/workflow"
+	"github.com/gatework/fabric/provision"
+	"github.com/gatework/netops/store/snapshot"
+)
+
+func assignmentFixture(t *testing.T) (string, string) {
+	t.Helper()
+	intent := intentCopy(t)
+	body, err := os.ReadFile(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = append(body, []byte("\n  - name: mgmt\n    switches:\n      - {name: OOB01, mgmt: 192.0.2.8, role: oob}\n")...)
+	if err = os.WriteFile(intent, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	leaf, err := os.ReadFile("../../vendors/nxos/testdata/leaf.cfg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := strings.NewReplacer("DC1-LEF01", "DC1-LEF02", ".0.11", ".0.12", ".0.12", ".0.11", ".100.11", ".100.12", ".100.12", ".100.11").Replace(string(leaf))
+	for addr, cfg := range map[string]string{"198.51.100.11": string(leaf), "198.51.100.12": other, "192.0.2.8": "hostname OOB01\nvlan 100\n"} {
+		c := capture.Capture{Host: netip.MustParseAddr(addr)}
+		status := "Ethernet VLAN Type Mode Status Reason Speed Port\n"
+		for _, port := range []string{"Ethernet1/8", "Ethernet1/9", "Ethernet1/10", "Ethernet1/11"} {
+			cfg += "\ninterface " + port + "\n  shutdown\n"
+			status += port + " 1 eth access down Link not connected auto --\n"
+		}
+		for cmd, raw := range map[string]string{"show running-config": cfg, "show interface brief": status, "show mac address-table": "VLAN MAC Address Type age Secure NTFY Ports\n---------+-----------------+--------+---------+------+----+------------------\n"} {
+			c.Outputs = append(c.Outputs, capture.Output{Command: cmd, Raw: raw, RecordedAt: time.Now().UTC()})
+		}
+		if err = snapshot.WriteDir(t.Context(), filepath.Join(root, addr), c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return intent, root
+}
+
+func TestServerWiringAcrossFormats(t *testing.T) {
+	t.Parallel()
+	in, snap := assignmentFixture(t)
+	plans := t.TempDir()
+	before, _ := os.ReadFile(in)
+	m := func(sw, nic string) provision.AccessMember {
+		return provision.AccessMember{Switch: sw, Port: "auto", NIC: nic}
+	}
+	sheet := provision.AssignmentSheet{Links: []provision.AccessLink{
+		{ID: "shared", Server: "node1", Plane: "业务=100;管理=101", Kind: "vpc", Mode: "trunk", VLANs: "100,101", Members: []provision.AccessMember{m("DC1-LEF01", "nic1"), m("DC1-LEF02", "nic2")}},
+		{ID: "san", Server: "node1", Plane: "存储", Kind: "vpc", Mode: "access", VLANs: "200", Members: []provision.AccessMember{m("DC1-LEF01", "nic3"), m("DC1-LEF02", "nic4")}},
+		{ID: "bmc", Server: "node1", Plane: "带外", Kind: "port", Mode: "access", VLANs: "100", Members: []provision.AccessMember{m("OOB01", "bmc")}},
+	}}
+	var first assignmentReport
+	var reqFile string
+	for _, format := range []string{"yaml", "xlsx"} {
+		encode := encodeAssignmentYAML
+		if format == "xlsx" {
+			encode = encodeAssignmentBook
+		}
+		raw, err := encode(sheet)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqFile = filepath.Join(t.TempDir(), "server."+format)
+		if err = os.WriteFile(reqFile, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out := runOK(t, "assign", "--file", reqFile, "--intent", in, "<capture>", snap, "--json", "-o", plans)
+		var envelope struct {
+			Result assignmentReport
+			Schema string
+		}
+		if err = json.Unmarshal([]byte(out), &envelope); err != nil {
+			t.Fatal(err)
+		}
+		rep := envelope.Result
+		if envelope.Schema != "fabric.assign.v1" || len(rep.Wiring) != 3 || len(rep.Commands) != 3 || rep.PlanPath != "" {
+			t.Fatalf("unexpected preview %s", out)
+		}
+		if strings.Contains(rep.Commands["OOB01"], "router") || !strings.Contains(rep.Commands["OOB01"], "access vlan 100") {
+			t.Fatalf("unexpected OOB script %s", rep.Commands["OOB01"])
+		}
+		if format == "yaml" {
+			first = rep
+		} else if !reflect.DeepEqual(first, rep) {
+			t.Fatal("YAML and Excel produced different wiring or scripts")
+		}
+	}
+	if got, _ := os.ReadFile(in); !bytes.Equal(got, before) {
+		t.Fatal("preview changed intent")
+	}
+	if _, err := os.Stat(in + ".bak"); !os.IsNotExist(err) {
+		t.Fatal("preview created backup")
+	}
+	if entries, _ := os.ReadDir(plans); len(entries) != 0 {
+		t.Fatal("preview wrote plan")
+	}
+	out := runOK(t, "assign", "--file", reqFile, "--save", "--intent", in, "<capture>", snap, "--json", "-o", plans)
+	var saved struct{ Result assignmentReport }
+	if err := json.Unmarshal([]byte(out), &saved); err != nil {
+		t.Fatal(err)
+	}
+	b, err := workflow.ReadBundle(t.Context(), saved.Result.PlanPath)
+	if err != nil || b.ID != saved.Result.PlanID || len(b.Wiring) != 3 || len(b.Waves) < 2 {
+		t.Fatalf("saved bundle %v: %v", b, err)
+	}
+	if old, _ := os.ReadFile(in + ".bak"); !bytes.Equal(old, before) {
+		t.Fatal("missing original intent backup")
+	}
+}
+
+func TestAssignRefusesWholeRequest(t *testing.T) {
+	t.Parallel()
+	intent, snap := assignmentFixture(t)
+	root := t.TempDir()
+	for _, tt := range []struct {
+		args []string
+		code int
+	}{
+		{[]string{"--member", "DC1-LEF01:Eth1/10,DC1-LEF02:Eth1/99", "--vlans", "100"}, ExitIncomplete},
+		{[]string{"--switch", "OOB01", "--port", "Eth1/8", "--vlans", "209"}, ExitIncomplete},
+		{[]string{"--file", "absent.xlsx", "--member", "DC1-LEF01:Eth1/10"}, ExitError},
+	} {
+		args := append([]string{"assign", "--save", "--intent", intent, "<capture>", snap, "-o", root}, tt.args...)
+		if code, out, msg := runCLI(t, args...); code != tt.code {
+			t.Fatalf("%v: %d %s %s", tt.args, code, out, msg)
+		}
+	}
+	if _, err := os.Stat(intent + ".bak"); !os.IsNotExist(err) {
+		t.Fatal("refusal wrote intent")
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 0 {
+		t.Fatal("refusal published a partial plan")
+	}
+	out := runOK(t, "assign", "--switch", "OOB01", "--port", "Eth1/8", "--vlans", "100", "--intent", intent, "<capture>", snap)
+	if !strings.Contains(out, "Ethernet1/8") {
+		t.Fatal(out)
+	}
+}

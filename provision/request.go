@@ -44,6 +44,8 @@ type Result struct {
 	Region    string       `json:"region"`
 	Changes   []Change     `json:"changes"`
 	Allocated []Allocation `json:"allocated,omitempty"`
+	// Wiring records the resolved cables and endpoint requirements of a quick assignment.
+	Wiring []AccessLink `json:"wiring,omitempty"`
 	// Affected are the switches whose configuration changes.
 	Affected []string `json:"affected"`
 	// Reset lists ports to return to factory state, per switch.
@@ -118,17 +120,39 @@ func regionOf(in *fabric.Intent, name string) (*fabric.Region, *fabric.Switch, e
 // Observation checks the intent only.
 type Observation struct {
 	byName map[string]*device.Switch
+	byMgmt map[netip.Addr]*device.Switch
 }
 
 // NewObservation indexes switches by name.
 func NewObservation(switches []*device.Switch) *Observation {
-	o := &Observation{byName: map[string]*device.Switch{}}
+	o := &Observation{byName: map[string]*device.Switch{}, byMgmt: map[netip.Addr]*device.Switch{}}
 	for _, sw := range switches {
-		if sw.Configured() {
+		if sw != nil && sw.Configured() {
+			if sw.Mgmt.IsValid() {
+				if _, exists := o.byMgmt[sw.Mgmt]; exists {
+					o.byMgmt[sw.Mgmt] = nil
+				} else {
+					o.byMgmt[sw.Mgmt] = sw
+				}
+			}
 			o.byName[sw.Name] = sw
 		}
 	}
 	return o
+}
+
+// inventory resolves by management identity so an unassigned device that shares
+// a hostname cannot supply another switch's live evidence.
+func (o *Observation) inventory(in *fabric.Intent) *Observation {
+	bound := &Observation{byName: map[string]*device.Switch{}, byMgmt: o.byMgmt}
+	for _, r := range in.Regions {
+		for _, target := range r.Switches {
+			if sw := o.byMgmt[target.Mgmt.Addr]; sw != nil && sw.Name == target.Name {
+				bound.byName[target.Name] = sw
+			}
+		}
+	}
+	return bound
 }
 
 func (o *Observation) config(name string) (*device.Config, bool) {

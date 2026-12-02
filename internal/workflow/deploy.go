@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/gatework/netops/ops"
 	nrollout "github.com/gatework/netops/rollout"
 
+	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/governance"
 	"github.com/gatework/fabric/rollout"
@@ -220,7 +222,7 @@ func runWave(ctx context.Context, req DeployRequest, w rollout.Wave) []SwitchRes
 var adjacencyDimensions = []evidence.Dimension{device.DimNVEPeers, device.DimBGP, device.DimOSPF, device.DimVPC}
 
 // health requires a complete answer for each protocol enabled on this switch.
-func health(ctx context.Context, sw Switch, cfg *device.Config) (rollout.Health, error) {
+func health(ctx context.Context, sw Switch, cfg *device.Config, it *Item, b *Bundle) (rollout.Health, error) {
 	if cfg == nil {
 		var err error
 		cfg, err = sw.Read(ctx)
@@ -231,28 +233,22 @@ func health(ctx context.Context, sw Switch, cfg *device.Config) (rollout.Health,
 			return rollout.Health{}, errors.New("health: no configuration")
 		}
 	}
-	probes := nxos.EffectiveProbes(cfg, adjacencyDimensions)[1:]
-	var commands []string
-	for _, p := range probes {
-		commands = append(commands, p.Command)
+	dims := adjacencyDimensions
+	// Standalone L2 access switches have carrier and local bundles to protect.
+	// A recovery plan also compares the original checkpoint's link evidence.
+	l2 := it.Member.Role == fabric.RoleOOB || (len(it.AccessTargets) > 0 || len(b.Wiring) > 0) && cfg.NVE == nil && cfg.BGP == nil && len(cfg.OSPF) == 0
+	if l2 || b.RestoreHealth != nil && (len(b.RestoreHealth.Links) != 0 || len(b.RestoreHealth.Bundled) != 0) {
+		dims = append(slices.Clone(dims), device.DimInterfaces)
+		for _, intf := range cfg.Interfaces {
+			if intf.Kind == device.KindPortChannel {
+				dims = append(dims, device.DimPortChannels)
+				break
+			}
+		}
 	}
 	s := device.Switch{Config: cfg}
-	if len(probes) == 0 {
-		return rollout.HealthOf(s.State), nil
-	}
-	outs, err := sw.Run(ctx, commands)
-	if err != nil {
+	if err := observeProbes(ctx, sw, &s, nxos.EffectiveProbes(cfg, dims)[1:]); err != nil {
 		return rollout.Health{}, err
-	}
-	for _, p := range probes {
-		body, ok := outs[p.Command]
-		if !ok {
-			return rollout.Health{}, fmt.Errorf("health: missing %s", p.Dimension)
-		}
-		nxos.Observe(ctx, &s, p.Dimension, body)
-		if !s.Coverage.Status(p.Dimension).Complete() {
-			return rollout.Health{}, fmt.Errorf("health: %s is %s", p.Dimension, s.Coverage.Status(p.Dimension))
-		}
 	}
 	return rollout.HealthOf(s.State), nil
 }
@@ -271,7 +267,7 @@ func deploySwitch(ctx context.Context, req DeployRequest, it *Item) (res SwitchR
 		return res
 	}
 	sw := req.Dial(addr)
-	before, err := health(ctx, sw, nil)
+	before, err := health(ctx, sw, nil, it, req.Bundle)
 	if err != nil {
 		res.Outcome, res.Detail = OutcomeFailed, "pre-change health: "+code(err)
 		return res
@@ -294,24 +290,27 @@ func deploySwitch(ctx context.Context, req DeployRequest, it *Item) (res SwitchR
 			return res
 		}
 	}
+	if err := verifyAccessPorts(ctx, sw, cfg, it.Member.Name, it.AccessTargets); err != nil {
+		res.Outcome, res.Detail = OutcomeFailed, err.Error()
+		return res
+	}
 	rec, outcome := execute(ctx, req, it, sw)
 	res.Record, res.Outcome = &rec, outcome
 	if outcome != OutcomeVerified {
 		res.Detail = string(rec.Failure)
 		return res
 	}
-	after, err := health(ctx, sw, nil)
+	after, err := health(ctx, sw, nil, it, req.Bundle)
 	if err != nil {
 		res.Outcome, res.Detail = OutcomeDegraded, "post-change health: "+code(err)
 		return res
 	}
-	res.After = &after
-	lost := rollout.Gate(before, after)
+	res.After, res.Lost = &after, rollout.Gate(before, after)
 	if req.Bundle.RestoreHealth != nil {
-		lost = append(lost, rollout.Gate(*req.Bundle.RestoreHealth, after)...)
+		res.Lost = append(res.Lost, rollout.Gate(*req.Bundle.RestoreHealth, after)...)
 	}
-	if len(lost) > 0 {
-		res.Outcome, res.Lost = OutcomeDegraded, lost
+	if len(res.Lost) > 0 {
+		res.Outcome = OutcomeDegraded
 		return res
 	}
 	if req.Bundle.Save && rec.Status == apply.StatusVerified {

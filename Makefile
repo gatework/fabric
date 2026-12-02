@@ -10,13 +10,18 @@ fuzz:
 	$(GO) test -run '^$$' -fuzz '^FuzzParseConfig$$' -fuzztime=10s ./vendors/nxos
 	$(GO) test -run '^$$' -fuzz '^FuzzObserve$$' -fuzztime=10s ./vendors/nxos
 	$(GO) test -run '^$$' -fuzz '^FuzzDecodeIntent$$' -fuzztime=10s .
+	$(GO) test -run '^$$' -fuzz '^FuzzAssignmentInput$$' -fuzztime=10s ./internal/cli
 	$(GO) test -run '^$$' -fuzz '^FuzzSubnet$$' -fuzztime=10s ./numbering
 
 # Runs the closed loops on the private capture corpus named by
 # FABRIC_CORPUS (one directory per switch). Tests print aggregates only.
 corpus:
 	@test -n "$(FABRIC_CORPUS)" || { echo "set FABRIC_CORPUS to a snapshot directory"; exit 1; }
-	$(GO) test -count=1 -run Corpus -v ./internal/corpus | grep -E '^(=== RUN|--- |\s+corpus_test|ok|FAIL)'
+	@log=$$(mktemp) || exit 1; \
+	trap 'rm -f "$$log"' EXIT; \
+	result=0; $(GO) test -count=1 -run Corpus -v ./internal/corpus >"$$log" 2>&1 || result=$$?; \
+	grep -E '^(=== RUN|--- |[[:space:]]+corpus_test|ok|FAIL)' "$$log" || :; \
+	exit $$result
 
 # Fleet-scale benchmarks on a synthetic 1000-switch fabric; compare with
 # bench/baseline.txt using benchstat.

@@ -50,12 +50,19 @@ func (p *configParser) vlan(n *node) {
 		p.unparsed(n)
 		return
 	}
-	id, err := fabric.ParseVLAN(n.arg(1))
+	ids, err := parseVLANList(n.arg(1))
 	if err != nil {
-		p.vlanList = append(p.vlanList, n.arg(1))
+		p.unparsed(n)
 		return
 	}
-	v := p.cfg.VLANs[id]
+	for _, id := range ids {
+		v := p.cfg.VLANs[id]
+		readVLAN(&v, n)
+		p.cfg.VLANs[id] = v
+	}
+}
+
+func readVLAN(v *device.VLAN, n *node) {
 	for _, c := range n.children {
 		switch {
 		case c.has("name"):
@@ -64,9 +71,14 @@ func (p *configParser) vlan(n *node) {
 			if vni, err := fabric.ParseVNI(c.arg(1)); err == nil {
 				v.VNI = vni
 			}
+		case c.has("state"):
+			v.Suspended = c.text != "state active"
+		case c.text == "shutdown":
+			v.Shutdown = true
+		case c.text == "no shutdown":
+			v.Shutdown = false
 		}
 	}
-	p.cfg.VLANs[id] = v
 }
 
 func (p *configParser) vrf(n *node) {

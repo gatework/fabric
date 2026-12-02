@@ -491,7 +491,7 @@ func newPlan(e env, plans *string) *cobra.Command {
 		Use: "plan", Args: cobra.NoArgs,
 		Short: "按意图（与基线）生成经过闭环验证的分批变更计划",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			fleet, err := ff.load(cmd, workflow.ImpactDimensions())
+			fleet, err := ff.load(cmd, workflow.AssignmentDimensions())
 			if err != nil {
 				return err
 			}

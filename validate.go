@@ -3,7 +3,10 @@ package fabric
 import (
 	"fmt"
 	"net/netip"
+	"regexp"
 	"slices"
+	"strings"
+	"unicode"
 )
 
 // Validate checks every invariant of the intent and returns a
@@ -34,6 +37,63 @@ func (in *Intent) Validate() error {
 		return nil
 	}
 	return &ValidationError{Problems: v.problems}
+}
+
+var accessPortName = regexp.MustCompile(`(?i)^eth(ernet)?[0-9]+(/[0-9]+){1,2}$`)
+
+func (v *validator) accessPolicy(path string, a *Attachment) {
+	p := a.Access
+	if mapped, err := p.PlaneVLANs(a.Networks); err != nil {
+		v.add(path, "%s", err)
+	} else if len(mapped) > 0 && len(a.Networks) == 0 {
+		v.add(path, "mapped plane VLANs must be recorded in networks")
+	}
+	if a.Profile != "" || a.Edge {
+		v.add(path, "explicit access policy conflicts with profile or edge")
+	}
+	if p.NativeVLAN != 0 && !p.NativeVLAN.Valid() || (p.NativeVLAN != 0 || p.AllVLANs) && a.Mode != PortTrunk {
+		v.add(path, "native VLAN and all VLANs require a valid trunk policy")
+	}
+	if a.Mode == PortTrunk && !p.AllVLANs && len(a.Networks) == 0 {
+		v.add(path, "trunk requires an explicit VLAN list or all VLANs")
+	}
+	if a.Kind == AttachPort && (p.ChannelMode != "" || p.MemberSTP != "") {
+		v.add(path, "member settings require a bundle")
+	}
+	if a.PortChannel > 4096 || a.MTU < 0 || a.MTU > 9216 || a.MTU > 0 && a.MTU < 576 {
+		v.add(path, "port-channel or MTU out of range")
+	}
+	if !slices.Contains([]string{"", "active", "passive", "static", "on"}, p.ChannelMode) {
+		v.add(path, "invalid channel mode")
+	}
+	for _, stp := range []string{p.STP, p.MemberSTP} {
+		if !slices.Contains([]string{"", "normal", "edge", "edge trunk"}, stp) {
+			v.add(path, "invalid spanning-tree port type")
+		}
+	}
+	v.accessMembers(path, a)
+}
+
+func (v *validator) accessMembers(path string, a *Attachment) {
+	p := a.Access
+	checkDescription := func(s string) {
+		if strings.ContainsAny(s, ";?") || strings.IndexFunc(s, unicode.IsControl) >= 0 {
+			v.add(path, "invalid character in port description")
+		}
+	}
+	checkDescription(a.Description)
+	for _, sw := range a.Switches() {
+		members := a.Members[sw]
+		if a.Kind == AttachPort {
+			members = []string{a.Interface}
+		}
+		for _, m := range members {
+			if !accessPortName.MatchString(m) {
+				v.add(path, "expected a physical Ethernet interface")
+			}
+			checkDescription(p.MemberDescriptions[sw][m])
+		}
+	}
 }
 
 type validator struct {
@@ -82,7 +142,8 @@ func (v *validator) add(path, format string, args ...any) {
 }
 
 func (v *validator) region(path string, r *Region, mgmt map[netip.Addr]string, names map[string]string) {
-	if r.Fabric.ASN == 0 {
+	if r.Fabric.ASN == 0 && (len(r.Switches) == 0 || r.Underlay != nil || len(r.Networks)+len(r.Tenants) > 0 ||
+		slices.ContainsFunc(r.Switches, func(s *Switch) bool { return s.Role != RoleOOB })) {
 		v.add(path+".fabric", "asn is required")
 	}
 	if r.Fabric.SVIMTU != 0 && (r.Fabric.SVIMTU < 576 || r.Fabric.SVIMTU > 9216) {
@@ -118,7 +179,7 @@ func (v *validator) switches(path string, r *Region, mgmt map[netip.Addr]string,
 		if !s.Role.Valid() {
 			v.add(sp, "role is required")
 		}
-		if r.Underlay == nil {
+		if r.Underlay == nil || s.Role == RoleOOB {
 			continue
 		}
 		if !s.RouterID.IsValid() {
@@ -177,8 +238,8 @@ func (v *validator) pairs(path string, r *Region) {
 			continue
 		case a == b:
 			v.add(pp, "members must differ")
-		case a.Role != b.Role || !a.Role.VTEP():
-			v.add(pp, "members must be VTEPs with the same role")
+		case a.Role != b.Role || (!a.Role.VTEP() && a.Role != RoleOOB):
+			v.add(pp, "members must both be VTEPs or OOB switches with the same role")
 		}
 		for _, m := range p.Members {
 			if member[m.Switch] {
@@ -192,7 +253,7 @@ func (v *validator) pairs(path string, r *Region) {
 		if p.PeerLink == PeerLinkPhysical && p.PortChannel < 1 {
 			v.add(pp, "physical peer-link needs a port_channel")
 		}
-		if r.Underlay != nil && !p.AnycastVTEP.IsValid() {
+		if r.Underlay != nil && a.Role.VTEP() && !p.AnycastVTEP.IsValid() {
 			v.add(pp, "anycast_vtep is required when the underlay is managed")
 		}
 	}
@@ -206,6 +267,9 @@ func (v *validator) links(path string, r *Region) {
 		if !okA || !okB || a == b {
 			v.add(lp, "ends must be two switches of this region")
 			continue
+		}
+		if a.Role == RoleOOB || b.Role == RoleOOB {
+			v.add(lp, "OOB switches do not participate in fabric links")
 		}
 		if l.A.Interface == "" || l.B.Interface == "" {
 			v.add(lp, "both ends need an interface")
@@ -415,8 +479,8 @@ func (v *validator) attachmentShape(ap string, r *Region, a *Attachment) bool {
 		}
 	}
 	for _, name := range a.Switches() {
-		if s, ok := r.Switch(name); !ok || !s.Role.VTEP() {
-			v.add(ap, "switch %s is not a VTEP of this region", name)
+		if s, ok := r.Switch(name); !ok || !(s.Role.VTEP() || s.Role == RoleOOB && a.Access != nil) {
+			v.add(ap, "switch %s cannot host this attachment", name)
 			return false
 		}
 	}
@@ -427,6 +491,13 @@ func (v *validator) attachmentNetworks(ap string, r *Region, a *Attachment) {
 	spec := r.Spec(a)
 	if spec.Mode == PortAccess && len(spec.Networks) != 1 {
 		v.add(ap, "an access port carries exactly one network")
+	}
+	if slices.ContainsFunc(spec.Networks, func(x VLAN) bool { return !x.Valid() }) {
+		v.add(ap, "invalid vlan")
+	}
+	if a.Access != nil {
+		v.accessPolicy(ap, a)
+		return
 	}
 	for _, vlan := range spec.Networks {
 		n, ok := r.Network(vlan)
@@ -439,8 +510,5 @@ func (v *validator) attachmentNetworks(ap string, r *Region, a *Attachment) {
 				v.add(ap, "network %s is not deployed on %s", vlan, name)
 			}
 		}
-	}
-	if slices.ContainsFunc(spec.Networks, func(x VLAN) bool { return !x.Valid() }) {
-		v.add(ap, "invalid vlan")
 	}
 }

@@ -32,6 +32,10 @@ type manifest struct {
 // WriteBundle publishes the bundle into the store directory: the
 // manifest, one netops plan envelope per switch, and review scripts.
 func WriteBundle(ctx context.Context, st *store.Store, b *Bundle) error {
+	return writeBundleManifest(ctx, st, b, manifestName)
+}
+
+func writeBundleManifest(ctx context.Context, st *store.Store, b *Bundle, name string) error {
 	if err := b.validate(); err != nil {
 		return err
 	}
@@ -55,7 +59,7 @@ func WriteBundle(ctx context.Context, st *store.Store, b *Bundle) error {
 			return fmt.Errorf("workflow: %w", err)
 		}
 	}
-	if _, err := st.WriteJSON(ctx, manifestName, m); err != nil {
+	if _, err := st.WriteJSON(ctx, name, m); err != nil {
 		return fmt.Errorf("workflow: %w", err)
 	}
 	return nil

@@ -33,6 +33,9 @@ func TestApplyDefaults(t *testing.T) {
 		{"check", "intent", "/i.yaml"},
 		{"check", "snapshot", "/snap"},
 		{"backup", "snapshot", "/backups"},
+		{"template", "snapshot", "/backups"},
+		{"assign", "output", "/plans"},
+		{"deploy", "plans", "/plans"},
 		{"change", "plans", "/plans"},
 		{"change", "journal", "/journal"},
 		{"collect", "output", "/snaps"},
@@ -137,8 +140,8 @@ func TestEnvironmentQueryUsesSelectedDimensionsAndSource(t *testing.T) {
 	at := time.Now().UTC().Add(-time.Minute)
 	c := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{
 		{Command: "show running-config", Raw: "hostname lab", RecordedAt: at},
-		{Command: "show interface brief", RecordedAt: at.Add(time.Second)},
-		{Command: "show mac address-table", RecordedAt: at.Add(time.Second)},
+		{Command: "show interface brief", Raw: "Ethernet VLAN Type Mode Status Reason Speed Port\n", RecordedAt: at.Add(time.Second)},
+		{Command: "show mac address-table", Raw: "VLAN MAC Address Type age Secure NTFY Ports\n", RecordedAt: at.Add(time.Second)},
 		{Command: "show nve peers", RecordedAt: at.Add(-24 * time.Hour)},
 	}}
 	if err := raw.Save(t.Context(), c); err != nil {

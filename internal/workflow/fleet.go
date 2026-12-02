@@ -59,6 +59,12 @@ func ImpactDimensions() []evidence.Dimension {
 	return []evidence.Dimension{device.DimConfig, device.DimMACs, device.DimL2Routes, device.DimMACIPs}
 }
 
+// AssignmentDimensions includes endpoint impact and the evidence for preconditions
+// persisted on server access ports, including an explicitly expected CDP peer.
+func AssignmentDimensions() []evidence.Dimension {
+	return append(ImpactDimensions(), device.DimInterfaces, device.DimCDP, device.DimPortChannels)
+}
+
 // ConfigOnly loads only running configurations.
 func ConfigOnly() []evidence.Dimension { return []evidence.Dimension{device.DimConfig} }
 
@@ -261,12 +267,26 @@ func (f *Fleet) ByKey() map[string]*device.Switch {
 
 // Switch returns the switch with name.
 func (f *Fleet) Switch(name string) (*device.Switch, error) {
-	for _, sw := range f.Switches {
-		if sw.Name == name {
-			return sw, nil
+	var addr netip.Addr
+	if f.Intent != nil {
+		if _, s, ok := f.Intent.Locate(name); ok {
+			addr = s.Mgmt.Addr
 		}
 	}
-	return nil, fmt.Errorf("workflow: switch %q not found", name)
+	var found *device.Switch
+	for _, sw := range f.Switches {
+		if sw.Name != name || addr.IsValid() && sw.Mgmt != addr {
+			continue
+		}
+		if found != nil {
+			return nil, fmt.Errorf("workflow: switch %q is ambiguous", name)
+		}
+		found = sw
+	}
+	if found == nil {
+		return nil, fmt.Errorf("workflow: switch %q not found", name)
+	}
+	return found, nil
 }
 
 // identify fills identities from the intent or from subnets.

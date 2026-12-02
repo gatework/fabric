@@ -633,6 +633,7 @@ func (o BGPVRFOp) Holds(cfg *device.Config) error {
 type Port struct {
 	Mode   fabric.PortMode `json:"mode"`
 	Access fabric.VLAN     `json:"access,omitempty"`
+	Native fabric.VLAN     `json:"native,omitempty"`
 	// Allowed is the trunk allowed list; nil means all VLANs.
 	Allowed      *set.Set[uint16]  `json:"allowed,omitempty"`
 	Admin        device.AdminState `json:"admin,omitempty"`
@@ -646,7 +647,7 @@ type Port struct {
 }
 
 func portOf(i device.Interface) Port {
-	p := Port{Mode: i.Mode, Access: i.AccessVLAN, Admin: i.Admin, Description: i.Description, MTU: i.MTU,
+	p := Port{Mode: i.Mode, Access: i.AccessVLAN, Native: i.NativeVLAN, Admin: i.Admin, Description: i.Description, MTU: i.MTU,
 		STPPortType: i.STPPortType, ChannelGroup: i.ChannelGroup, ChannelMode: i.ChannelMode, VPC: i.VPC, PeerLink: i.PeerLink}
 	if i.Mode == fabric.PortTrunk {
 		p.Access = 0
@@ -659,6 +660,8 @@ func portOf(i device.Interface) Port {
 
 func applyPort(i *device.Interface, p Port) {
 	i.Layer2, i.Mode = true, p.Mode
+	i.Routed = false
+	i.NativeVLAN = p.Native
 	if p.Mode == fabric.PortAccess {
 		i.AccessVLAN = p.Access
 	} else if p.Allowed != nil {
@@ -713,6 +716,7 @@ func (o PortOp) Apply(cfg *device.Config) error {
 			return nil
 		}
 		i.Layer2, i.Mode, i.AccessVLAN, i.TrunkAllowed = false, fabric.PortAccess, 0, nil
+		i.NativeVLAN = 0
 		cfg.Interfaces[o.Interface] = i
 		return nil
 	}

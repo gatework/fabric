@@ -22,7 +22,7 @@ type Intent struct {
 // Region is one site and the single fabric it runs.
 type Region struct {
 	Name      string    `yaml:"name" json:"name"`
-	Fabric    Settings  `yaml:"fabric" json:"fabric"`
+	Fabric    Settings  `yaml:"fabric,omitempty" json:"fabric,omitzero"`
 	Numbering Numbering `yaml:"numbering,omitempty" json:"numbering,omitzero"`
 	// Underlay, when declared, makes the routed underlay and the overlay
 	// control plane (loopbacks, links, OSPF, BGP, NVE, vPC domains)
@@ -42,8 +42,8 @@ type Region struct {
 
 // Settings are the fabric-wide overlay parameters of a region.
 type Settings struct {
-	ASN               ASN         `yaml:"asn" json:"asn"`
-	AnycastGatewayMAC MAC         `yaml:"anycast_gateway_mac" json:"anycast_gateway_mac"`
+	ASN               ASN         `yaml:"asn,omitempty" json:"asn,omitempty"`
+	AnycastGatewayMAC MAC         `yaml:"anycast_gateway_mac,omitempty" json:"anycast_gateway_mac,omitempty"`
 	Replication       Replication `yaml:"replication,omitempty" json:"replication"`
 	// SVIMTU is the MTU of tenant SVIs; zero leaves it unmanaged.
 	SVIMTU int `yaml:"svi_mtu,omitempty" json:"svi_mtu,omitempty"`

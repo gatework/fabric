@@ -18,19 +18,19 @@ import (
 // a bundle membership or a vPC role. An observed switch must have the port.
 func portFree(r *fabric.Region, obs *Observation, sw, port string) error {
 	for _, l := range r.Links {
-		if l.Uses(sw, port) {
+		if (l.A.Switch == sw && samePort(l.A.Interface, port)) || (l.B.Switch == sw && samePort(l.B.Interface, port)) {
 			return fmt.Errorf("%w: %s %s is a fabric link", ErrInUse, sw, port)
 		}
 	}
 	for _, p := range r.VPCPairs {
 		for _, m := range p.Members {
-			if m.Switch == sw && slices.Contains(m.PeerLinkPorts, port) {
+			if m.Switch == sw && occupies(m.PeerLinkPorts, port) {
 				return fmt.Errorf("%w: %s %s is a vPC peer-link", ErrInUse, sw, port)
 			}
 		}
 	}
 	for _, a := range r.Attachments {
-		if slices.Contains(a.Ports(sw), port) {
+		if occupies(a.Ports(sw), port) {
 			return fmt.Errorf("%w: %s %s is assigned to %s", ErrInUse, sw, port, a.Key())
 		}
 	}
@@ -54,6 +54,15 @@ func portFree(r *fabric.Region, obs *Observation, sw, port string) error {
 	default:
 		return nil
 	}
+}
+
+func samePort(candidate, canonical string) bool {
+	name, _ := device.CanonicalInterface(candidate)
+	return name == canonical
+}
+
+func occupies(ports []string, canonical string) bool {
+	return slices.ContainsFunc(ports, func(p string) bool { return samePort(p, canonical) })
 }
 
 // portActive rejects a port the switch reports in use although nothing
@@ -91,15 +100,24 @@ func portChannelPool(r *fabric.Region) *set.Set[uint16] {
 
 // lowestPortChannel returns the lowest bundle number free on every switch.
 func lowestPortChannel(r *fabric.Region, obs *Observation, switches []string) (int, error) {
+	n, err := numbering.Lowest(portChannelPool(r), usedPortChannels(r, obs, switches))
+	return int(n), err
+}
+
+func usedPortChannels(r *fabric.Region, obs *Observation, switches []string) *set.Set[uint16] {
 	used := set.New[uint16]()
-	mark := func(n int) { used.Add(uint16(n), uint16(n)) }
+	mark := func(n int) {
+		if n > 0 && n <= 4096 {
+			used.Add(uint16(n), uint16(n))
+		}
+	}
 	for _, a := range r.Attachments {
 		if a.Kind != fabric.AttachPort && slices.ContainsFunc(a.Switches(), func(s string) bool { return slices.Contains(switches, s) }) {
 			mark(a.PortChannel)
 		}
 		if a.Kind == fabric.AttachPort && slices.Contains(switches, a.Switch) {
-			if _, kind := device.CanonicalInterface(a.Interface); kind == device.KindPortChannel {
-				mark(portNumber(a.Interface))
+			if name, kind := device.CanonicalInterface(a.Interface); kind == device.KindPortChannel {
+				mark(portNumber(name))
 			}
 		}
 	}
@@ -109,16 +127,34 @@ func lowestPortChannel(r *fabric.Region, obs *Observation, switches []string) (i
 		}
 	}
 	for _, sw := range switches {
-		if cfg, ok := obs.config(sw); ok {
-			for name, i := range cfg.Interfaces {
-				if i.Kind == device.KindPortChannel {
-					mark(portNumber(name))
-				}
+		observedPortChannels(obs, sw, mark)
+	}
+	return used
+}
+
+func observedPortChannels(obs *Observation, sw string, mark func(int)) {
+	if cfg, ok := obs.config(sw); ok {
+		for name, i := range cfg.Interfaces {
+			mark(i.ChannelGroup)
+			mark(i.VPC)
+			if i.Kind == device.KindPortChannel {
+				mark(portNumber(name))
 			}
 		}
 	}
-	n, err := numbering.Lowest(portChannelPool(r), used)
-	return int(n), err
+	if st, ok := obs.state(sw); ok {
+		for _, pc := range st.PortChannels {
+			mark(pc.Group)
+		}
+		for _, iface := range st.Interfaces {
+			mark(iface.PortChannel)
+		}
+		if st.VPC != nil {
+			for _, m := range st.VPC.Members {
+				mark(m.ID)
+			}
+		}
+	}
 }
 
 func portNumber(name string) int {

@@ -13,7 +13,7 @@ import (
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/set"
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/store/disk"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -37,13 +37,23 @@ func (f *changeFlags) bind(c *cobra.Command) {
 	c.Flags().StringVar(&f.intent, "intent", "", "意图文件（就地更新，旧版本保存为 .bak）")
 	c.Flags().StringVar(&f.snapshot, "snapshot", "", "固定快照 ID：校验现网冲突，并为受影响的交换机生成计划")
 	c.Flags().StringVarP(&f.output, "output", "o", "plans", "计划根目录")
-	c.Flags().BoolVar(&f.dryRun, "dry-run", false, "只显示变更，不写意图与计划")
+	if c.Name() != "assign" {
+		c.Flags().BoolVar(&f.dryRun, "dry-run", false, "只显示变更，不写意图与计划")
+	}
 	_ = c.MarkFlagRequired("intent")
 	f.record.bind(c)
 }
 
 func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) error {
-	in, err := bootstrap.ReadIntent(f.intent)
+	intentPath, err := filepath.EvalSymlinks(f.intent)
+	if err != nil {
+		return err
+	}
+	original, _, err := disk.ReadFile(cmd.Context(), intentPath, 16<<20)
+	if err != nil {
+		return err
+	}
+	in, err := fabric.DecodeIntent(original)
 	if err != nil {
 		return err
 	}
@@ -78,29 +88,21 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 		_, _ = fmt.Fprintln(e.stdout, "\n预览模式：意图与计划均未写入。")
 		return nil
 	}
-	if err := workflow.WriteIntent(f.intent, out.Intent); err != nil {
-		return err
+	bundle := out.Bundle
+	if bundle != nil && len(bundle.Items) == 0 {
+		bundle = nil
 	}
-	if !machine {
-		_, _ = fmt.Fprintf(e.stdout, "\n意图已更新：%s（旧版本 %s.bak）\n", f.intent, f.intent)
-	}
-	if out.Bundle == nil || len(out.Bundle.Items) == 0 {
-		if machine {
-			return result("")
-		}
-		return nil
-	}
-	st, err := store.Open(filepath.Join(f.output, out.Bundle.ID))
+	path, err := workflow.SaveProvision(cmd.Context(), intentPath, f.output, original, out.Intent, bundle)
 	if err != nil {
 		return err
 	}
-	if err := workflow.WriteBundle(cmd.Context(), st, out.Bundle); err != nil {
-		return err
-	}
 	if machine {
-		return result(st.Root())
+		return result(path)
 	}
-	_, _ = fmt.Fprintf(e.stdout, "计划 %s 已写入 %s\n下发：fabric change apply %s --confirm %s\n", out.Bundle.ID, st.Root(), out.Bundle.ID, out.Bundle.ID)
+	_, _ = fmt.Fprintf(e.stdout, "\n意图已更新：%s（旧版本 %s.bak）\n", f.intent, intentPath)
+	if path != "" {
+		_, _ = fmt.Fprintf(e.stdout, "计划 %s 已写入 %s\n下发：fabric change apply %s --confirm %s\n", bundle.ID, path, bundle.ID, bundle.ID)
+	}
 	return nil
 }
 
@@ -239,14 +241,14 @@ func newSwitchAdd(e env) *cobra.Command {
 	var uplinks, peerPorts []string
 	c := &cobra.Command{
 		Use:   "add",
-		Short: "新 leaf / border / spine 上线：分配 loopback、互联地址、vPC 域并规划对端",
+		Short: "登记交换机：配置 fabric 节点或登记独立二层带外设备",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var err error
 			if q.Mgmt, err = netip.ParseAddr(mgmt); err != nil {
 				return exit(ExitError, "管理地址 %q 无效", mgmt)
 			}
 			if q.Role, err = fabric.ParseRole(role); err != nil {
-				return exit(ExitError, "角色应为 leaf、border 或 spine")
+				return exit(ExitError, "角色应为 leaf、border、spine 或 oob")
 			}
 			if err := q.PeerLink.UnmarshalText([]byte(peerLink)); err != nil {
 				return exit(ExitError, "peer-link 应为 virtual 或 physical")
@@ -268,7 +270,7 @@ func newSwitchAdd(e env) *cobra.Command {
 	c.Flags().StringVar(&q.Region, "region", "", "区域")
 	c.Flags().StringVar(&q.Name, "name", "", "交换机名称（即 hostname）")
 	c.Flags().StringVar(&mgmt, "mgmt", "", "管理地址")
-	c.Flags().StringVar(&role, "role", "leaf", "角色：leaf、border、spine")
+	c.Flags().StringVar(&role, "role", "leaf", "角色：leaf、border、spine、oob")
 	c.Flags().StringVar(&q.Model, "model", "", "型号")
 	c.Flags().StringSliceVar(&uplinks, "uplink", nil, "互联：本端口=对端交换机:对端口，可重复")
 	c.Flags().StringVar(&q.VPCPeer, "vpc-peer", "", "与这台已有交换机组成 vPC")

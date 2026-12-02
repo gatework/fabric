@@ -150,3 +150,42 @@ func FuzzDecodeIntent(f *testing.F) {
 		}
 	})
 }
+
+func TestOOBIntentRoundTrip(t *testing.T) {
+	t.Parallel()
+	const document = `schema: 1
+regions:
+  - name: management
+    switches:
+      - {name: console, role: oob, mgmt: 198.51.100.15}
+    attachments:
+      - switch: console
+        interface: Ethernet1/8
+        mode: access
+        networks: [123]
+        access: {server: server-01, link: bmc, plane: oob}
+`
+	in, err := fabric.DecodeIntent([]byte(document))
+	if err != nil {
+		t.Fatal(err)
+	}
+	clone, err := in.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := fabric.EncodeIntent(clone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := fabric.DecodeIntent(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(in, back) || strings.Contains(string(data), "asn:") {
+		t.Fatalf("OOB inventory round trip: %s", data)
+	}
+	in.Regions[0].Switches[0].Role = fabric.RoleLeaf
+	if err := in.Validate(); err == nil {
+		t.Fatal("VXLAN leaf accepted without ASN")
+	}
+}
