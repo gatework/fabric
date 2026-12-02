@@ -30,7 +30,7 @@ type Config struct {
 	BackupSnapshot string `yaml:"backup_snapshot,omitempty"`
 
 	// Output roots; each defaults to a directory under
-	// ~/.local/share/gatework/fabric.
+	// ~/.local/share/gatework/environments/lab/tools/fabric.
 	Snapshots string `yaml:"snapshots,omitempty"` // collect --output
 	Plans     string `yaml:"plans,omitempty"`     // plan --output
 	Journal   string `yaml:"journal,omitempty"`   // deploy --journal
@@ -38,7 +38,7 @@ type Config struct {
 }
 
 // LoadSettings resolves tool defaults without opening the device credentials file.
-func LoadSettings(ctx context.Context, environ map[string]string, home, settings string, disabled bool) (Config, error) {
+func LoadSettings(ctx context.Context, environ map[string]string, home, settings, environment string, disabled bool) (Config, error) {
 	e := nbootstrap.Env{App: App, Environ: environ, Home: home}
 	var c Config
 	document, err := e.ReadSettings(ctx, settings, disabled)
@@ -58,12 +58,14 @@ func LoadSettings(ctx context.Context, environ map[string]string, home, settings
 	for _, p := range []*string{&c.Intent, &c.Baseline, &c.Policy, &c.KnownHosts, &c.Snapshots, &c.Plans, &c.Journal} {
 		*p = nbootstrap.ResolvePath(*p, base, home)
 	}
-	if data := e.DataDir(); data != "" {
+	c.Network = cmp.Or(environment, environ["GATEWORK_ENVIRONMENT"], c.Network)
+	if data := e.ToolDir(c.Network); data != "" {
 		c.Snapshots = cmp.Or(c.Snapshots, filepath.Join(data, "snapshots"))
 		c.Plans = cmp.Or(c.Plans, filepath.Join(data, "plans"))
 		c.Journal = cmp.Or(c.Journal, filepath.Join(data, "executions"))
+	} else if e.DataRoot() != "" {
+		return Config{}, fmt.Errorf("%w: invalid environment %q", nbootstrap.ErrConfig, c.Network)
 	}
-	c.Network = cmp.Or(environ["GATEWORK_ENVIRONMENT"], c.Network)
 	return c, nil
 }
 
@@ -78,6 +80,9 @@ func (c Config) Defaults() (shared map[string]string, byCommand map[string]map[s
 
 		"fabric collect": {"output": c.Snapshots},
 		"fabric change":  {"journal": c.Journal, "plans": c.Plans},
+	}
+	for _, command := range []string{"network add", "network remove", "tenant add", "switch add", "switch remove", "port assign", "port release"} {
+		byCommand["fabric "+command] = map[string]string{"output": c.Plans}
 	}
 	return shared, byCommand
 }

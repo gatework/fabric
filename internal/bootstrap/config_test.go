@@ -22,11 +22,11 @@ func TestLoadConfig(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("invalid dotenv \x00"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c, err := bootstrap.LoadSettings(t.Context(), map[string]string{"GATEWORK_ENVIRONMENT": "lab"}, home, "", false)
+	c, err := bootstrap.LoadSettings(t.Context(), map[string]string{"GATEWORK_ENVIRONMENT": "lab"}, home, "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	data := filepath.Join(home, ".local", "share", "gatework", "fabric")
+	data := filepath.Join(home, ".local", "share", "gatework", "environments", "lab", "tools", "fabric")
 	tests := []struct{ name, got, want string }{
 		{"path", c.Path, filepath.Join(dir, "fabric.yml")},
 		{"intent relative to the file", c.Intent, filepath.Join(dir, "fabric", "intent.yaml")},
@@ -47,15 +47,21 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatalf("environment default = %q", got)
 	}
 
+	override := t.TempDir()
+	scoped, err := bootstrap.LoadSettings(t.Context(), map[string]string{"GATEWORK_ENVIRONMENT": "lab", "GATEWORK_DATA_HOME": override}, home, "", "branch", false)
+	if err != nil || scoped.Plans != filepath.Join(override, "environments", "branch", "tools", "fabric", "plans") {
+		t.Fatalf("explicit environment plan root: %q, %v", scoped.Plans, err)
+	}
+
 }
 
 func TestLoadConfig_missing(t *testing.T) {
 	t.Parallel()
-	if _, err := bootstrap.LoadSettings(t.Context(), map[string]string{}, t.TempDir(), "", false); err != nil {
+	if _, err := bootstrap.LoadSettings(t.Context(), map[string]string{}, t.TempDir(), "", "", false); err != nil {
 		t.Fatalf("missing discovered file: %v", err)
 	}
 	env := map[string]string{"FABRIC_CONFIG": filepath.Join(t.TempDir(), "none.yml")}
-	if _, err := bootstrap.LoadSettings(t.Context(), env, t.TempDir(), "", false); err == nil {
+	if _, err := bootstrap.LoadSettings(t.Context(), env, t.TempDir(), "", "", false); err == nil {
 		t.Fatal("missing explicit file accepted")
 	}
 }

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -12,12 +13,14 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/batch"
 	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/change"
 	ncli "github.com/gatework/netops/cli"
 	nd "github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/term"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/adapter/snapshot"
@@ -65,7 +68,7 @@ func newParse(e env) *cobra.Command {
 					return writeJSON(cmd, sw)
 				}
 			}
-			return fmt.Errorf("不支持的命令 %q", show)
+			return fmt.Errorf("%w: 不支持的命令 %q", ncli.ErrUsage, show)
 		},
 	}
 	c.Flags().StringVar(&file, "file", "", "输入文件")
@@ -100,12 +103,12 @@ func newCollect(e env) *cobra.Command {
 			}
 			if profile != nil {
 				if cmd.Flags().Changed("intent") {
-					return fmt.Errorf("环境采集使用设备清单，请用 --select 选择设备")
+					return fmt.Errorf("%w: 环境采集使用设备清单，请用 --select 选择设备", ncli.ErrUsage)
 				}
 				return collectEnvironment(cmd, e, env, *profile, append(selectors, hosts...), output, parallel)
 			}
 			if len(selectors) > 0 || cmd.Flags().Changed("exclude") {
-				return fmt.Errorf("--select / --exclude 需要设备环境")
+				return fmt.Errorf("%w: --select / --exclude 需要设备环境", ncli.ErrUsage)
 			}
 			if len(hosts) > 0 && !cmd.Flags().Changed("intent") {
 				// A configured intent names the default targets; explicit
@@ -142,17 +145,37 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 	if err != nil {
 		return err
 	}
-	results, err := workflow.Collect(cmd.Context(), targets, st.Root(), workers, fetch)
-	if err != nil {
+	progress := term.NewBatchProgress(cmd.Context(), e.stderr, e.environ["TERM"] == "dumb")
+	progress.Begin("采集快照", len(targets))
+	events := batch.Events[workflow.CollectResult]{
+		Started: func(d nd.Device) { progress.Start(d.Mgmt) },
+		Finished: func(r batch.Result[workflow.CollectResult]) {
+			progress.Finish(r.Device.Mgmt, r.State == batch.StateSucceeded)
+		},
+	}
+	results, err := workflow.Collect(cmd.Context(), targets, st.Root(), workers, events, fetch)
+	progress.Close()
+	if writeErr := progress.Err(); writeErr != nil {
+		return writeErr
+	}
+	if err != nil && len(results) == 0 {
 		return err
 	}
-	return reportCollection(cmd, e, st.Root(), results)
+	return errors.Join(err, reportCollection(cmd, e, st.Root(), results))
 }
 
 func reportCollection(cmd *cobra.Command, e env, path string, results []workflow.CollectResult) error {
 	machine := jsonRequested(cmd)
-	failed := 0
+	var failed, succeededCommands, rejectedCommands int
 	for _, r := range results {
+		succeededCommands += r.Succeeded
+		rejectedCommands += r.Rejected
+		if !machine && len(r.Failures) > 0 {
+			fmt.Fprintf(e.stdout, "  %s：%d 条成功，%d 条被拒\n", r.Mgmt, r.Succeeded, r.Rejected)
+			for _, f := range r.Failures {
+				fmt.Fprintf(e.stdout, "    %s：%s\n", term.SingleLine(f.Command), f.Code)
+			}
+		}
 		if r.Error != "" {
 			failed++
 			if !machine {
@@ -167,7 +190,7 @@ func reportCollection(cmd *cobra.Command, e env, path string, results []workflow
 			return err
 		}
 	} else {
-		if _, err := fmt.Fprintf(e.stdout, "采集完成：%d 台成功，%d 台失败，快照目录 %s\n", len(results)-failed, failed, path); err != nil {
+		if _, err := fmt.Fprintf(e.stdout, "采集完成：%d 台成功，%d 台失败；命令 %d 条成功，%d 条被拒，快照目录 %s\n", len(results)-failed, failed, succeededCommands, rejectedCommands, path); err != nil {
 			return err
 		}
 	}
@@ -182,7 +205,7 @@ func collectTargets(intentPath string, hosts []string) ([]nd.Device, error) {
 	for _, h := range hosts {
 		a, err := netip.ParseAddr(h)
 		if err != nil {
-			return nil, fmt.Errorf("管理地址 %q 无效", h)
+			return nil, fmt.Errorf("%w: 管理地址 %q 无效", ncli.ErrUsage, h)
 		}
 		addresses = append(addresses, a)
 	}
@@ -198,7 +221,7 @@ func collectTargets(intentPath string, hosts []string) ([]nd.Device, error) {
 		}
 	}
 	if len(addresses) == 0 {
-		return nil, fmt.Errorf("请用 --intent 或 --host 指定交换机")
+		return nil, fmt.Errorf("%w: 请用 --intent 或 --host 指定交换机", ncli.ErrUsage)
 	}
 	slices.SortFunc(addresses, netip.Addr.Compare)
 	var out []nd.Device

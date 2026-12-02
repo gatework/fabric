@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/gatework/netops/apply"
 	"github.com/gatework/netops/authz"
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store"
 	njournal "github.com/gatework/netops/store/journal"
@@ -118,8 +120,11 @@ func newChangeApply(e env, plans, ledger *string) *cobra.Command {
 	var gf gateFlags
 	c := &cobra.Command{Use: "apply PLAN_ID", Short: "确认计划 ID 后按批次写入并复核", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		ctx := cmd.Context()
-		if !evidence.Digest(confirm).Valid() || confirm != args[0] {
-			return exit(ExitError, "需要 --confirm %s，须与完整计划 ID 一致", args[0])
+		if err := ncli.ConfirmDigest(evidence.Digest(args[0]), confirm); err != nil {
+			if errors.Is(err, evidence.ErrInvalid) {
+				return fmt.Errorf("%w: PLAN_ID 和 --confirm 需要完整摘要", ncli.ErrUsage)
+			}
+			return err
 		}
 		b, err := reviewed(ctx, *plans, args[0])
 		if err != nil {

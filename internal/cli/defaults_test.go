@@ -129,8 +129,8 @@ func TestEnvironmentQueryUsesSelectedDimensionsAndSource(t *testing.T) {
 	write(filepath.Join(dir, "lab.yml"), "inventory: devices.yml\nenv_file: missing-credentials\nconfig_ttl: 1h\nruntime_ttl: 1h\n")
 	write(filepath.Join(dir, "devices.yml"), "devices: [{id: leaf, mgmt: 127.0.0.1, platform: cisco_nxos}]\n")
 	d := nd.Device{ID: "leaf", Mgmt: netip.MustParseAddr("127.0.0.1"), Platform: "cisco_nxos"}
-	e.environ = map[string]string{"FABRIC_CONFIG": settings, "GATEWORK_CACHE_DIR": t.TempDir()}
-	raw, err := snapshot.OpenDevice(filepath.Join(e.environ["GATEWORK_CACHE_DIR"], "lab"), d)
+	e.environ = map[string]string{"FABRIC_CONFIG": settings, "GATEWORK_DATA_HOME": t.TempDir()}
+	raw, err := snapshot.OpenDevice(filepath.Join(e.environ["GATEWORK_DATA_HOME"], "environments", "lab", "cache"), d)
 	if err != nil {
 		t.Fatal(err)
 	}

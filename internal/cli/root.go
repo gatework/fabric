@@ -7,16 +7,13 @@ import (
 	"io"
 	"os"
 
-	"github.com/gatework/netops/cli/cachecmd"
-
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/cli/settings"
-
-	"github.com/gatework/netops/term"
-
 	"github.com/spf13/cobra"
 
 	nbootstrap "github.com/gatework/netops/bootstrap"
+	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/cli/cachecmd"
+	"github.com/gatework/netops/cli/settings"
+	"github.com/gatework/netops/term"
 
 	"github.com/gatework/fabric/internal/bootstrap"
 )
@@ -63,6 +60,8 @@ func Run(ctx context.Context, args []string) int {
 }
 
 func run(ctx context.Context, args []string, e env) int {
+	out := ncli.CheckedWriter(e.stdout)
+	e.stdout = out
 	var path, envFile string
 	var disabled bool
 	e.credentials = func(ctx context.Context) (bootstrap.Credentials, error) {
@@ -76,21 +75,22 @@ func run(ctx context.Context, args []string, e env) int {
 	root := newRoot(e) //nolint:contextcheck // Cobra passes ctx to every command through cmd.Context().
 	// Cobra handles --help before pre-run hooks and validates required flags after them.
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
-		if cmd.Parent() == root && cmd.Name() == "help" {
-			return nil
-		}
 		settings, err := cmd.Flags().GetString("settings")
 		if err != nil {
 			return err
 		}
 		disabled, _ = cmd.Flags().GetBool("no-settings")
 		envFile, _ = cmd.Flags().GetString("env-file")
-		cfg, err := bootstrap.LoadSettings(ctx, e.environ, e.home, settings, disabled)
+		network, _ := cmd.Flags().GetString("environment")
+		cfg, err := bootstrap.LoadSettings(ctx, e.environ, e.home, settings, network, disabled)
 		if err != nil {
 			return err
 		}
 		path = cfg.Path
 		applyDefaults(root, cfg)
+		if err := cmd.ValidateRequiredFlags(); err != nil {
+			return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
+		}
 		return resolveSnapshots(ctx, cmd, nbootstrap.Env{App: "fabric", Home: e.home, Environ: e.environ}, cfg.Network)
 	}
 	ncli.Configure(root)
@@ -98,13 +98,17 @@ func run(ctx context.Context, args []string, e env) int {
 	root.SetIn(e.stdin)
 	root.SetOut(e.stdout)
 	root.SetErr(e.stderr)
-	err := root.ExecuteContext(ctx)
+	_, err := ncli.Execute(ctx, root)
+	if writeErr := out.Err(); writeErr != nil {
+		fmt.Fprintln(e.stderr, writeErr)
+		return ncli.ExitCode(writeErr)
+	}
 	if err == nil {
-		return ExitOK
+		return ncli.ExitCode(nil)
 	}
 	if ctx.Err() != nil {
 		_, _ = fmt.Fprintln(e.stderr, "已中断")
-		return ExitSignal
+		return ncli.ExitCode(ctx.Err())
 	}
 	if errors.Is(err, ncli.ErrNoData) {
 		_, _ = fmt.Fprintln(e.stderr, term.SingleLine(err.Error()))
@@ -117,7 +121,7 @@ func run(ctx context.Context, args []string, e env) int {
 		return xe.code
 	}
 	_, _ = fmt.Fprintln(e.stderr, "错误："+err.Error())
-	return ExitError
+	return ncli.ExitCode(err)
 }
 
 func newRoot(e env) *cobra.Command {
@@ -128,7 +132,7 @@ func newRoot(e env) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.Example = "  fabric status --environment lab --offline\n  fabric cache import ./vxlan --environment lab"
+	root.Example = "  fabric status --environment lab --offline\n  fabric cache import ./vxlan --environment lab\n  fabric change show EXECUTION_ID --format markdown"
 	root.Version = ncli.Version()
 	root.PersistentFlags().String("environment", "", "设备清单与缓存所属环境")
 	root.SetVersionTemplate("fabric {{.Version}}\n")
@@ -143,7 +147,14 @@ func newRoot(e env) *cobra.Command {
 		newNetwork(e), newTenant(e), newSwitch(e), newPort(e),
 		newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e),
 	)
-	(ncli.Groups{Inspect: []string{"check", "backup", "baseline", "diff", "capacity", "impact", "parse"}, Change: []string{"adopt"}}).Apply(root)
+	ncli.ApplySections(root,
+		ncli.Section{ID: "topology", Title: "拓扑与终端定位：", Commands: []string{"topology", "locate", "path"}},
+		ncli.Section{ID: "assurance", Title: "健康与变更影响：", Commands: []string{"status", "check", "diff", "impact", "capacity", "backup"}},
+		ncli.Section{ID: "intent", Title: "意图与资源管理：", Commands: []string{"adopt", "baseline", "network", "tenant", "switch", "port"}},
+		ncli.Section{ID: "changes", Title: "变更与执行复盘：", Commands: []string{"change"}},
+		ncli.Section{ID: "evidence", Title: "采集与快照：", Commands: []string{"collect", "cache", "snapshot", "parse"}},
+		ncli.Section{ID: "settings", Title: "工具设置：", Commands: []string{"settings"}},
+	)
 	setDefaultArgs(root)
 	return root
 }

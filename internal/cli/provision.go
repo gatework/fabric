@@ -35,7 +35,7 @@ type changeFlags struct {
 
 func (f *changeFlags) bind(c *cobra.Command) {
 	c.Flags().StringVar(&f.intent, "intent", "", "意图文件（就地更新，旧版本保存为 .bak）")
-	c.Flags().StringVar(&f.snapshot, "snapshot", "", "快照目录：校验现网冲突，并为受影响的交换机生成计划")
+	c.Flags().StringVar(&f.snapshot, "snapshot", "", "固定快照 ID：校验现网冲突，并为受影响的交换机生成计划")
 	c.Flags().StringVarP(&f.output, "output", "o", "plans", "计划根目录")
 	c.Flags().BoolVar(&f.dryRun, "dry-run", false, "只显示变更，不写意图与计划")
 	_ = c.MarkFlagRequired("intent")

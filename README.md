@@ -70,7 +70,9 @@ fabric change plan rollback EXECUTION_ID --switch 198.51.100.11
 fabric change apply ROLLBACK_PLAN_ID --confirm ROLLBACK_PLAN_ID
 ```
 
-常用文件写进 `~/.gatework/fabric.yml` 后可省略对应参数：`intent`、`baseline`、`policy`、`snapshot`、`known_hosts` 是同名参数的默认值，采集快照、计划与执行记录默认写到 `~/.local/share/gatework/fabric/{snapshots,plans,executions}`；凭据放在同目录的 `.env`（0600）。用 `--settings FILE` 指定工具运行设置。省略时按 `$FABRIC_CONFIG` → `./fabric.yml` → `~/.gatework/fabric.yml` 查找，示例见 [examples/fabric.yml](examples/fabric.yml)。
+旧脚本的 `fabric report deploy` 复盘入口已迁至 `fabric change show EXECUTION_ID --format markdown`。执行 ID 由 `change apply` 返回，可用同一 ID 查看逐台结果、健康变化和回滚指引。
+
+常用文件写进 `~/.gatework/fabric.yml` 后可省略对应参数：`intent`、`baseline`、`policy`、`snapshot`、`known_hosts` 是同名参数的默认值，在 `lab` 环境中，采集批次、计划与执行记录默认写到 `~/.local/share/gatework/environments/lab/tools/fabric/{snapshots,plans,executions}`；凭据放在同目录的 `.env`（0600）。用 `--settings FILE` 指定工具运行设置。省略时按 `$FABRIC_CONFIG` → `./fabric.yml` → `~/.gatework/fabric.yml` 查找，示例见 [examples/fabric.yml](examples/fabric.yml)。
 
 在设置中同时填写 `environment` 和 `snapshot`，日常查询和 `--offline` 就使用该环境里的固定快照。用 `--live` 临时改为实时查询。备份核查单独读取 `backup_snapshot`。
 

@@ -26,7 +26,7 @@ func newDiff(e env) *cobra.Command {
 		Long: "比较 --from 指定的旧快照与 --snapshot 指定的新快照（默认 fabric.yml 中的 snapshot）。\n" +
 			"配置按配置块对比（ACL 条目顺序敏感），密码、community 等敏感内容已遮蔽；运行状态只在两份快照都采集到时比较，否则显示未采集。\n" +
 			"有变化的交换机按“丢失项多、变更行多”排序；--switch 或 -v 显示配置明细。有变化时退出码为 3。",
-		Example: "  fabric diff --from ~/.local/share/gatework/fabric/snapshots/backup-2026-10-14\n  fabric diff --from <旧快照> --switch SHA2-BDR02",
+		Example: "  fabric diff --environment lab --from PREVIOUS_ID --snapshot CURRENT_ID\n  fabric diff --environment lab --from PREVIOUS_ID --switch SHA2-BDR02",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			in, err := bootstrap.ReadIntent(ff.intent)
 			if err != nil {

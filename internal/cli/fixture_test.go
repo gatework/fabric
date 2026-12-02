@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"cmp"
 	"maps"
 	"net/netip"
 	"os"
@@ -11,6 +10,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/inventory"
 	"github.com/gatework/netops/store/snapshot"
@@ -49,7 +49,7 @@ func importCaptureFixture(t *testing.T, e *env, src string) string {
 	if err = os.WriteFile(filepath.Join(conf, "fixture.yml"), []byte("inventory: fixture-devices.yml\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, set, err := snapshot.ImportSet(t.Context(), filepath.Join(cmp.Or(e.environ["GATEWORK_CACHE_DIR"], filepath.Join(e.home, ".local", "share", "gatework", "cache")), "fixture"), "fixture", inv, src, false)
+	_, set, err := snapshot.ImportSet(t.Context(), filepath.Join((nboot.Env{Home: e.home, Environ: e.environ}).EnvironmentDir("fixture"), "cache"), "fixture", inv, src, false)
 	if err != nil {
 		t.Fatal(err)
 	}

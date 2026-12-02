@@ -37,7 +37,7 @@ func newCache(e env, group cachecmd.Factory) *cobra.Command {
 			return cachecmd.Scope{}, err
 		}
 		if profile == nil {
-			return cachecmd.Scope{}, fmt.Errorf("请使用 --environment 指定设备环境")
+			return cachecmd.Scope{}, fmt.Errorf("%w: 请使用 --environment 指定设备环境", ncli.ErrUsage)
 		}
 		sel, err := ncli.DeviceSelector(cmd)
 		if err != nil {
@@ -58,7 +58,7 @@ func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOp
 		return nil, err
 	}
 	if profile == nil {
-		return nil, fmt.Errorf("请指定 --snapshot 或设备环境")
+		return nil, fmt.Errorf("%w: 请指定 --snapshot 或设备环境", ncli.ErrUsage)
 	}
 	if file, _ := cmd.Flags().GetString("env-file"); file != "" {
 		profile.EnvFile = file

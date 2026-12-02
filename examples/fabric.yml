@@ -13,7 +13,7 @@ environment: lab                    # inventory and cache for this environment
 # backup_snapshot: <snapshot-id>    # fixed snapshot used by fabric backup
 # known_hosts: ~/.ssh/known_hosts   # --known-hosts
 
-# Output roots; the defaults are under ~/.local/share/gatework/fabric/.
-# snapshots: ~/.local/share/gatework/fabric/snapshots    # collect --output
-# plans: ~/.local/share/gatework/fabric/plans            # change --plans
-# journal: ~/.local/share/gatework/fabric/executions     # change --journal
+# Output roots; the defaults are under ~/.local/share/gatework/environments/lab/tools/fabric/.
+# snapshots: ~/.local/share/gatework/environments/lab/tools/fabric/snapshots    # collect --output
+# plans: ~/.local/share/gatework/environments/lab/tools/fabric/plans            # change --plans
+# journal: ~/.local/share/gatework/environments/lab/tools/fabric/executions     # change --journal

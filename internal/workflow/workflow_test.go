@@ -10,6 +10,7 @@ import (
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/vendors"
+	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/credential"
@@ -105,7 +106,7 @@ func TestCollectPublishesOriginalReceipts(t *testing.T) {
 		reply("show cdp neighbors detail", "% Invalid command at '^' marker\r\n"))
 	root := t.TempDir()
 	var original capture.Capture
-	rows, err := workflow.Collect(t.Context(), []nd.Device{d}, root, 1, func(ctx context.Context, member nd.Device) (capture.Capture, error) {
+	rows, err := workflow.Collect(t.Context(), []nd.Device{d}, root, 1, batch.Events[workflow.CollectResult]{}, func(ctx context.Context, member nd.Device) (capture.Capture, error) {
 		c, err := netconnector.New(dialer, member).CollectCapture(ctx)
 		original = c
 		return c, err

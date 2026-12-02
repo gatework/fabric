@@ -2,11 +2,12 @@ package cli
 
 import (
 	"bytes"
-
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gatework/netops/store/journal"
 )
 
 func testEnv(stdout, stderr *bytes.Buffer) env {
@@ -94,6 +95,17 @@ func TestPlanAndDryRunDeploy(t *testing.T) {
 	out.Reset()
 	if code := runFixture(t, []string{"change", "show", filepath.Base(dirs[0]), "--plans", plans}, testEnv(&out, &errb)); code != ExitOK || !strings.Contains(out.String(), "2 台") {
 		t.Fatalf("dry run code %d\n%s", code, out.String())
+	}
+	// The old deployment report is available through the reviewed execution.
+	ledger := t.TempDir()
+	attempt, err := journal.StartAttempt(t.Context(), ledger, filepath.Base(dirs[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	code = runFixture(t, []string{"change", "show", attempt.ID, "--plans", plans, "--journal", ledger, "--format", "markdown"}, testEnv(&out, &errb))
+	if code != ExitOK || !strings.Contains(out.String(), "# 变更复盘") || !strings.Contains(out.String(), "执行中断") || !strings.Contains(out.String(), "DC1-LEF01") {
+		t.Fatalf("execution report: %d %s %s", code, out.String(), errb.String())
 	}
 	errb.Reset()
 	if code := runFixture(t, []string{"change", "apply", filepath.Base(dirs[0]), "--plans", plans}, testEnv(&out, &errb)); code != ExitError || !strings.Contains(errb.String(), "--confirm") {

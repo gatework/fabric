@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
@@ -23,13 +24,13 @@ func TestCollectKeepsRawVRFReceipts(t *testing.T) {
 	commands := nxos.RawCaptures()
 	at := time.Now().UTC()
 	const text = "BGP summary information for VRF VXLAN, address family IPv4 Unicast"
-	res, err := workflow.Collect(t.Context(), []device.Device{d}, dir, 1, func(context.Context, device.Device) (capture.Capture, error) {
+	res, err := workflow.Collect(t.Context(), []device.Device{d}, dir, 1, batch.Events[workflow.CollectResult]{}, func(context.Context, device.Device) (capture.Capture, error) {
 		return capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{
 			{Command: commands[0], Raw: text, RecordedAt: at},
 			{Command: commands[1], Raw: "Invalid command", Failure: failure.CodeRejected, RecordedAt: at},
 		}}, nil
 	})
-	if err != nil || len(res) != 1 || res[0].Commands != 2 {
+	if err != nil || len(res) != 1 || res[0].Commands != 2 || res[0].Succeeded != 1 || res[0].Rejected != 1 || len(res[0].Failures) != 1 || res[0].Failures[0] != (workflow.CommandFailure{Command: commands[1], Code: failure.CodeRejected}) {
 		t.Fatalf("collect: %v, %v", res, err)
 	}
 	c, err := snapshot.ReadDir(t.Context(), filepath.Join(dir, d.Mgmt.String()))
