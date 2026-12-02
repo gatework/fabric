@@ -32,7 +32,8 @@ var ErrNoIntent = errors.New("workflow: planning needs an intent")
 
 // PlanRequest selects what to plan.
 type PlanRequest struct {
-	Fleet *Fleet
+	Snapshot evidence.Digest
+	Fleet    *Fleet
 	// Baseline adds golden-configuration remediation; nil plans intent only.
 	Baseline *baseline.Profile
 	// Region and Switches narrow the plan; empty means everything.
@@ -46,6 +47,7 @@ type PlanRequest struct {
 	Networks map[fabric.VLAN]fabric.VNI
 	Removed  map[string][]string
 	Strategy rollout.Strategy
+	Save     bool
 	Now      time.Time
 	// Before, when set, scopes the plan to the change from Before to the
 	// fleet's intent: drift that both intents would correct is left out.
@@ -77,13 +79,21 @@ type Refusal struct {
 
 // Bundle is a reviewed, executable change across switches.
 type Bundle struct {
-	ID        string            `json:"id"`
-	CreatedAt time.Time         `json:"created_at"`
-	Items     []*Item           `json:"items"`
-	Waves     []rollout.Wave    `json:"waves"`
-	Refused   []Refusal         `json:"refused"`
-	Change    governance.Record `json:"change"`
-	Risk      governance.Risk   `json:"risk"`
+	Snapshot evidence.Digest `json:"snapshot,omitempty"`
+	Intent   evidence.Digest `json:"intent_digest,omitempty"`
+	Baseline evidence.Digest `json:"baseline_digest,omitempty"`
+	Prune    bool            `json:"prune"`
+
+	RestoreHealth *rollout.Health   `json:"restore_health,omitempty"`
+	Save          bool              `json:"save"`
+	ID            string            `json:"id"`
+	CreatedAt     time.Time         `json:"created_at"`
+	Items         []*Item           `json:"items"`
+	Waves         []rollout.Wave    `json:"waves"`
+	Strategy      rollout.Strategy  `json:"strategy"`
+	Refused       []Refusal         `json:"refused"`
+	Change        governance.Record `json:"change"`
+	Risk          governance.Risk   `json:"risk"`
 	// Unchanged counts switches already in the desired state.
 	Unchanged int `json:"unchanged"`
 }
@@ -109,6 +119,18 @@ func Plan(req PlanRequest) (*Bundle, error) {
 		req.Now = time.Now()
 	}
 	b := &Bundle{CreatedAt: req.Now.UTC(), Refused: []Refusal{}}
+	intent, err := fabric.EncodeIntent(req.Fleet.Intent)
+	if err != nil {
+		return nil, err
+	}
+	b.Intent, b.Snapshot, b.Prune = evidence.DigestOf(intent), req.Snapshot, req.Prune
+	if req.Baseline != nil {
+		body, err := baseline.Encode(req.Baseline)
+		if err != nil {
+			return nil, err
+		}
+		b.Baseline = evidence.DigestOf(body)
+	}
 	var chosen []*device.Switch
 	for _, sw := range req.Fleet.Switches {
 		if selected(req, sw) {
@@ -135,13 +157,14 @@ func Plan(req PlanRequest) (*Bundle, error) {
 	for _, it := range b.Items {
 		members = append(members, it.Member)
 	}
-	b.Change = req.Change
+	b.Change, b.Save = req.Change, req.Save
 	b.Risk = governance.Assess(riskItems(b.Items), riskPolicy(req.Risk))
 	strategy := req.Strategy
 	if b.Risk.Class == governance.ClassMajor {
 		// Major changes go one switch at a time behind a canary.
 		strategy.WaveSize, strategy.NoCanary = 1, false
 	}
+	b.Strategy = strategy
 	b.Waves = rollout.Schedule(members, strategy)
 	if err := rollout.Validate(b.Waves); err != nil {
 		return nil, err
@@ -255,15 +278,16 @@ func bundleID(b *Bundle) (string, error) {
 		}
 		envs = append(envs, env)
 	}
+	review := *b
+	review.ID = ""
 	body, err := json.Marshal(struct {
+		Review Bundle            `json:"bundle"`
 		Plans  []change.Envelope `json:"plans"`
-		Change governance.Record `json:"change"`
-		Risk   governance.Risk   `json:"risk"`
-	}{envs, b.Change, b.Risk})
+	}{review, envs})
 	if err != nil {
 		return "", fmt.Errorf("workflow: %w", err)
 	}
-	return string(evidence.DigestOf(body))[:12], nil
+	return string(evidence.DigestOf(body)), nil
 }
 
 func riskPolicy(p governance.Policy) governance.Policy {

@@ -2,7 +2,7 @@ package cli
 
 import (
 	"bytes"
-	"context"
+
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,10 +16,10 @@ func testEnv(stdout, stderr *bytes.Buffer) env {
 func TestHelpIsChinese(t *testing.T) {
 	t.Parallel()
 	var out, errb bytes.Buffer
-	if code := run(context.Background(), []string{"--help"}, testEnv(&out, &errb)); code != ExitOK {
+	if code := runFixture(t, []string{"--help"}, testEnv(&out, &errb)); code != ExitOK {
 		t.Fatalf("code %d %s", code, errb.String())
 	}
-	for _, want := range []string{"控制器", "plan", "deploy", "rollback"} {
+	for _, want := range []string{"控制器", "change"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("help lacks %q", want)
 		}
@@ -38,13 +38,13 @@ func TestHelpWithInvalidConfig(t *testing.T) {
 	for _, args := range [][]string{{"--help"}, {"backup", "--help"}, {"help", "backup"}} {
 		out.Reset()
 		errb.Reset()
-		if code := run(t.Context(), args, e); code != ExitOK || !strings.Contains(out.String(), "用法：") || errb.Len() != 0 {
+		if code := runFixture(t, args, e); code != ExitOK || !strings.Contains(out.String(), "用法：") || errb.Len() != 0 {
 			t.Errorf("%v: code %d, stdout %q, stderr %q", args, code, out.String(), errb.String())
 		}
 	}
 	out.Reset()
 	errb.Reset()
-	if code := run(t.Context(), []string{"backup"}, e); code != ExitError || !strings.Contains(errb.String(), "field unknown_field not found") {
+	if code := runFixture(t, []string{"backup"}, e); code != ExitError || !strings.Contains(errb.String(), "field unknown_field not found") {
 		t.Fatalf("backup: code %d, stderr %q", code, errb.String())
 	}
 }
@@ -52,7 +52,7 @@ func TestHelpWithInvalidConfig(t *testing.T) {
 func TestParseCommand(t *testing.T) {
 	t.Parallel()
 	var out, errb bytes.Buffer
-	code := run(context.Background(), []string{"parse", "--file", "../../vendors/nxos/testdata/leaf.cfg"}, testEnv(&out, &errb))
+	code := runFixture(t, []string{"parse", "--file", "../../vendors/nxos/testdata/leaf.cfg"}, testEnv(&out, &errb))
 	if code != ExitOK || !strings.Contains(out.String(), `"hostname": "DC1-LEF01"`) {
 		t.Fatalf("code %d out %.200s err %s", code, out.String(), errb.String())
 	}
@@ -73,7 +73,7 @@ func snapshotDir(t *testing.T) string {
 		}
 		text := strings.ReplaceAll(string(cfg), "DC1-LEF01", []string{"DC1-LEF01", "DC1-LEF02"}[i])
 		_ = os.WriteFile(filepath.Join(dir, "03-show-running-config.output"), []byte(text), 0o600)
-		_ = os.WriteFile(filepath.Join(dir, "03-show-running-config.json"), []byte(`{"command":"show running-config"}`), 0o600)
+		_ = os.WriteFile(filepath.Join(dir, "03-show-running-config.json"), []byte(`{"command":"show running-config","recorded_at":"2026-01-01T00:00:00Z"}`), 0o600)
 	}
 	return root
 }
@@ -83,7 +83,7 @@ func TestPlanAndDryRunDeploy(t *testing.T) {
 	snap := snapshotDir(t)
 	plans := t.TempDir()
 	var out, errb bytes.Buffer
-	code := run(context.Background(), []string{"plan", "--snapshot", snap, "--intent", "../../testdata/intent.yaml", "-o", plans}, testEnv(&out, &errb))
+	code := runFixture(t, []string{"change", "plan", "<capture>", snap, "--intent", "../../testdata/intent.yaml", "--plans", plans}, testEnv(&out, &errb))
 	if code != ExitOK || !strings.Contains(out.String(), "2 台需要变更") {
 		t.Fatalf("plan code %d\n%s\n%s", code, out.String(), errb.String())
 	}
@@ -92,11 +92,11 @@ func TestPlanAndDryRunDeploy(t *testing.T) {
 		t.Fatalf("plan dirs = %v", dirs)
 	}
 	out.Reset()
-	if code := run(context.Background(), []string{"deploy", "--plan", dirs[0]}, testEnv(&out, &errb)); code != ExitOK || !strings.Contains(out.String(), "预览模式") {
+	if code := runFixture(t, []string{"change", "show", filepath.Base(dirs[0]), "--plans", plans}, testEnv(&out, &errb)); code != ExitOK || !strings.Contains(out.String(), "2 台") {
 		t.Fatalf("dry run code %d\n%s", code, out.String())
 	}
 	errb.Reset()
-	if code := run(context.Background(), []string{"deploy", "--plan", dirs[0], "--apply"}, testEnv(&out, &errb)); code != ExitError || !strings.Contains(errb.String(), "--confirm") {
+	if code := runFixture(t, []string{"change", "apply", filepath.Base(dirs[0]), "--plans", plans}, testEnv(&out, &errb)); code != ExitError || !strings.Contains(errb.String(), "--confirm") {
 		t.Fatalf("unconfirmed apply code %d err %s", code, errb.String())
 	}
 }
@@ -105,14 +105,14 @@ func TestImportAndCheckExitCodes(t *testing.T) {
 	t.Parallel()
 	snap := snapshotDir(t)
 	var out, errb bytes.Buffer
-	if code := run(context.Background(), []string{"import", "--snapshot", snap}, testEnv(&out, &errb)); code != ExitOK {
+	if code := runFixture(t, []string{"adopt", "<capture>", snap}, testEnv(&out, &errb)); code != ExitOK {
 		t.Fatalf("import code %d %s", code, errb.String())
 	}
 	if !strings.Contains(out.String(), "schema: 1") {
 		t.Errorf("import output %.200s", out.String())
 	}
 	out.Reset()
-	code := run(context.Background(), []string{"check", "--snapshot", snap}, testEnv(&out, &errb))
+	code := runFixture(t, []string{"check", "<capture>", snap}, testEnv(&out, &errb))
 	if code != ExitFindings && code != ExitIncomplete {
 		t.Fatalf("check code %d\n%s", code, out.String())
 	}

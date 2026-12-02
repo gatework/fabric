@@ -2,10 +2,15 @@ package snapshot_test
 
 import (
 	"context"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/failure"
+	shared "github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/fabric/adapter/snapshot"
 )
@@ -60,14 +65,10 @@ func TestReadRejectsDigestMismatch(t *testing.T) {
 }
 
 func TestFailedReceiptCannotSupplyAnAnswer(t *testing.T) {
-	dir := t.TempDir()
-	for name, meta := range map[string]string{"old": `{"command":"old"}`, "failed": `{"command":"failed","success":false}`} {
-		if err := os.WriteFile(filepath.Join(dir, name+".json"), []byte(meta), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, name+".output"), []byte("partial"), 0600); err != nil {
-			t.Fatal(err)
-		}
+	host := netip.MustParseAddr("192.0.2.1")
+	dir := filepath.Join(t.TempDir(), host.String())
+	if err := shared.WriteDir(t.Context(), dir, capture.Capture{Host: host, Outputs: []capture.Output{{Command: "old", Raw: "partial"}, {Command: "failed", Raw: "partial", Failure: failure.CodeIncomplete}}}); err != nil {
+		t.Fatal(err)
 	}
 	c, err := snapshot.Read(dir)
 	if err != nil {

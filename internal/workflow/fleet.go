@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"slices"
+
+	"github.com/gatework/netops/store/backup"
 
 	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/cache"
@@ -70,7 +73,7 @@ func LoadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 // A diff also needs the original configuration text for ordered, masked line
 // comparison. Return it from the same verified read as the parsed switch.
 func loadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOptions, configs map[string]string) (*Fleet, error) {
-	dirs, err := snapshot.List(dir)
+	dirs, readCapture, err := captureSource(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +91,7 @@ func loadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 		hasConfig bool
 	}
 	observations, errs := parallel.Map(ctx, opt.Workers, dirs, func(ctx context.Context, d string) (observation, error) {
-		c, err := snapshot.ReadCapture(ctx, d, keep)
+		c, err := readCapture(ctx, d, keep)
 		if err != nil {
 			return observation{}, err
 		}
@@ -128,6 +131,45 @@ func loadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 		f.Freshness = append(f.Freshness, meta)
 	}
 	return f, nil
+}
+
+// captureSource adapts canonical backup receipts to the same NX-OS observations
+// used by runtime snapshots. A missing configuration stays a missing dimension.
+func captureSource(ctx context.Context, root string) ([]string, func(context.Context, string, func(string) bool) (capture.Capture, error), error) {
+	if _, err := os.Stat(filepath.Join(root, "plan.json")); errors.Is(err, os.ErrNotExist) {
+		dirs, err := snapshot.List(root)
+		return dirs, snapshot.ReadCapture, err
+	} else if err != nil {
+		return nil, nil, err
+	}
+	dir, err := backup.Open(ctx, root)
+	if err != nil {
+		return nil, nil, err
+	}
+	var hosts []string
+	for _, r := range dir.Records() {
+		hosts = append(hosts, r.Host.String())
+	}
+	return hosts, func(ctx context.Context, name string, keep func(string) bool) (capture.Capture, error) {
+		host, err := netip.ParseAddr(name)
+		if err != nil {
+			return capture.Capture{}, err
+		}
+		c := capture.Capture{Host: host}
+		if keep != nil && !keep(nxos.RunningConfig) {
+			return c, nil
+		}
+		raw, at, found, err := dir.Read(ctx, host, 64<<20)
+		o := capture.Output{Command: nxos.RunningConfig, RecordedAt: at, Raw: raw}
+		if err != nil || !found {
+			if ctx.Err() != nil {
+				return c, ctx.Err()
+			}
+			o.Failure = failure.CodeIncomplete
+		}
+		c.Outputs = []capture.Output{o}
+		return c, nil
+	}, nil
 }
 
 // A fixed export describes the commands actually recorded, including failures.

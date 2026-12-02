@@ -2,7 +2,7 @@ package cli
 
 import (
 	"bytes"
-	"context"
+
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -28,7 +28,7 @@ func intentCopy(t *testing.T) string {
 func runOK(t *testing.T, args ...string) string {
 	t.Helper()
 	var out, errb bytes.Buffer
-	if code := run(context.Background(), args, testEnv(&out, &errb)); code != ExitOK {
+	if code := runFixture(t, args, testEnv(&out, &errb)); code != ExitOK {
 		t.Fatalf("%v: code %d\n%s\n%s", args, code, out.String(), errb.String())
 	}
 	return out.String()
@@ -37,7 +37,7 @@ func runOK(t *testing.T, args ...string) string {
 func TestNetworkAddPlansAffectedLeaves(t *testing.T) {
 	t.Parallel()
 	intent, snap, plans := intentCopy(t), snapshotDir(t), t.TempDir()
-	out := runOK(t, "network", "add", "--intent", intent, "--snapshot", snap, "-o", plans,
+	out := runOK(t, "network", "add", "--intent", intent, "<capture>", snap, "-o", plans,
 		"--region", "dc1", "--name", "db", "--tenant", "PROD", "--gateway", "10.10.60.1/24")
 	for _, want := range []string{"新增网络 db：VLAN 2 → L2VNI 10002", "DC1-BDR01 无采集数据", "2 台需要变更", "意图已更新"} {
 		if !strings.Contains(out, want) {
@@ -71,17 +71,17 @@ func TestDryRunWritesNothing(t *testing.T) {
 func TestPortAssignAndRelease(t *testing.T) {
 	t.Parallel()
 	intent, snap := intentCopy(t), snapshotDir(t)
-	out := runOK(t, "port", "assign", "--intent", intent, "--snapshot", snap, "-o", t.TempDir(),
+	out := runOK(t, "port", "assign", "--intent", intent, "<capture>", snap, "-o", t.TempDir(),
 		"--vpc", "DC1-LEF01", "--member", "DC1-LEF01:Eth1/2", "--member", "DC1-LEF02:Eth1/2",
 		"--vlans", "100,300", "--mode", "trunk", "--description", "APP-07")
 	if !strings.Contains(out, "port-channel = 1") || !strings.Contains(out, "2 台需要变更") {
 		t.Errorf("assign output:\n%s", out)
 	}
-	out = runOK(t, "port", "release", "--intent", intent, "--snapshot", snap, "-o", t.TempDir(), "--switch", "DC1-LEF02", "--port", "Ethernet1/2")
+	out = runOK(t, "port", "release", "--intent", intent, "<capture>", snap, "-o", t.TempDir(), "--switch", "DC1-LEF02", "--port", "Ethernet1/2")
 	if !strings.Contains(out, "回收 vpc port-channel1") {
 		t.Errorf("release output:\n%s", out)
 	}
-	free := runOK(t, "port", "free", "--intent", intent, "--snapshot", snap, "--switch", "DC1-LEF01")
+	free := runOK(t, "port", "free", "--intent", intent, "<capture>", snap, "--switch", "DC1-LEF01")
 	if !strings.Contains(free, "Ethernet1/2") || strings.Contains(free, "Ethernet1/49") {
 		t.Errorf("free output:\n%s", free)
 	}
@@ -117,7 +117,7 @@ func TestSwitchAddAndDay0(t *testing.T) {
 		t.Fatalf("day-0 export differs: %v", err)
 	}
 	var o, eb bytes.Buffer
-	if code := run(context.Background(), []string{"switch", "add", "--intent", intent, "--region", "dc1", "--name", "DC1-LEF03", "--mgmt", "198.51.100.14"}, testEnv(&o, &eb)); code == ExitOK {
+	if code := runFixture(t, []string{"switch", "add", "--intent", intent, "--region", "dc1", "--name", "DC1-LEF03", "--mgmt", "198.51.100.14"}, testEnv(&o, &eb)); code == ExitOK {
 		t.Error("duplicate switch accepted")
 	}
 }

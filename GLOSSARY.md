@@ -27,7 +27,7 @@
 | **Bundle** | A reviewed multi-switch plan: per-switch netops plan envelopes, review scripts and waves; identified by a digest. |
 | **Wave** | Switches changed concurrently. Canary first, leaves (vPC peers apart), then borders and spines one at a time. |
 | **Gate** | The post-change comparison of NVE peers, EVPN sessions, OSPF adjacencies and vPC peer health. |
-| **Checkpoint** | An NX-OS configuration checkpoint taken before writing; the target of `fabric rollback`. |
+| **Checkpoint** | An NX-OS configuration checkpoint taken before writing; the target selected by `fabric change plan rollback`. |
 | **Underlay** | A region's routed fabric: OSPF between loopbacks over point-to-point links, iBGP EVPN with spines as route reflectors, and the pools new switches draw from. Managed only when declared. |
 | **Link** | One routed point-to-point fabric link between a VTEP and a spine, with both ends' ports and addresses. |
 | **Port profile** | A reusable host-port definition (mode, networks, MTU, edge), like an SSID profile on a wireless controller. |
@@ -43,4 +43,4 @@
 | **PIR** | Post-implementation review: results, timings and health before/after per switch. |
 | **Conflict** | A disagreement between switches found while adopting; the majority becomes the draft. |
 
-存量纳管使用 `fabric adopt`，旧命令 `fabric import` 仍可使用。共享术语见 [NetOps 开发契约](https://github.com/gatework/netops/blob/v0.5.3/GLOSSARY.md)。
+使用 `fabric adopt` 从存量配置生成意图草稿。共享术语见 [NetOps 开发契约](https://github.com/gatework/netops/blob/v0.5.3/GLOSSARY.md)。

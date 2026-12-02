@@ -24,7 +24,6 @@ func newSwitchShow(e env) *cobra.Command {
 	var verbose, asJSON bool
 	c := &cobra.Command{
 		Use:               "show 交换机名",
-		Aliases:           []string{"inspect"},
 		Short:             "单台交换机全景：健康评分、上行与互联、控制面会话、vPC 与聚合、本机发现",
 		Example:           "  fabric switch show SHA2-BDR02\n  fabric switch show SHA2-BDR02 --json",
 		Args:              cobra.ExactArgs(1),

@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,10 +10,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gatework/netops/change"
+
 	"github.com/gatework/netops/apply"
 	ndevice "github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/lease"
+	"github.com/gatework/netops/ops"
+	nrollout "github.com/gatework/netops/rollout"
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/governance"
@@ -25,11 +31,10 @@ import (
 type Switch interface {
 	// Run executes read-only commands and returns outputs by command.
 	Run(ctx context.Context, commands []string) (map[string]string, error)
+	Read(ctx context.Context) (*device.Config, error)
 	// Checkpoint reads the running configuration, then records it under
 	// name, in one session, and returns what it read.
 	Checkpoint(ctx context.Context, name string) (*device.Config, error)
-	// Rollback restores a checkpoint and returns the configuration after.
-	Rollback(ctx context.Context, name string) (*device.Config, error)
 	// Save copies the running configuration to startup.
 	Save(ctx context.Context) error
 	// Apply lends one session to netops apply and reports the operation
@@ -51,40 +56,44 @@ type Outcome string
 
 // Outcomes. Only OutcomeVerified lets the rollout continue.
 const (
-	OutcomeVerified  Outcome = "verified"
-	OutcomeSkipped   Outcome = "skipped"
-	OutcomeDrifted   Outcome = "drifted"
-	OutcomeFailed    Outcome = "failed"
-	OutcomeUncertain Outcome = "uncertain"
-	OutcomeDegraded  Outcome = "degraded"
+	OutcomeVerified   Outcome = "verified"
+	OutcomeSkipped    Outcome = "skipped"
+	OutcomeDrifted    Outcome = "drifted"
+	OutcomeFailed     Outcome = "failed"
+	OutcomeUncertain  Outcome = "uncertain"
+	OutcomeDegraded   Outcome = "degraded"
+	OutcomeSaveFailed Outcome = "save_failed"
 )
 
 // SwitchResult is one switch's deployment record.
 type SwitchResult struct {
-	Switch     string          `json:"switch"`
-	Started    time.Time       `json:"started"`
-	Ended      time.Time       `json:"ended"`
-	Before     *rollout.Health `json:"health_before,omitempty"`
-	After      *rollout.Health `json:"health_after,omitempty"`
-	Mgmt       string          `json:"mgmt"`
-	Wave       int             `json:"wave"`
-	Outcome    Outcome         `json:"outcome"`
-	Checkpoint string          `json:"checkpoint,omitempty"`
-	Lost       []string        `json:"lost,omitempty"`
-	Saved      bool            `json:"saved,omitempty"`
-	Detail     string          `json:"detail,omitempty"`
-	Record     *apply.Record   `json:"state,omitempty"`
+	Switch                string          `json:"switch"`
+	Started               time.Time       `json:"started"`
+	Ended                 time.Time       `json:"ended"`
+	Before                *rollout.Health `json:"health_before,omitempty"`
+	After                 *rollout.Health `json:"health_after,omitempty"`
+	Mgmt                  string          `json:"mgmt"`
+	Wave                  int             `json:"wave"`
+	Outcome               Outcome         `json:"outcome"`
+	Checkpoint            string          `json:"checkpoint,omitempty"`
+	CheckpointFingerprint string          `json:"checkpoint_fingerprint,omitempty"`
+	Lost                  []string        `json:"lost,omitempty"`
+	Saved                 bool            `json:"saved,omitempty"`
+	Detail                string          `json:"detail,omitempty"`
+	Record                *apply.Record   `json:"state,omitempty"`
 }
 
 // DeployReport is the record of a deployment.
 type DeployReport struct {
-	Bundle   string              `json:"bundle"`
-	Change   governance.Record   `json:"change"`
-	Risk     governance.Risk     `json:"risk"`
-	Decision governance.Decision `json:"decision"`
-	Started  time.Time           `json:"started"`
-	Ended    time.Time           `json:"ended"`
-	Results  []SwitchResult      `json:"results"`
+	Interrupted bool                `json:"interrupted,omitempty"`
+	Bundle      string              `json:"bundle"`
+	Attempt     string              `json:"attempt"`
+	Change      governance.Record   `json:"change"`
+	Risk        governance.Risk     `json:"risk"`
+	Decision    governance.Decision `json:"decision"`
+	Started     time.Time           `json:"started"`
+	Ended       time.Time           `json:"ended"`
+	Results     []SwitchResult      `json:"results"`
 	// StoppedAt is the wave whose failure stopped the rollout, or zero.
 	StoppedAt int `json:"stopped_at,omitempty"`
 	// Denied lists the authorization refusals that stopped the bundle.
@@ -93,7 +102,7 @@ type DeployReport struct {
 
 // OK reports whether the gate passed and every switch was verified.
 func (r DeployReport) OK() bool {
-	if !r.Decision.Allowed || len(r.Denied) > 0 {
+	if r.Interrupted || !r.Decision.Allowed || len(r.Denied) > 0 {
 		return false
 	}
 	for _, s := range r.Results {
@@ -106,10 +115,12 @@ func (r DeployReport) OK() bool {
 
 // DeployRequest executes a bundle.
 type DeployRequest struct {
-	Bundle  *Bundle
-	Dial    Dialer
-	Journal Executions
-	Save    bool
+	Attempt string
+	// Checkpointed persists the baseline before any configuration command.
+	Checkpointed func(context.Context, CheckpointReceipt) error
+	Bundle       *Bundle
+	Dial         Dialer
+	Journal      Executions
 	// Gate holds the operator's declarations for the change gate.
 	Gate governance.GateOptions
 	// Authorize, when set, must allow every switch of the bundle before
@@ -134,12 +145,16 @@ func Deploy(ctx context.Context, req DeployRequest) (rep DeployReport) {
 	if req.Now == nil {
 		req.Now = time.Now
 	}
-	rep = DeployReport{Bundle: req.Bundle.ID, Change: req.Bundle.Change, Risk: req.Bundle.Risk, Started: req.Now()}
+	rep = DeployReport{Attempt: req.Attempt, Bundle: req.Bundle.ID, Change: req.Bundle.Change, Risk: req.Bundle.Risk, Started: req.Now()}
 	defer func() { rep.Ended = req.Now() }()
 	gate := req.Gate
 	gate.Now = req.Now()
 	rep.Decision, _ = governance.Gate(req.Bundle.Change, req.Bundle.Risk, gate)
 	if !rep.Decision.Allowed {
+		return rep
+	}
+	if err := req.Bundle.validate(); err != nil {
+		rep.Denied = []string{err.Error()}
 		return rep
 	}
 	if req.Logger == nil {
@@ -151,30 +166,37 @@ func Deploy(ctx context.Context, req DeployRequest) (rep DeployReport) {
 	if req.Holder.Purpose == "" {
 		req.Holder.Purpose = req.Bundle.ID
 	}
-	for _, w := range req.Bundle.Waves {
-		if rep.StoppedAt != 0 || ctx.Err() != nil {
-			for _, m := range w.Switches {
-				rep.Results = append(rep.Results, SwitchResult{Switch: m.Name, Wave: w.Index, Outcome: OutcomeSkipped})
-			}
-			continue
-		}
-		set, conflict := leaseWave(ctx, req, w)
-		if conflict != nil {
-			rep.Results = append(rep.Results, conflict...)
-			rep.StoppedAt = w.Index
-			continue
-		}
-		results := runWave(ctx, req, w)
-		if req.Leases != nil {
-			if err := req.Leases.Release(context.WithoutCancel(ctx), set); err != nil {
-				req.Logger.WarnContext(ctx, "leases not released", "wave", w.Index, "error", err)
+	pending, _, err := ops.RunWaves(ctx, req.Bundle.Waves, nrollout.Strategy{}, func(ctx context.Context, w rollout.Wave) (int, error) {
+		set, results := leaseWave(ctx, req, w)
+		if results == nil {
+			results = runWave(ctx, req, w)
+			if req.Leases != nil {
+				if err := req.Leases.Release(ctx, set); err != nil {
+					rep.Results = append(rep.Results, results...)
+					rep.StoppedAt = w.Index
+					return 0, fmt.Errorf("release wave %d leases: %w", w.Index, err)
+				}
 			}
 		}
 		rep.Results = append(rep.Results, results...)
+		failed := 0
 		for _, r := range results {
 			if r.Outcome != OutcomeVerified {
-				rep.StoppedAt = w.Index
+				failed++
 			}
+		}
+		if failed > 0 {
+			rep.StoppedAt = w.Index
+		}
+		return failed, nil
+	})
+	if err != nil {
+		rep.Denied = append(rep.Denied, err.Error())
+	}
+	for _, w := range pending {
+		for _, m := range w.Switches {
+			it, _ := req.Bundle.Item(m.Name)
+			rep.Results = append(rep.Results, SwitchResult{Switch: m.Name, Mgmt: it.Mgmt, Wave: w.Index, Outcome: OutcomeSkipped})
 		}
 	}
 	return rep
@@ -185,11 +207,7 @@ func runWave(ctx context.Context, req DeployRequest, w rollout.Wave) []SwitchRes
 	var wg sync.WaitGroup
 	for i, m := range w.Switches {
 		wg.Go(func() {
-			it, ok := req.Bundle.Item(m.Name)
-			if !ok {
-				out[i] = SwitchResult{Switch: m.Name, Wave: w.Index, Outcome: OutcomeFailed, Detail: "no plan"}
-				return
-			}
+			it, _ := req.Bundle.Item(m.Name)
 			out[i] = deploySwitch(ctx, req, it)
 			out[i].Wave = w.Index
 			req.Logger.InfoContext(ctx, "switch deployed", "switch", m.Name, "wave", w.Index, "outcome", out[i].Outcome)
@@ -199,30 +217,49 @@ func runWave(ctx context.Context, req DeployRequest, w rollout.Wave) []SwitchRes
 	return out
 }
 
-// HealthCommands are the show commands a deployment gate compares.
-func HealthCommands() []string {
-	var out []string
-	for _, p := range nxos.Probes() {
-		switch p.Dimension {
-		case device.DimNVEPeers, device.DimBGP, device.DimOSPF, device.DimVPC:
-			out = append(out, p.Command)
+var adjacencyDimensions = []evidence.Dimension{device.DimNVEPeers, device.DimBGP, device.DimOSPF, device.DimVPC}
+
+// health requires a complete answer for each protocol enabled on this switch.
+func health(ctx context.Context, sw Switch, cfg *device.Config) (rollout.Health, error) {
+	if cfg == nil {
+		var err error
+		cfg, err = sw.Read(ctx)
+		if err != nil {
+			return rollout.Health{}, err
+		}
+		if cfg == nil {
+			return rollout.Health{}, errors.New("health: no configuration")
 		}
 	}
-	return out
-}
-
-func health(ctx context.Context, sw Switch) (rollout.Health, error) {
-	outs, err := sw.Run(ctx, HealthCommands())
+	probes := nxos.EffectiveProbes(cfg, adjacencyDimensions)[1:]
+	var commands []string
+	for _, p := range probes {
+		commands = append(commands, p.Command)
+	}
+	s := device.Switch{Config: cfg}
+	if len(probes) == 0 {
+		return rollout.HealthOf(s.State), nil
+	}
+	outs, err := sw.Run(ctx, commands)
 	if err != nil {
 		return rollout.Health{}, err
 	}
-	s := nxos.Assemble(ctx, device.Identity{}, outs)
+	for _, p := range probes {
+		body, ok := outs[p.Command]
+		if !ok {
+			return rollout.Health{}, fmt.Errorf("health: missing %s", p.Dimension)
+		}
+		nxos.Observe(ctx, &s, p.Dimension, body)
+		if !s.Coverage.Status(p.Dimension).Complete() {
+			return rollout.Health{}, fmt.Errorf("health: %s is %s", p.Dimension, s.Coverage.Status(p.Dimension))
+		}
+	}
 	return rollout.HealthOf(s.State), nil
 }
 
 // CheckpointName names the checkpoint taken before a bundle is applied.
 func CheckpointName(bundle string, at time.Time) string {
-	return "fabric-" + bundle + "-" + at.UTC().Format("20060102T150405")
+	return "fabric-" + bundle[:min(12, len(bundle))] + "-" + at.UTC().Format("20060102T150405")
 }
 
 func deploySwitch(ctx context.Context, req DeployRequest, it *Item) (res SwitchResult) {
@@ -234,22 +271,28 @@ func deploySwitch(ctx context.Context, req DeployRequest, it *Item) (res SwitchR
 		return res
 	}
 	sw := req.Dial(addr)
-	before, err := health(ctx, sw)
+	before, err := health(ctx, sw, nil)
 	if err != nil {
 		res.Outcome, res.Detail = OutcomeFailed, "pre-change health: "+code(err)
 		return res
 	}
 	res.Before = &before
-	name := CheckpointName(req.Bundle.ID, req.Now())
+	name := CheckpointName(cmp.Or(req.Attempt, req.Bundle.ID), req.Now())
 	cfg, err := sw.Checkpoint(ctx, name)
 	if err != nil {
 		res.Outcome, res.Detail = OutcomeFailed, "checkpoint: "+code(err)
 		return res
 	}
-	res.Checkpoint = name
-	if _, err := it.Plan.Precheck(cfg); err != nil {
-		res.Outcome, res.Detail = OutcomeDrifted, err.Error()
+	if cfg == nil || !evidence.Digest(cfg.Fingerprint).Valid() || cfg.Fingerprint != string(it.Plan.Baseline()) {
+		res.Outcome, res.Detail = OutcomeDrifted, "configuration differs from the reviewed baseline"
 		return res
+	}
+	res.Checkpoint, res.CheckpointFingerprint = name, cfg.Fingerprint
+	if req.Checkpointed != nil {
+		if err := req.Checkpointed(ctx, CheckpointReceipt{SwitchResult: res, Config: cfg}); err != nil {
+			res.Outcome, res.Detail = OutcomeFailed, "checkpoint record: "+code(err)
+			return res
+		}
 	}
 	rec, outcome := execute(ctx, req, it, sw)
 	res.Record, res.Outcome = &rec, outcome
@@ -257,19 +300,23 @@ func deploySwitch(ctx context.Context, req DeployRequest, it *Item) (res SwitchR
 		res.Detail = string(rec.Failure)
 		return res
 	}
-	after, err := health(ctx, sw)
+	after, err := health(ctx, sw, nil)
 	if err != nil {
 		res.Outcome, res.Detail = OutcomeDegraded, "post-change health: "+code(err)
 		return res
 	}
 	res.After = &after
-	if lost := rollout.Gate(before, after); len(lost) > 0 {
+	lost := rollout.Gate(before, after)
+	if req.Bundle.RestoreHealth != nil {
+		lost = append(lost, rollout.Gate(*req.Bundle.RestoreHealth, after)...)
+	}
+	if len(lost) > 0 {
 		res.Outcome, res.Lost = OutcomeDegraded, lost
 		return res
 	}
-	if req.Save {
+	if req.Bundle.Save && rec.Status == apply.StatusVerified {
 		if err := sw.Save(ctx); err != nil {
-			res.Detail = "save: " + code(err)
+			res.Outcome, res.Detail = OutcomeSaveFailed, "save: "+code(err)
 			return res
 		}
 		res.Saved = true
@@ -279,25 +326,44 @@ func deploySwitch(ctx context.Context, req DeployRequest, it *Item) (res SwitchR
 
 // execute runs the plan through netops apply in one session: precheck,
 // journaled writes and readback verification. A failed logout after a
-// verified change leaves the outcome uncertain (apply.Settle).
+// verified change is recorded before the result is returned.
 func execute(ctx context.Context, req DeployRequest, it *Item, sw Switch) (apply.Record, Outcome) {
 	var rec apply.Record
+	j := req.Journal.Execution(it.Plan.Meta().ID, it.Plan.Target().ID)
 	opErr, closeErr := sw.Apply(ctx, func(ctx context.Context, s apply.Session[*device.Config]) error {
+		if restore, ok := it.Plan.Change().(nxos.CheckpointRestore); ok {
+			native, ok := s.(interface {
+				Rollback(ctx context.Context, name string) error
+			})
+			if !ok {
+				return failure.New(failure.CodeUnsupported, "native checkpoint rollback")
+			}
+			s = restoreSession{Session: s, restore: restore, rollback: native.Rollback}
+		}
 		var err error
 		rec, err = apply.Run(ctx, apply.Request[*device.Config]{
 			Plan:    it.Plan,
 			Session: s,
-			Journal: req.Journal.Execution(it.Plan.Meta().ID, it.Plan.Target().ID),
-			Now:     req.Now,
+			Journal: j, Mode: apply.ModeExecute,
+			Now: req.Now,
 		})
 		return err
 	})
 	if rec.Status == "" {
 		// The session never opened: nothing was journaled or sent.
-		rec.Status, rec.Failure = apply.StatusFailed, failure.Primary(opErr)
+		digest, _ := it.Plan.Digest()
+		rec = apply.Record{Schema: apply.SchemaVersion, Identity: apply.Identity{Device: it.Plan.Target(), PlanID: it.Plan.Meta().ID, PlanDigest: digest, Baseline: it.Plan.Baseline()},
+			Mode: apply.ModeExecute, Status: apply.StatusFailed, Failure: failure.Primary(opErr), Started: req.Now(), Finished: req.Now(), Unconfirmed: true}
 	}
-	rec, _ = apply.Settle(rec, closeErr)
+	rec, finalErr := apply.Finalize(ctx, j, rec, closeErr)
 	switch {
+	case rec.Unconfirmed || finalErr != nil && rec.Sent():
+		return rec, OutcomeUncertain
+	case opErr != nil || finalErr != nil:
+		if rec.Status == apply.StatusUncertain {
+			return rec, OutcomeUncertain
+		}
+		return rec, OutcomeFailed
 	case rec.Status.Success():
 		return rec, OutcomeVerified
 	case rec.Status == apply.StatusUncertain:
@@ -307,39 +373,19 @@ func execute(ctx context.Context, req DeployRequest, it *Item, sw Switch) (apply
 	}
 }
 
-// ErrRollback reports a rollback whose result could not be confirmed.
-var ErrRollback = errors.New("workflow: rollback not confirmed")
-
-// RollbackResult is a rollback and the health it left.
-type RollbackResult struct {
-	Fingerprint string         `json:"fingerprint"`
-	Before      rollout.Health `json:"health_before"`
-	After       rollout.Health `json:"health_after"`
-	// Lost lists what the rollback itself lost; Recovered what it brought
-	// back compared with before.
-	Lost      []string `json:"lost,omitempty"`
-	Recovered []string `json:"recovered,omitempty"`
+// restoreSession submits the reviewed operation through the driver's atomic rollback dialogue.
+type restoreSession struct {
+	apply.Session[*device.Config]
+	restore  nxos.CheckpointRestore
+	rollback func(context.Context, string) error
 }
 
-// Rollback restores a checkpoint on one switch and re-checks health
-// around it, so the operator sees whether service came back.
-func Rollback(ctx context.Context, sw Switch, checkpoint string) (RollbackResult, error) {
-	var res RollbackResult
-	before, err := health(ctx, sw)
-	if err != nil {
-		return res, fmt.Errorf("%w: health before: %w", ErrRollback, err)
+func (s restoreSession) Write(ctx context.Context, cmd change.Command) error {
+	script, err := s.restore.Render(nil)
+	if err != nil || cmd != script.Commands[0] {
+		return ErrTampered
 	}
-	cfg, err := sw.Rollback(ctx, checkpoint)
-	if err != nil {
-		return res, fmt.Errorf("%w: %w", ErrRollback, err)
-	}
-	after, err := health(ctx, sw)
-	if err != nil {
-		return res, fmt.Errorf("%w: health after: %w", ErrRollback, err)
-	}
-	res.Fingerprint, res.Before, res.After = cfg.Fingerprint, before, after
-	res.Lost, res.Recovered = rollout.Gate(before, after), rollout.Gate(after, before)
-	return res, nil
+	return s.rollback(ctx, s.restore.Name)
 }
 
 // code is the stable failure code of err for reports.

@@ -1,6 +1,6 @@
 # fabric
 
-多区域 Cisco Nexus VXLAN EVPN Fabric 控制器：采集与检查 fabric，按声明式意图与基线规划配置，分批次安全下发，并支持一键原子回滚。取代 go-vxlan（见 [ADR 0001](docs/adr/0001-replace-go-vxlan.md)）。
+多区域 Cisco Nexus VXLAN EVPN Fabric 控制器：采集与检查 fabric，按声明式意图与基线规划配置，分批次安全下发，并支持按已审计划原子回滚。取代 go-vxlan（见 [ADR 0001](docs/adr/0001-replace-go-vxlan.md)）。
 
 ## 能做什么
 
@@ -15,9 +15,9 @@
 | 检查 | `fabric check` | 42 条规则：VNI 配置链、运行状态、vPC/VTEP、安全、跨 VTEP 一致性、意图/基线偏差、相对上次采集的退化 |
 | 存量纳管 | `fabric adopt` | 从现网反推意图草稿，分歧列为冲突，不猜测 |
 | 基线 | `fabric baseline derive` | 按现网多数值生成黄金配置草稿（默认 → 角色 → 区域 → 区域内角色） |
-| 规划 | `fabric plan` | 意图（+基线）→ 每台交换机有序操作 → 模拟收敛 + 安全检查 → NX-OS 命令与回滚脚本 → 分批 |
-| 下发 | `fabric deploy` | 默认预览；`--apply --confirm <计划ID>` 才写入。checkpoint → 逐行写入 → 回读验证 → 健康门限；任一失败停止后续批次 |
-| 回滚 | `fabric rollback` | `rollback running-config checkpoint <名> atomic` |
+| 规划 | `fabric change plan` | 意图（+基线）→ 每台交换机有序操作 → 模拟收敛 + 安全检查 → NX-OS 命令与回滚脚本 → 分批 |
+| 下发 | `fabric change apply PLAN_ID --confirm PLAN_ID` | 先持久化 checkpoint 回执，再逐行写入并回读。健康检查或启动配置保存失败会停止后续批次。 |
+| 回滚 | `fabric change plan rollback EXECUTION_ID --switch IP` | `rollback running-config checkpoint <名> atomic` |
 | 互斥与授权 | `--authz`、`--lease-ttl` | 下发与回滚前取跨工具设备租约（与 wireless、firemon 共享）；可选按角色和站点授权，见 `examples/authz.yml` |
 
 所有视图先给结论再给明细，末尾给出下一步命令。`check` 支持 `--switch`、`--severity` 过滤；`status` 列出每台交换机的主要问题。交换机名、区域名与级别支持 Tab 补全（`fabric completion zsh|bash|fish`），补全读取 `--intent` 或 `fabric.yml` 中的意图。
@@ -37,7 +37,7 @@ fabric port assign --intent intent.yaml --snapshot snap/ --vpc LEF01 --member LE
                    --profile server-trunk --description DB-01
 ```
 
-每条命令：校验（意图 + 现网）→ 自动分配 → 更新意图（保留 .bak）→ 只为这次变更生成计划（不夹带存量偏差）→ `fabric deploy` 分批下发。
+每条命令：校验（意图 + 现网）→ 自动分配 → 更新意图（保留 .bak）→ 只为这次变更生成计划（不夹带存量偏差）→ `fabric change apply` 分批下发。
 
 ## 保障与治理
 
@@ -46,9 +46,9 @@ fabric status   --snapshot snap/ --intent intent.yaml           # 全网健康�
 fabric locate   10.1.44.23 --snapshot snap/ --intent intent.yaml # 终端在哪台交换机哪个口
 fabric topology --snapshot snap/ --intent intent.yaml           # 布线审计 + leaf×spine 矩阵
 fabric capacity --snapshot snap/ --intent intent.yaml           # 资源池与单机规模
-fabric plan ... --ticket CHG-123 --reason "新增 DB 网段" --window 22:00-06:00
-fabric deploy --plan DIR --apply --confirm ID [--ack-risk] [--emergency --emergency-reason ...]
-fabric report deploy --journal executions/<批次> --format markdown  # 变更复盘
+fabric change plan ... --ticket CHG-123 --reason "新增 DB 网段" --window 22:00-06:00
+fabric change apply ID --confirm ID [--ack-risk] [--emergency --emergency-reason ...]
+fabric change show EXECUTION_ID --format markdown  # 变更复盘
 ```
 
 计划自动标注影响（VLAN、租户、端口、vPC、underlay、受影响在线终端）与变更等级（标准/常规/重大）；重大变更逐台下发并需 `--ack-risk`；过期、窗口外、缺工单的计划在连接设备前即被拒绝。
@@ -62,14 +62,19 @@ fabric adopt  --snapshot snapshots/<批次> -o intent.yaml        # 审阅冲突
 fabric baseline derive --snapshot snapshots/<批次> --intent intent.yaml -o baseline.yaml
 fabric check   --snapshot snapshots/<批次> --intent intent.yaml --baseline baseline.yaml
 # 在 intent.yaml 中新增网络后：
-fabric plan    --snapshot snapshots/<批次> --intent intent.yaml -o plans
-fabric deploy  --plan plans/<计划目录>                          # 预览
-fabric deploy  --plan plans/<计划目录> --apply --confirm <计划ID>
+fabric change plan --snapshot SNAPSHOT_ID --intent intent.yaml --save
+fabric change show PLAN_ID
+fabric change apply PLAN_ID --confirm PLAN_ID
+fabric change verify EXECUTION_ID
+fabric change plan rollback EXECUTION_ID --switch 198.51.100.11
+fabric change apply ROLLBACK_PLAN_ID --confirm ROLLBACK_PLAN_ID
 ```
 
 常用文件写进 `~/.gatework/fabric.yml` 后可省略对应参数：`intent`、`baseline`、`policy`、`snapshot`、`known_hosts` 是同名参数的默认值，采集快照、计划与执行记录默认写到 `~/.local/share/gatework/fabric/{snapshots,plans,executions}`；凭据放在同目录的 `.env`（0600）。用 `--settings FILE` 指定工具运行设置。省略时按 `$FABRIC_CONFIG` → `./fabric.yml` → `~/.gatework/fabric.yml` 查找，示例见 [examples/fabric.yml](examples/fabric.yml)。
 
-用 `fabric snapshot import --backup-dir DIR` 将 NX-OS 配置备份导入独立快照。有 `plan.json` 时仅检查清单所选且有备份的文件，按清单中的管理 IP 写入；没有清单时，文件名以管理 IP 结尾（如 `leaf-192.0.2.1.txt`），支持 `.txt`、`.cfg` 与 `.conf`。导入仅记录运行配置；同一地址出现两份匹配配置时整批失败。命令在 `--output`（默认取设置项 `snapshots`）下创建新目录，将路径写到标准输出，可直接传给 `fabric status --snapshot`。
+在设置中同时填写 `environment` 和 `snapshot`，日常查询和 `--offline` 就使用该环境里的固定快照。用 `--live` 临时改为实时查询。备份核查单独读取 `backup_snapshot`。
+
+用 `fabric cache import DIR --environment lab` 导入 NX-OS 备份或运行回显。`fabric snapshot list --environment lab` 列出固定快照 ID，`fabric snapshot show ID --environment lab` 显示成员与摘要。
 
 将备份快照目录配置为 `backup_snapshot` 后，运行 `fabric backup` 即可检查备份；`--json`、`--region` 等选项与 `fabric check` 相同。
 
@@ -77,7 +82,7 @@ fabric deploy  --plan plans/<计划目录> --apply --confirm <计划ID>
 
 ## 退出码
 
-`0` 成功；`1` 证据不完整（部分规则未运行或采集失败）；`2` 错误；`3` 存在发现、意图草稿未通过校验或下发未全部完成；`130` 中断。
+`0` 成功；`1` 证据不完整（部分规则未运行或采集失败）；`2` 错误；`3` 存在发现或意图草稿未通过校验；`4` 变更执行结论待复核；`130` 中断。
 
 ## 开发
 
@@ -89,6 +94,8 @@ FABRIC_CORPUS=/path/to/snapshots make corpus # 在私有快照语料上跑闭环
 ```
 
 ## 工具运行设置
+
+设备选择、缓存与快照、输出格式和退出码遵循[网络运维 CLI 契约](https://github.com/gatework/netops/blob/v0.18.0/docs/cli-contract.md)。
 
 `fabric settings show --json` 显示配置路径及来源。`fabric settings validate FILE` 校验设置文件的字段与类型。
 

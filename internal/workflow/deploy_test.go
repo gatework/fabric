@@ -2,13 +2,18 @@ package workflow_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/store/journal"
 
 	"github.com/gatework/netops/apply"
 	"github.com/gatework/netops/change"
@@ -66,15 +71,20 @@ func bundle(tb testing.TB) *workflow.Bundle {
 // fakeSwitch simulates a device: writes are recorded and, once "end" is
 // sent, the planned operations take effect on its configuration.
 type fakeSwitch struct {
-	mu       sync.Mutex
-	cfg      *device.Config
-	ops      []plan.Op
-	written  []string
-	failAt   int
-	drift    bool
-	losePeer bool
-	changed  bool
-	checkpts []string
+	mu                sync.Mutex
+	cfg               *device.Config
+	ops               []plan.Op
+	written           []string
+	failAt            int
+	drift             bool
+	losePeer          bool
+	changed           bool
+	checkpts          []string
+	checkpoints       map[string]*device.Config
+	health            map[string]string
+	saveErr, closeErr error
+	saves             int
+	restores          []string
 }
 
 func (f *fakeSwitch) Run(_ context.Context, cmds []string) (map[string]string, error) {
@@ -82,6 +92,9 @@ func (f *fakeSwitch) Run(_ context.Context, cmds []string) (map[string]string, e
 	defer f.mu.Unlock()
 	out := map[string]string{}
 	for _, c := range cmds {
+		if body, ok := f.health[c]; ok {
+			out[c] = body
+		}
 		if c == "show nve peers" {
 			out[c] = f.state()
 		}
@@ -93,14 +106,28 @@ func (f *fakeSwitch) Checkpoint(_ context.Context, name string) (*device.Config,
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.checkpts = append(f.checkpts, name)
+	if f.checkpoints == nil {
+		f.checkpoints = map[string]*device.Config{}
+	}
+	f.checkpoints[name] = f.cfg.Clone()
 	return f.current(), nil
 }
 
-func (f *fakeSwitch) Rollback(context.Context, string) (*device.Config, error) { return f.cfg, nil }
-func (f *fakeSwitch) Save(context.Context) error                               { return nil }
+func (f *fakeSwitch) Rollback(_ context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.restores = append(f.restores, name)
+	original := f.checkpoints[name]
+	if original == nil {
+		return errLink
+	}
+	f.cfg = original.Clone()
+	return nil
+}
+func (f *fakeSwitch) Save(context.Context) error { f.saves++; return f.saveErr }
 
 func (f *fakeSwitch) Apply(ctx context.Context, run func(context.Context, apply.Session[*device.Config]) error) (error, error) {
-	return run(ctx, f), nil
+	return run(ctx, f), f.closeErr
 }
 
 func (f *fakeSwitch) Read(context.Context) (*device.Config, error) {
@@ -154,7 +181,9 @@ func switches(tb testing.TB, b *workflow.Bundle) map[netip.Addr]*fakeSwitch {
 		if err != nil {
 			tb.Fatal(err)
 		}
-		out[sw.Mgmt] = &fakeSwitch{cfg: sw.Config, ops: it.Ops}
+		out[sw.Mgmt] = &fakeSwitch{cfg: sw.Config, ops: it.Ops, health: map[string]string{
+			"show bgp l2vpn evpn summary": read(tb, "../../vendors/nxos/testdata/bgp.txt"), "show ip ospf neighbors": read(tb, "../../vendors/nxos/testdata/ospf.txt"), "show vpc brief": read(tb, "../../vendors/nxos/testdata/vpc.txt"),
+		}}
 	}
 	return out
 }
@@ -217,7 +246,7 @@ func TestDeployVerifiesEveryWave(t *testing.T) {
 		t.Fatalf("report = %+v", rep)
 	}
 	for _, f := range fakes {
-		if len(f.checkpts) != 1 || !strings.HasPrefix(f.checkpts[0], "fabric-"+b.ID) {
+		if len(f.checkpts) != 1 || !strings.HasPrefix(f.checkpts[0], "fabric-"+b.ID[:12]) {
 			t.Errorf("checkpoints = %v", f.checkpts)
 		}
 		if f.written[0] != "configure terminal" {
@@ -278,7 +307,7 @@ func TestBundleRoundTripAndTamper(t *testing.T) {
 	t.Parallel()
 	b := bundle(t)
 	dir := writeBundle(t, b)
-	back, err := workflow.ReadBundle(dir)
+	back, err := workflow.ReadBundle(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +319,7 @@ func TestBundleRoundTripAndTamper(t *testing.T) {
 	if err := os.WriteFile(path, []byte(strings.Replace(body, "\"vlan 300\"", "\"vlan 301\"", 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := workflow.ReadBundle(dir); !errors.Is(err, workflow.ErrTampered) {
+	if _, err := workflow.ReadBundle(t.Context(), dir); !errors.Is(err, workflow.ErrTampered) {
 		t.Fatalf("tampered bundle: %v", err)
 	}
 }
@@ -310,4 +339,190 @@ func (f *fakeSwitch) current() *device.Config {
 		c.Fingerprint = "drifted"
 	}
 	return c
+}
+
+func TestPlanRejectsChangedScheduleAndSavePolicy(t *testing.T) {
+	t.Parallel()
+	for _, edit := range []string{"skip", "duplicate", "role", "region", "peer", "save"} {
+		t.Run(edit, func(t *testing.T) {
+			t.Parallel()
+			b := bundle(t)
+			ctx := t.Context()
+			st, err := store.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := workflow.WriteBundle(ctx, st, b); err != nil {
+				t.Fatal(err)
+			}
+			var m map[string]json.RawMessage
+			if err := st.ReadJSON(ctx, "manifest.json", 0, &m); err != nil {
+				t.Fatal(err)
+			}
+			w := b.Waves
+			switch edit {
+			case "skip":
+				w = w[1:]
+			case "duplicate":
+				w = append(w, w[0])
+			case "role":
+				w[0].Switches[0].Role = fabric.RoleSpine
+			case "region":
+				w[0].Switches[0].Region = "another"
+			case "peer":
+				w[0].Switches[0].VPCPeer = "other"
+			case "save":
+				m["save"] = json.RawMessage("true")
+			}
+			m["waves"], err = json.Marshal(w)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.WriteJSON(ctx, "manifest.json", m); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := workflow.ReadBundle(ctx, st.Root()); !errors.Is(err, workflow.ErrTampered) {
+				t.Fatalf("modified manifest accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestReviewedCheckpointAndExecution(t *testing.T) {
+	t.Parallel()
+	for _, fault := range []string{"none", "close", "save", "health", "missing health", "lost checkpoint receipt"} {
+		t.Run(fault, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			b, err := workflow.Plan(workflow.PlanRequest{Fleet: fleet(t), Strategy: rollout.Strategy{NoCanary: true}, Save: true, Now: time.Unix(0, 0)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fakes := switches(t, b)
+			dial := func(addr netip.Addr) workflow.Switch { return fakes[addr] }
+			first, _ := b.Item(b.Waves[0].Switches[0].Name)
+			addr := first.Plan.Target().Mgmt
+			sw := fakes[addr]
+			switch fault {
+			case "close":
+				sw.closeErr = errLink
+			case "save":
+				sw.saveErr = errLink
+			case "health":
+				sw.losePeer = true
+			case "missing health":
+				delete(sw.health, "show bgp l2vpn evpn summary")
+			}
+			root := t.TempDir()
+			st, err := store.Open(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := func(b *workflow.Bundle) (workflow.DeployReport, *journal.Attempt) {
+				t.Helper()
+				a, err := journal.StartAttempt(ctx, root, b.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := workflow.Deploy(ctx, workflow.DeployRequest{Bundle: b, Attempt: a.ID, Dial: dial, Journal: a, Gate: governance.GateOptions{AckRisk: true},
+					Checkpointed: func(ctx context.Context, cp workflow.CheckpointReceipt) error {
+						if fault == "lost checkpoint receipt" {
+							return errLink
+						}
+						_, err := st.WriteJSON(ctx, workflow.CheckpointPath(a.ID, cp.Mgmt), cp)
+						return err
+					}})
+				return r, a
+			}
+			rep, a := run(b)
+			if len(rep.Results) != len(b.Items) {
+				t.Fatalf("outcomes %+v", rep)
+			}
+			r := rep.Results[0]
+			if fault == "missing health" || fault == "lost checkpoint receipt" {
+				if r.Outcome != workflow.OutcomeFailed || len(sw.written) != 0 || rep.Results[1].Outcome != workflow.OutcomeSkipped {
+					t.Fatalf("unsafe precheck %+v", rep)
+				}
+				return
+			}
+			rec, err := a.Record(ctx, first.Plan.Meta().ID, first.Plan.Target().ID)
+			if err != nil || rec.Mode != apply.ModeExecute {
+				t.Fatal(rec, err)
+			}
+			if fault != "none" {
+				want := map[string]workflow.Outcome{"save": workflow.OutcomeSaveFailed, "health": workflow.OutcomeDegraded, "close": workflow.OutcomeUncertain}[fault]
+				if r.Outcome != want || rep.Results[1].Outcome != workflow.OutcomeSkipped || fault == "close" && (rec.Status != apply.StatusUncertain || rec.Stage != apply.StageClose) {
+					t.Fatal(r, rep.Results[1], rec)
+				}
+			}
+			// A killed process leaves checkpoint and command receipts for show.
+			partial, err := workflow.ReadReport(ctx, root, a, b)
+			if err != nil || !partial.Interrupted || partial.Results[0].Record == nil {
+				t.Fatal(partial, err)
+			}
+			if _, err := st.WriteJSON(ctx, workflow.ReportPath(a.ID), rep); err != nil {
+				t.Fatal(err)
+			}
+			at, err := journal.OpenAttempt(ctx, root, a.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := workflow.ReadReport(ctx, root, at, b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writes, checks, saves := len(sw.written), len(sw.checkpts), sw.saves
+			proofs, ok := workflow.Verify(ctx, root, b, got, at, dial)
+			if ok != (fault == "none") || len(sw.written) != writes || len(sw.checkpts) != checks || sw.saves != saves {
+				t.Fatalf("read-only verification: %v %+v", ok, proofs)
+			}
+			if fault != "none" {
+				return
+			}
+			rollback, err := workflow.PlanRestore(ctx, root, at, b, addr, sw, false, governance.Record{}, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rollback.ID == b.ID || len(sw.restores) != 0 || !strings.Contains(rollback.Items[0].Review, r.Checkpoint) {
+				t.Fatal("restore plan binding")
+			}
+			dir, err := store.Open(filepath.Join(root, "plans", rollback.ID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := workflow.WriteBundle(ctx, dir, rollback); err != nil {
+				t.Fatal(err)
+			}
+			rollback, err = workflow.ReadBundle(ctx, dir.Root())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := workflow.CheckRestore(ctx, root, at, b, rollback.Items[0], rollback.RestoreHealth); err != nil {
+				t.Fatalf("reviewed checkpoint: %v", err)
+			}
+			if err := workflow.CheckRestore(ctx, root, at, b, rollback.Items[0], nil); !errors.Is(err, workflow.ErrTampered) {
+				t.Fatalf("removed checkpoint health: %v", err)
+			}
+			sw.drift = true
+			drift, _ := run(rollback)
+			if drift.Results[0].Outcome != workflow.OutcomeDrifted || len(sw.restores) != 0 {
+				t.Fatal(drift)
+			}
+			sw.drift = false
+			recovered, ra := run(rollback)
+			if !recovered.OK() || len(sw.restores) != 1 || sw.cfg.Fingerprint != r.CheckpointFingerprint || ra.ID == a.ID {
+				t.Fatal(recovered, sw.restores)
+			}
+			if _, ok := workflow.Verify(ctx, root, rollback, recovered, ra, dial); !ok {
+				t.Fatal("checkpoint verification failed")
+			}
+			// Restoring an unrelated configuration must not pass native readback proof.
+			sw.cfg = sw.checkpoints[recovered.Results[0].Checkpoint].Clone()
+			sw.checkpoints[r.Checkpoint] = sw.cfg.Clone()
+			bad, _ := run(rollback)
+			if bad.Results[0].Outcome != workflow.OutcomeUncertain {
+				t.Fatal(bad)
+			}
+		})
+	}
 }

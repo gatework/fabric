@@ -24,9 +24,9 @@ import (
 	"github.com/gatework/fabric/vendors/nxos"
 )
 
-func newCache(e env) *cobra.Command {
+func newCache(e env, group cachecmd.Factory) *cobra.Command {
 	env := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
-	parent := cachecmd.Command(func(cmd *cobra.Command) (cachecmd.Scope, error) {
+	parent := group(func(cmd *cobra.Command) (cachecmd.Scope, error) {
 		name, _ := cmd.Flags().GetString("environment")
 		explicit := ""
 		if cmd.Flags().Changed("environment") {
@@ -155,4 +155,32 @@ func nxosTargets(inv *device.Inventory, sel device.Selector) []device.Device {
 		}
 	}
 	return targets
+}
+
+func resolveSnapshots(ctx context.Context, cmd *cobra.Command, env nboot.Env, configured string) error {
+	name, _ := cmd.Flags().GetString("environment")
+	for _, key := range []string{"snapshot", "previous", "from"} {
+		f := cmd.Flags().Lookup(key)
+		if f == nil || f.Value.String() == "" || key == "from" && cmd.Name() != "diff" {
+			continue
+		}
+		if live, _ := cmd.Flags().GetBool("live"); live {
+			if f.Changed {
+				return fmt.Errorf("%w: --live 与固定快照冲突", ncli.ErrUsage)
+			}
+			continue
+		}
+		set, err := cachecmd.Pinned(ctx, env, name, configured, f.Value.String())
+		if err != nil {
+			return err
+		}
+		path := set.RuntimeDir()
+		if set.Manifest.Kind == "configuration" {
+			path = set.ConfigDir()
+		}
+		if err := f.Value.Set(path); err != nil {
+			return err
+		}
+	}
+	return nil
 }

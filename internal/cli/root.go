@@ -7,7 +7,7 @@ import (
 	"io"
 	"os"
 
-	xterm "golang.org/x/term"
+	"github.com/gatework/netops/cli/cachecmd"
 
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/settings"
@@ -49,7 +49,6 @@ type env struct {
 	stderr      io.Writer
 	lookup      func(string) (string, bool)
 	credentials func(context.Context) (bootstrap.Credentials, error)
-	tty         bool
 	// environ and home locate fabric.yml and the data directory; empty in
 	// tests, where flags carry everything.
 	environ map[string]string
@@ -58,9 +57,8 @@ type env struct {
 
 // Run executes the command line and returns the process exit code.
 func Run(ctx context.Context, args []string) int {
-	tty := xterm.IsTerminal(int(os.Stdin.Fd()))
 	home, _ := os.UserHomeDir()
-	return run(ctx, args, env{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr, lookup: os.LookupEnv, tty: tty,
+	return run(ctx, args, env{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr, lookup: os.LookupEnv,
 		environ: nbootstrap.Environ(os.Environ()), home: home})
 }
 
@@ -93,10 +91,11 @@ func run(ctx context.Context, args []string, e env) int {
 		}
 		path = cfg.Path
 		applyDefaults(root, cfg)
-		return nil
+		return resolveSnapshots(ctx, cmd, nbootstrap.Env{App: "fabric", Home: e.home, Environ: e.environ}, cfg.Network)
 	}
 	ncli.Configure(root)
 	root.SetArgs(args)
+	root.SetIn(e.stdin)
 	root.SetOut(e.stdout)
 	root.SetErr(e.stderr)
 	err := root.ExecuteContext(ctx)
@@ -106,6 +105,10 @@ func run(ctx context.Context, args []string, e env) int {
 	if ctx.Err() != nil {
 		_, _ = fmt.Fprintln(e.stderr, "已中断")
 		return ExitSignal
+	}
+	if errors.Is(err, ncli.ErrNoData) {
+		_, _ = fmt.Fprintln(e.stderr, term.SingleLine(err.Error()))
+		return ExitIncomplete
 	}
 	if xe, ok := errors.AsType[*exitError](err); ok {
 		if xe.msg != "" {
@@ -125,20 +128,22 @@ func newRoot(e env) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
+	root.Example = "  fabric status --environment lab --offline\n  fabric cache import ./vxlan --environment lab"
 	root.Version = ncli.Version()
-	root.Flags().Bool("version", false, "显示版本")
+	root.PersistentFlags().String("environment", "", "设备清单与缓存所属环境")
 	root.SetVersionTemplate("fabric {{.Version}}\n")
 	root.PersistentFlags().Bool("json", false, "输出 JSON")
 	root.PersistentFlags().String("settings", "", "工具运行设置 YAML 文件")
 	root.PersistentFlags().Bool("no-settings", false, "跳过自动发现的设置与凭据文件")
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
-	root.AddCommand(settings.Command(nbootstrap.Env{App: "fabric", Environ: e.environ, Home: e.home}, settings.Schema[bootstrap.Config]))
+	root.AddCommand(settings.Command(nbootstrap.Env{App: "fabric", Environ: e.environ, Home: e.home}, settings.WithSnapshotIDs(settings.Schema[bootstrap.Config], "snapshot", "backup_snapshot")))
 	root.AddCommand(
-		newParse(e), newCollect(e), newCache(e), newSnapshot(e), newCheck(e), newBackup(e), newBaseline(e),
-		newAdopt(e), newPlan(e), newDeploy(e), newRollback(e),
+		newParse(e), newCollect(e), newCache(e, cachecmd.Command), newCache(e, cachecmd.Snapshots), newCheck(e), newBackup(e), newBaseline(e),
+		newAdopt(e), newChange(e),
 		newNetwork(e), newTenant(e), newSwitch(e), newPort(e),
-		newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e), newReport(e),
+		newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e),
 	)
+	(ncli.Groups{Inspect: []string{"check", "backup", "baseline", "diff", "capacity", "impact", "parse"}, Change: []string{"adopt"}}).Apply(root)
 	setDefaultArgs(root)
 	return root
 }

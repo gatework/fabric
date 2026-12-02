@@ -32,7 +32,7 @@ func TestLoadConfig(t *testing.T) {
 		{"intent relative to the file", c.Intent, filepath.Join(dir, "fabric", "intent.yaml")},
 		{"baseline from home", c.Baseline, filepath.Join(home, "b.yaml")},
 		{"snapshot", c.Snapshot, "/snap"},
-		{"backup snapshot", c.BackupSnapshot, filepath.Join(dir, "fabric", "backups")},
+		{"backup snapshot", c.BackupSnapshot, "fabric/backups"},
 		{"snapshots default", c.Snapshots, filepath.Join(data, "snapshots")},
 		{"plans default", c.Plans, filepath.Join(data, "plans")},
 		{"journal default", c.Journal, filepath.Join(data, "executions")},

@@ -24,9 +24,9 @@ type Config struct {
 	Intent     string `yaml:"intent,omitempty"`      // --intent
 	Baseline   string `yaml:"baseline,omitempty"`    // --baseline
 	Policy     string `yaml:"policy,omitempty"`      // --policy
-	Snapshot   string `yaml:"snapshot,omitempty"`    // --snapshot: the snapshot directory to read
+	Snapshot   string `yaml:"snapshot,omitempty"`    // --snapshot: immutable snapshot ID in the selected environment
 	KnownHosts string `yaml:"known_hosts,omitempty"` // --known-hosts
-	// BackupSnapshot is the snapshot directory used by fabric backup.
+	// BackupSnapshot is the independent snapshot ID used by fabric backup.
 	BackupSnapshot string `yaml:"backup_snapshot,omitempty"`
 
 	// Output roots; each defaults to a directory under
@@ -55,7 +55,7 @@ func LoadSettings(ctx context.Context, environ map[string]string, home, settings
 	if c.Path != "" {
 		base = filepath.Dir(c.Path)
 	}
-	for _, p := range []*string{&c.Intent, &c.Baseline, &c.Policy, &c.Snapshot, &c.KnownHosts, &c.BackupSnapshot, &c.Snapshots, &c.Plans, &c.Journal} {
+	for _, p := range []*string{&c.Intent, &c.Baseline, &c.Policy, &c.KnownHosts, &c.Snapshots, &c.Plans, &c.Journal} {
 		*p = nbootstrap.ResolvePath(*p, base, home)
 	}
 	if data := e.DataDir(); data != "" {
@@ -74,11 +74,10 @@ func (c Config) Defaults() (shared map[string]string, byCommand map[string]map[s
 		"environment": c.Network, "intent": c.Intent, "baseline": c.Baseline, "policy": c.Policy, "snapshot": c.Snapshot, "known-hosts": c.KnownHosts,
 	}
 	byCommand = map[string]map[string]string{
-		"fabric backup":          {"snapshot": c.BackupSnapshot},
-		"fabric snapshot import": {"output": c.Snapshots},
-		"fabric collect":         {"output": c.Snapshots},
-		"fabric plan":            {"output": c.Plans},
-		"fabric deploy":          {"journal": c.Journal},
+		"fabric backup": {"snapshot": c.BackupSnapshot},
+
+		"fabric collect": {"output": c.Snapshots},
+		"fabric change":  {"journal": c.Journal, "plans": c.Plans},
 	}
 	return shared, byCommand
 }

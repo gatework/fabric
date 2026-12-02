@@ -283,7 +283,7 @@ func diagnose(c *LinkCheck) *Diagnosis {
 			d.Cause, d.Hint = "端口 up 但 CDP 未发现对端", "检查端口是否关闭了 CDP（no cdp enable），或对端不是意图中的设备"
 		}
 	case LayerConfig:
-		d.Cause, d.Hint = "两端配置不一致："+p.Evidence, "用 fabric plan 生成修正计划，经 fabric deploy 下发"
+		d.Cause, d.Hint = "两端配置不一致："+p.Evidence, "用 fabric change plan 生成修正计划，审阅后用 fabric change apply 执行"
 	case LayerRouting:
 		d.Hint = "检查两端 OSPF 网络类型、认证、MTU 与区域是否一致；fabric switch show 查看该交换机的邻接"
 	}

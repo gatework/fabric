@@ -33,17 +33,17 @@ func TestApplyDefaults(t *testing.T) {
 		{"check", "intent", "/i.yaml"},
 		{"check", "snapshot", "/snap"},
 		{"backup", "snapshot", "/backups"},
-		{"plan", "output", "/plans"},
-		{"deploy", "journal", "/journal"},
+		{"change", "plans", "/plans"},
+		{"change", "journal", "/journal"},
 		{"collect", "output", "/snaps"},
-		{"import", "output", "-"},
+		{"adopt", "output", "-"},
 	}
 	for _, tt := range tests {
 		c, _, err := root.Find([]string{tt.cmd})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := c.Flags().Lookup(tt.flag).Value.String(); got != tt.want {
+		if got := c.Flag(tt.flag).Value.String(); got != tt.want {
 			t.Errorf("%s --%s = %q, want %q", tt.cmd, tt.flag, got, tt.want)
 		}
 	}
@@ -69,11 +69,12 @@ func TestBackupSnapshotConfigAndFlag(t *testing.T) {
 	e := testEnv(&out, &errb)
 	e.environ = map[string]string{"FABRIC_CONFIG": config}
 	for _, explicit := range []bool{false, true} {
-		configured := snapshot
+		ref := importCaptureFixture(t, &e, snapshot)
+		configured := ref
 		args := []string{"backup", "--json"}
 		if explicit {
 			configured = filepath.Join(t.TempDir(), "missing-backup")
-			args = append(args, "--snapshot", snapshot)
+			args = append(args, "--snapshot", ref)
 		}
 		body := fmt.Sprintf("snapshot: /unused\nbackup_snapshot: %q\n", configured)
 		if err := os.WriteFile(config, []byte(body), 0o600); err != nil {
@@ -84,6 +85,26 @@ func TestBackupSnapshotConfigAndFlag(t *testing.T) {
 		code := run(t.Context(), args, e)
 		if code == ExitError || !strings.Contains(out.String(), "DC1-LEF01") || errb.Len() != 0 {
 			t.Errorf("explicit flag %v: code %d, stdout %.200q, stderr %q", explicit, code, out.String(), errb.String())
+		}
+	}
+}
+
+func TestCapacityUsesConfiguredSnapshotInEnvironment(t *testing.T) {
+	t.Parallel()
+	var out, errb bytes.Buffer
+	e := testEnv(&out, &errb)
+	id := importCaptureFixture(t, &e, snapshotDir(t))
+	delete(e.environ, "GATEWORK_ENVIRONMENT")
+	settings := filepath.Join(t.TempDir(), "fabric.yml")
+	if err := os.WriteFile(settings, []byte("environment: fixture\nsnapshot: "+id+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{}, {"--environment", "fixture"}, {"--snapshot", id}} {
+		out.Reset()
+		errb.Reset()
+		code := run(t.Context(), append([]string{"capacity", "--settings", settings, "--offline", "--json"}, args...), e)
+		if code != ExitOK || !strings.Contains(out.String(), "DC1-LEF01") {
+			t.Fatalf("configured snapshot with %v: exit %d, stderr %q", args, code, errb.String())
 		}
 	}
 }
@@ -104,7 +125,7 @@ func TestEnvironmentQueryUsesSelectedDimensionsAndSource(t *testing.T) {
 		}
 	}
 	settings := filepath.Join(e.home, "fabric.yml")
-	write(settings, "environment: lab\nsnapshot: missing\n")
+	write(settings, "environment: lab\n")
 	write(filepath.Join(dir, "lab.yml"), "inventory: devices.yml\nenv_file: missing-credentials\nconfig_ttl: 1h\nruntime_ttl: 1h\n")
 	write(filepath.Join(dir, "devices.yml"), "devices: [{id: leaf, mgmt: 127.0.0.1, platform: cisco_nxos}]\n")
 	d := nd.Device{ID: "leaf", Mgmt: netip.MustParseAddr("127.0.0.1"), Platform: "cisco_nxos"}
@@ -158,9 +179,10 @@ func TestEnvironmentQueryUsesSelectedDimensionsAndSource(t *testing.T) {
 	if code := invoke("capacity", "--offline"); code != ExitError {
 		t.Fatalf("environment variable precedence: %d", code)
 	}
-	if code := invoke("capacity", "--snapshot", snapshotDir(t), "--json"); code != ExitOK {
+	if code := invoke("capacity", "--snapshot", importCaptureFixture(t, &e, snapshotDir(t)), "--json"); code != ExitOK {
 		t.Fatalf("explicit snapshot: %d", code)
 	}
+	e.environ["GATEWORK_ENVIRONMENT"] = "lab"
 	for _, args := range [][]string{
 		{"capacity", "--environment", "lab", "--snapshot", "unused"},
 		{"topology", "--live", "--offline"},

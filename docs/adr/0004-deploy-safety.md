@@ -4,11 +4,11 @@ Status: accepted (2026-11-18)
 
 ## Decision
 
-- Deploy is a preview unless `--apply` is given, and executing requires naming the plan identifier (`--confirm` or typed on a terminal).
+- Review the complete digest with `change show`. Execution through `change apply` requires the digest by flag or terminal confirmation.
 - Per switch: record health (NVE peers, EVPN sessions, OSPF adjacencies, vPC peer); read the configuration and take an NX-OS checkpoint in one session; refuse if the fingerprint or any planned object changed; execute with go-netops `apply.Run` (journaled, one command at a time, never retried); verify the readback (satisfied and nothing else changed); compare health again.
 - Waves: one canary leaf (outside any vPC pair when possible), then leaves per region with vPC peers in different waves, then borders and spines one at a time.
-- Any switch that is drifted, failed, uncertain or degraded stops every later wave. Nothing is rolled back automatically; the report names the checkpoint and the exact `fabric rollback` command (`rollback running-config checkpoint <name> atomic`).
-- `copy running-config startup-config` runs only with `--save`, after verification.
+- A drifted, failed, uncertain, degraded or unsaved switch stops later waves. An operator can issue a separate `change plan rollback EXECUTION_ID --switch IP` for the recorded native checkpoint. It has its own digest and reads back the pre-checkpoint fingerprint and adjacencies.
+- Planning with `--save` binds startup persistence into the digest. Saving follows configuration and health verification.
 
 ## Consequences
 

@@ -2,18 +2,19 @@ package workflow
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 
+	"github.com/gatework/fabric/device"
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/store"
 
-	"github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/governance"
 	"github.com/gatework/fabric/plan"
+	"github.com/gatework/fabric/rollout"
 	"github.com/gatework/fabric/vendors/nxos"
 )
 
@@ -31,6 +32,9 @@ type manifest struct {
 // WriteBundle publishes the bundle into the store directory: the
 // manifest, one netops plan envelope per switch, and review scripts.
 func WriteBundle(ctx context.Context, st *store.Store, b *Bundle) error {
+	if err := b.validate(); err != nil {
+		return err
+	}
 	m := manifest{Bundle: *b, Files: map[string]string{}}
 	for _, it := range b.Items {
 		name := safe(it.Member.Name)
@@ -46,11 +50,8 @@ func WriteBundle(ctx context.Context, st *store.Store, b *Bundle) error {
 		if _, err := st.Write(ctx, "scripts/"+name+".cfg", []byte(it.Review)); err != nil {
 			return fmt.Errorf("workflow: %w", err)
 		}
-		var rollback strings.Builder
-		for _, c := range it.Plan.Script().Rollback {
-			rollback.WriteString(c.Display() + "\n")
-		}
-		if _, err := st.Write(ctx, "scripts/"+name+".rollback.txt", []byte(rollback.String())); err != nil {
+
+		if _, err := st.Write(ctx, "scripts/"+name+".rollback.txt", []byte(inverseText(it))); err != nil {
 			return fmt.Errorf("workflow: %w", err)
 		}
 	}
@@ -58,6 +59,14 @@ func WriteBundle(ctx context.Context, st *store.Store, b *Bundle) error {
 		return fmt.Errorf("workflow: %w", err)
 	}
 	return nil
+}
+
+func inverseText(it *Item) string {
+	var b strings.Builder
+	for _, c := range it.Plan.Script().Rollback {
+		b.WriteString(c.Display() + "\n")
+	}
+	return b.String()
 }
 
 func safe(name string) string {
@@ -71,52 +80,119 @@ func safe(name string) string {
 
 // ReadBundle loads a plan directory. Every plan envelope is verified by netops
 // and the bundle identifier recomputed; any edit is rejected.
-func ReadBundle(dir string) (*Bundle, error) {
-	body, err := os.ReadFile(filepath.Join(dir, manifestName))
+func ReadBundle(ctx context.Context, dir string) (*Bundle, error) {
+	st, err := store.OpenExisting(dir)
 	if err != nil {
 		return nil, fmt.Errorf("workflow: %w", err)
 	}
 	var m manifest
-	if err := json.Unmarshal(body, &m); err != nil {
+	if err := st.ReadJSON(ctx, manifestName, 0, &m); err != nil {
 		return nil, fmt.Errorf("workflow: manifest: %w", err)
 	}
 	b := m.Bundle
-	codec, err := plan.Codec(nxos.Renderer{})
+	codec, err := change.NewCodec(plan.Fingerprint, plan.Decoder(nxos.Renderer{}), change.DecodeAs[*device.Config, nxos.CheckpointRestore](nxos.KindRestore))
 	if err != nil {
 		return nil, fmt.Errorf("workflow: %w", err)
 	}
+	if len(m.Files) != len(b.Items) {
+		return nil, ErrTampered
+	}
 	for _, it := range b.Items {
-		rel, ok := m.Files[it.Member.Name]
-		if !ok || strings.Contains(rel, "..") {
-			return nil, fmt.Errorf("%w: %s has no plan file", ErrTampered, it.Member.Name)
+		if it == nil {
+			return nil, ErrTampered
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
-		if err != nil {
-			return nil, fmt.Errorf("workflow: %w", err)
+		rel := m.Files[it.Member.Name]
+		if rel != "plans/"+safe(it.Member.Name)+".json" || !filepath.IsLocal(rel) {
+			return nil, ErrTampered
 		}
-		p, err := codec.Decode(raw)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %s: %w", ErrTampered, it.Member.Name, err)
+		if err := readItem(ctx, st, it, rel, codec); err != nil {
+			return nil, err
 		}
-		if p.Target().Name != it.Member.Name || p.Target().Mgmt.String() != it.Mgmt {
-			return nil, fmt.Errorf("%w: %s plan targets another switch", ErrTampered, it.Member.Name)
-		}
-		it.Plan = p
-		it.Ops = changesetOps(p)
 	}
-	id, err := bundleID(&b)
-	if err != nil {
+	if err := b.validate(); err != nil {
 		return nil, err
-	}
-	if id != b.ID {
-		return nil, fmt.Errorf("%w: id %s, contents %s", ErrTampered, b.ID, id)
 	}
 	return &b, nil
 }
 
-func changesetOps(p *change.Plan[*device.Config]) []plan.Op {
-	if cs, ok := p.Change().(*plan.Changeset); ok {
-		return cs.Ops()
+func readItem(ctx context.Context, st *store.Store, it *Item, rel string, codec *change.Codec[*device.Config]) error {
+	raw, err := st.Read(ctx, rel, 0)
+	if err != nil {
+		return fmt.Errorf("workflow: %w", err)
+	}
+	p, err := codec.Decode(raw)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", ErrTampered, it.Member.Name, err)
+	}
+	if p.Target().Name != it.Member.Name || p.Target().Mgmt.String() != it.Mgmt {
+		return fmt.Errorf("%w: %s plan targets another switch", ErrTampered, it.Member.Name)
+	}
+	if p.Inverted() {
+		return ErrTampered
+	}
+	script, err := p.Change().Render(nil)
+	if err != nil || !reflect.DeepEqual(script, p.Script()) {
+		return fmt.Errorf("%w: reviewed commands differ", ErrTampered)
+	}
+	it.Plan = p
+	if cs, ok := plan.ChangesetOf(p); ok {
+		it.Ops = cs.Ops()
+		it.Review, err = nxos.RenderConfig(it.Ops)
+		if err != nil {
+			return err
+		}
+	} else {
+		it.Review = script.Commands[0].Display()
+	}
+
+	for suffix, want := range map[string]string{".cfg": it.Review, ".rollback.txt": inverseText(it)} {
+		got, err := st.Read(ctx, "scripts/"+safe(it.Member.Name)+suffix, 0)
+		if err != nil {
+			return err
+		}
+		if string(got) != want {
+			return fmt.Errorf("%w: %s review script differs", ErrTampered, it.Member.Name)
+		}
+	}
+	return nil
+}
+
+func (b *Bundle) validate() error {
+	if len(b.Items) == 0 {
+		return fmt.Errorf("%w: plan has no switches", ErrTampered)
+	}
+	members := make([]rollout.Member, 0, len(b.Items))
+	names, addresses := map[string]bool{}, map[string]bool{}
+	for _, it := range b.Items {
+		if it == nil || it.Plan == nil || names[safe(it.Member.Name)] || addresses[it.Mgmt] ||
+			it.Member.Name != it.Plan.Target().Name || it.Mgmt != it.Plan.Target().Mgmt.String() || it.Plan.Target().ID != it.Mgmt || it.Plan.Target().Platform != nxos.Platform {
+			return fmt.Errorf("%w: invalid or repeated switch", ErrTampered)
+		}
+		if _, restore := it.Plan.Change().(nxos.CheckpointRestore); restore != (b.RestoreHealth != nil) || restore && len(b.Items) != 1 {
+			return fmt.Errorf("%w: checkpoint restores require a single switch", ErrTampered)
+		}
+		names[safe(it.Member.Name)], addresses[it.Mgmt] = true, true
+		members = append(members, it.Member)
+	}
+	count := 0
+	for _, w := range b.Waves {
+		count += len(w.Switches)
+	}
+	if count != len(members) || b.Strategy.WaveSize < 0 || b.Risk.Class == governance.ClassMajor && (b.Strategy.NoCanary || b.Strategy.WaveSize != 1) {
+		return fmt.Errorf("%w: incomplete or unsafe schedule", ErrTampered)
+	}
+	if !reflect.DeepEqual(b.Waves, rollout.Schedule(members, b.Strategy)) {
+		return fmt.Errorf("%w: schedule differs from the reviewed topology", ErrTampered)
+	}
+	if err := rollout.Validate(b.Waves); err != nil {
+		return fmt.Errorf("%w: %w", ErrTampered, err)
+	}
+	id, err := bundleID(b)
+	if err != nil {
+		return err
+	}
+	if id != b.ID {
+		return fmt.Errorf("%w: bundle digest mismatch", ErrTampered)
 	}
 	return nil
 }

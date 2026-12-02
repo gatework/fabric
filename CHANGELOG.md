@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.11.0（2026-12-02）
+
+- 查询默认读取设置中的固定快照，`--offline` 可在当前缓存为空时重放相同结果与观测时间。备份核查独立使用 `backup_snapshot`。
+- 通过环境和固定快照 ID 复核 VXLAN 运行证据。变更与回滚方案统一使用 `change plan/show/apply/verify`，确认时提供完整摘要。
+
 ## v0.10.2（2026-12-02）
 
 - 更新 NetOps v0.17.0 与 Net Connector v0.16.2。配置驱动的 NX-OS 状态查询和运行配置复用同一套读取契约。

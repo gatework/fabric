@@ -10,12 +10,14 @@ import (
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/governance"
 	"github.com/gatework/fabric/provision"
+	"github.com/gatework/netops/evidence"
 )
 
 // ProvisionRequest applies one operator request to the intent.
 type ProvisionRequest struct {
-	Intent  *fabric.Intent
-	Request provision.Request
+	Snapshot evidence.Digest
+	Intent   *fabric.Intent
+	Request  provision.Request
 	// Fleet, when given, is checked for collisions and planned.
 	Fleet *Fleet
 	Now   time.Time
@@ -63,7 +65,7 @@ func Provision(req ProvisionRequest) (*Provisioned, error) {
 		return out, nil
 	}
 	out.Bundle, err = Plan(PlanRequest{
-		Fleet: fleet, Switches: observed, Reset: res.Reset, Networks: res.RemovedNetworks,
+		Fleet: fleet, Snapshot: req.Snapshot, Switches: observed, Reset: res.Reset, Networks: res.RemovedNetworks,
 		Removed: res.RemovedNeighbors, Now: req.Now, Before: req.Intent, Change: req.Change,
 	})
 	return out, err

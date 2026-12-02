@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/gatework/netops/assess"
 	nboot "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/change"
 	ncli "github.com/gatework/netops/cli"
 	nd "github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
@@ -213,7 +215,7 @@ type fleetFlags struct {
 }
 
 func (f *fleetFlags) bind(c *cobra.Command, needIntent bool) {
-	c.Flags().StringVar(&f.snapshot, "snapshot", "", "快照目录（每台交换机一个子目录）")
+	c.Flags().StringVar(&f.snapshot, "snapshot", "", "设备环境中的快照 ID")
 	c.Flags().StringVar(&f.intent, "intent", "", "意图文件")
 	c.Flags().IntVar(&f.bits, "subnet-bits", 24, "无意图时按管理地址前缀长度划分区域")
 	_ = c.MarkFlagRequired("snapshot")
@@ -249,15 +251,12 @@ func (f *fleetReadFlags) bindRead(cmd *cobra.Command, needIntent bool) {
 	delete(cmd.Flags().Lookup("snapshot").Annotations, cobra.BashCompOneRequiredFlag)
 	f.read.Bind(cmd)
 	cmd.MarkFlagsMutuallyExclusive("snapshot", "live")
-	cmd.MarkFlagsMutuallyExclusive("snapshot", "environment")
 }
 
 // query renders partial results with their original acquisition failure.
 func (f *fleetReadFlags) query(e env, dims []evidence.Dimension, render func(*cobra.Command, []string, *workflow.Fleet) error) func(*cobra.Command, []string) error {
 	return func(cmd *cobra.Command, args []string) error {
-		fixed := cmd.Flags().Lookup("environment") == nil || cmd.Flags().Changed("snapshot") ||
-			f.snapshot != "" && !f.read.Live && f.read.Environment == ""
-		if fixed {
+		if f.snapshot != "" && !f.read.Live {
 			fleet, err := f.load(cmd, dims)
 			if err != nil {
 				return err
@@ -424,9 +423,8 @@ func newAdopt(e env) *cobra.Command {
 	var ff fleetFlags
 	var output string
 	c := &cobra.Command{
-		Use:     "adopt",
-		Aliases: []string{"import"},
-		Short:   "从现网反推意图草稿（存量 fabric 纳管）",
+		Use:   "adopt",
+		Short: "从现网反推意图草稿（存量 fabric 纳管）",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ff.intent = ""
 			fleet, err := ff.load(cmd, workflow.ConfigOnly())
@@ -459,15 +457,15 @@ func newAdopt(e env) *cobra.Command {
 	return c
 }
 
-func newPlan(e env) *cobra.Command {
+func newPlan(e env, plans *string) *cobra.Command {
 	var ff fleetFlags
-	var basePath, region, output string
+	var basePath, region string
 	var switches []string
-	var prune bool
+	var prune, save bool
 	var strategy rollout.Strategy
 	var rf recordFlags
 	c := &cobra.Command{
-		Use:   "plan",
+		Use: "plan", Args: cobra.NoArgs,
 		Short: "按意图（与基线）生成经过闭环验证的分批变更计划",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			fleet, err := ff.load(cmd, workflow.ImpactDimensions())
@@ -484,8 +482,8 @@ func newPlan(e env) *cobra.Command {
 				return err
 			}
 			b, err := workflow.Plan(workflow.PlanRequest{
-				Fleet: fleet, Baseline: base, Region: region, Switches: switches,
-				Prune: prune, Strategy: strategy, Now: now, Change: rec,
+				Fleet: fleet, Snapshot: snapshotDigest(ff.snapshot), Baseline: base, Region: region, Switches: switches,
+				Prune: prune, Save: save, Strategy: strategy, Now: now, Change: rec,
 			})
 			if err != nil {
 				return err
@@ -500,7 +498,7 @@ func newPlan(e env) *cobra.Command {
 				}
 				return nil
 			}
-			st, err := store.NewBatch(output, time.Now())
+			st, err := store.Open(filepath.Join(*plans, b.ID))
 			if err != nil {
 				return err
 			}
@@ -508,9 +506,9 @@ func newPlan(e env) *cobra.Command {
 				return err
 			}
 			if machine {
-				return writeJSON(cmd, map[string]any{"plan": b, "path": st.Root()})
+				return writeJSON(cmd, map[string]any{"plan": reviewBundle(b), "path": st.Root()})
 			}
-			_, _ = fmt.Fprintf(e.stdout, "\n计划 %s 已写入 %s\n下发：fabric deploy --plan %s --apply --confirm %s\n", b.ID, st.Root(), st.Root(), b.ID)
+			_, _ = fmt.Fprintf(e.stdout, "\n计划 %s 已写入 %s\n下发：fabric change apply %s --confirm %s\n", b.ID, st.Root(), b.ID, b.ID)
 			return nil
 		},
 	}
@@ -518,18 +516,42 @@ func newPlan(e env) *cobra.Command {
 	c.Flags().StringVar(&basePath, "baseline", "", "基线文件（同时纠正基线偏差）")
 	c.Flags().StringVar(&region, "region", "", "只规划一个区域")
 	c.Flags().StringSliceVar(&switches, "switch", nil, "只规划这些交换机，可重复")
+	c.Flags().BoolVar(&save, "save", false, "验证成功后保存启动配置")
 	c.Flags().BoolVar(&prune, "prune", false, "删除意图中未声明的 fabric 对象（VNI 映射、L3VNI VRF、anycast SVI 等）")
 	c.Flags().IntVar(&strategy.WaveSize, "wave-size", 4, "每批 leaf 数量上限")
 	c.Flags().BoolVar(&strategy.NoCanary, "no-canary", false, "不单独先变更一台金丝雀 leaf")
-	c.Flags().StringVarP(&output, "output", "o", "plans", "计划根目录")
 	rf.bind(c)
 	return c
+}
+
+// snapshotDigest extracts the verified set ID from its resolved runtime or configuration directory.
+func snapshotDigest(dir string) evidence.Digest {
+	id := evidence.Digest(filepath.Base(filepath.Dir(dir)))
+	if id.Valid() {
+		return id
+	}
+	return ""
+}
+
+// reviewBundle includes the vendor commands, inverses and dependencies for JSON review.
+func reviewBundle(b *workflow.Bundle) any {
+	type reviewed struct {
+		*workflow.Bundle
+		Steps []change.Envelope `json:"steps"`
+	}
+	r := reviewed{Bundle: b}
+	for _, it := range b.Items {
+		e, _ := it.Plan.Envelope()
+		r.Steps = append(r.Steps, e)
+	}
+	return r
 }
 
 func printBundle(e env, b *workflow.Bundle) {
 	w := e.stdout
 	_, _ = fmt.Fprintf(w, "规划结果：%d 台需要变更，%d 台已符合，%d 台拒绝\n", len(b.Items), b.Unchanged, len(b.Refused))
 	if len(b.Items) > 0 {
+		_, _ = fmt.Fprintf(w, "计划 %s，保存启动配置 %t\n", b.ID, b.Save)
 		printGovernance(e, b)
 	}
 	for _, r := range b.Refused {

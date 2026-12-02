@@ -1,9 +1,6 @@
 package cli
 
 import (
-	"context"
-	"time"
-
 	"github.com/gatework/netops/authz"
 	ndevice "github.com/gatework/netops/device"
 	"github.com/gatework/netops/lease"
@@ -42,13 +39,4 @@ func (g *guard) authorize(perm authz.Permission) func(ndevice.Device) error {
 
 func (g *guard) holder(purpose string) lease.Holder {
 	return lease.Holder{Tool: "fabric", Actor: g.actor, Purpose: purpose}
-}
-
-// hold leases one device for an operation and returns its release.
-func (g *guard) hold(ctx context.Context, d ndevice.Device, purpose string) (func(), error) {
-	set, err := g.leases.Acquire(ctx, []string{lease.Key(d)}, g.holder(purpose), time.Hour)
-	if err != nil {
-		return nil, err
-	}
-	return func() { _ = g.leases.Release(context.WithoutCancel(ctx), set) }, nil
 }

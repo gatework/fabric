@@ -83,7 +83,8 @@ fabric status     health per switch and region: control-plane ratios, findings, 
 fabric locate     MAC/IP → attaching switch and port (vPC aware), remote VTEPs, anomalies
 fabric topology   intent links vs CDP and both ends' config; leaf × spine matrix
 fabric capacity   pools and per-switch scale (VLAN, ports, MAC, NVE peers, bundles)
-fabric report deploy   post-implementation review of an execution
+fabric change show EXECUTION_ID   recorded results, checkpoint receipts and health by wave
+fabric change verify EXECUTION_ID   read-only configuration and adjacency verification
 ```
 
 Plans carry impact (VLANs, tenants, ports, vPCs, underlay, endpoints disturbed), a change record and a risk class; deploy passes the change gate first (ADR 0010). Performance method and numbers: ADR 0011.

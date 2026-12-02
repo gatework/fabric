@@ -88,25 +88,21 @@ func (c *Client) Checkpoint(ctx context.Context, name string) (*device.Config, e
 	return cfg, err
 }
 
-// Rollback restores the checkpoint atomically and reads the configuration
-// after it.
-func (c *Client) Rollback(ctx context.Context, name string) (*device.Config, error) {
+// Save copies the running configuration to startup; the driver requires
+// the switch's "Copy complete".
+func (c *Client) Save(ctx context.Context) error {
+	return c.with(ctx, func(ctx context.Context, s *connector.Session) error { return s.Save(ctx) })
+}
+
+// Read returns a driver-verified running configuration in a read-only session.
+func (c *Client) Read(ctx context.Context) (*device.Config, error) {
 	var cfg *device.Config
 	err := c.with(ctx, func(ctx context.Context, s *connector.Session) error {
-		if err := s.Rollback(ctx, name); err != nil {
-			return err
-		}
 		var err error
 		cfg, err = readConfig(ctx, s)
 		return err
 	})
 	return cfg, err
-}
-
-// Save copies the running configuration to startup; the driver requires
-// the switch's "Copy complete".
-func (c *Client) Save(ctx context.Context) error {
-	return c.with(ctx, func(ctx context.Context, s *connector.Session) error { return s.Save(ctx) })
 }
 
 // Apply lends one session to netops apply.Run. It returns the operation
@@ -130,6 +126,8 @@ var _ apply.Session[*device.Config] = session{}
 
 func (a session) Read(ctx context.Context) (*device.Config, error) { return readConfig(ctx, a.s) }
 
+func (a session) Rollback(ctx context.Context, name string) error { return a.s.Rollback(ctx, name) }
+
 func (a session) Write(ctx context.Context, cmd change.Command) error { return a.s.Write(ctx, cmd) }
 
 func collect(ctx context.Context, s *connector.Session, commands []string) (map[string]string, error) {
@@ -146,11 +144,11 @@ func readCommands(ctx context.Context, s *connector.Session, commands []string) 
 }
 
 func readConfig(ctx context.Context, s *connector.Session) (*device.Config, error) {
-	out, err := collect(ctx, s, []string{nxos.RunningConfig})
+	text, _, err := s.ConfigCapture(ctx)
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := nxos.ParseConfig(ctx, out[nxos.RunningConfig])
+	cfg, err := nxos.ParseConfig(ctx, text)
 	if err != nil {
 		return nil, fmt.Errorf("netconnector: %w", err)
 	}

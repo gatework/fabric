@@ -82,5 +82,5 @@ func Clean(raw, command, prompt string) string { return nxos.Clean(raw, command,
 
 // ReadCapture reads selected raw receipts from a fixed Fabric or Connector export.
 func ReadCapture(ctx context.Context, dir string, keep func(string) bool) (capture.Capture, error) {
-	return shared.ReadLegacyDir(ctx, dir, keep)
+	return shared.ReadDirSome(ctx, dir, keep)
 }

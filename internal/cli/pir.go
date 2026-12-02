@@ -1,51 +1,13 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
 
-	"github.com/spf13/cobra"
+	"strings"
 
 	"github.com/gatework/fabric/internal/workflow"
 	"github.com/gatework/fabric/rollout"
 )
-
-func newReport(e env) *cobra.Command {
-	c := &cobra.Command{Use: "report", Short: "报告"}
-	var journal, format string
-	deploy := &cobra.Command{
-		Use:   "deploy",
-		Short: "变更复盘（PIR）：结果、健康前后对比、耗时、回滚指引",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			if format != "text" && format != "markdown" && format != "json" {
-				return exit(ExitError, "--format 支持 text、markdown 或 json")
-			}
-			body, err := os.ReadFile(filepath.Join(journal, "deploy.json"))
-			if err != nil {
-				return err
-			}
-			var rep workflow.DeployReport
-			if err := json.Unmarshal(body, &rep); err != nil {
-				return exit(ExitError, "执行记录无法解析：%v", err)
-			}
-			if jsonRequested(cmd) {
-				return writeJSON(cmd, rep)
-			}
-			md := format == "markdown"
-			_, err = e.stdout.Write([]byte(renderPIR(rep, md)))
-			return err
-		},
-	}
-	deploy.Flags().StringVar(&journal, "journal", "", "执行记录目录（fabric deploy 输出的目录）")
-	deploy.Flags().StringVar(&format, "format", "text", "text、markdown 或 json")
-	_ = deploy.MarkFlagRequired("journal")
-	c.AddCommand(deploy)
-	return c
-}
 
 func healthDelta(before, after *rollout.Health) string {
 	if before == nil || after == nil {
@@ -83,9 +45,11 @@ func renderPIR(rep workflow.DeployReport, md bool) string {
 	for _, r := range rep.Results {
 		counts[r.Outcome]++
 	}
-	line("结果：已验证 %d，失败 %d，不确定 %d，健康退化 %d，配置已变化 %d，跳过 %d", counts[workflow.OutcomeVerified], counts[workflow.OutcomeFailed],
-		counts[workflow.OutcomeUncertain], counts[workflow.OutcomeDegraded], counts[workflow.OutcomeDrifted], counts[workflow.OutcomeSkipped])
-	if !rep.Decision.Allowed {
+	line("结果：已验证 %d，失败 %d，不确定 %d，健康退化 %d，配置已变化 %d，跳过 %d，保存失败 %d", counts[workflow.OutcomeVerified], counts[workflow.OutcomeFailed],
+		counts[workflow.OutcomeUncertain], counts[workflow.OutcomeDegraded], counts[workflow.OutcomeDrifted], counts[workflow.OutcomeSkipped], counts[workflow.OutcomeSaveFailed])
+	if rep.Interrupted {
+		line("执行中断，显示已持久化的回执")
+	} else if !rep.Decision.Allowed {
 		line("变更闸门拒绝：%s", strings.Join(rep.Decision.Refusals, "；"))
 	}
 	for _, x := range rep.Decision.Bypassed {
@@ -114,7 +78,7 @@ func renderPIR(rep workflow.DeployReport, md bool) string {
 			line("第 %d 批 %-16s %-10s %-8s %s %s", r.Wave, r.Switch, outcomeText(r.Outcome), dur, healthDelta(r.Before, r.After), note)
 		}
 		if r.Checkpoint != "" && r.Outcome != workflow.OutcomeVerified && r.Outcome != workflow.OutcomeSkipped {
-			rollbacks = append(rollbacks, fmt.Sprintf("fabric rollback --switch %s --checkpoint %s", r.Mgmt, r.Checkpoint))
+			rollbacks = append(rollbacks, fmt.Sprintf("fabric change plan rollback %s --switch %s", rep.Attempt, r.Mgmt))
 		}
 	}
 	if len(rollbacks) > 0 {

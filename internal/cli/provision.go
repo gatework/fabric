@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -51,7 +52,7 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	if err != nil {
 		return err
 	}
-	preq := workflow.ProvisionRequest{Intent: in, Request: req, Now: now, Change: rec}
+	preq := workflow.ProvisionRequest{Intent: in, Snapshot: snapshotDigest(f.snapshot), Request: req, Now: now, Change: rec}
 	if f.snapshot != "" {
 		if preq.Fleet, err = workflow.LoadSnapshot(cmd.Context(), f.snapshot, in, workflow.LoadOptions{
 			Dimensions: append(workflow.ImpactDimensions(), device.DimInterfaces),
@@ -89,7 +90,7 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 		}
 		return nil
 	}
-	st, err := store.NewBatch(f.output, time.Now())
+	st, err := store.Open(filepath.Join(f.output, out.Bundle.ID))
 	if err != nil {
 		return err
 	}
@@ -99,7 +100,7 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	if machine {
 		return result(st.Root())
 	}
-	_, _ = fmt.Fprintf(e.stdout, "计划 %s 已写入 %s\n下发：fabric deploy --plan %s --apply --confirm %s\n", out.Bundle.ID, st.Root(), st.Root(), out.Bundle.ID)
+	_, _ = fmt.Fprintf(e.stdout, "计划 %s 已写入 %s\n下发：fabric change apply %s --confirm %s\n", out.Bundle.ID, st.Root(), out.Bundle.ID, out.Bundle.ID)
 	return nil
 }
 

@@ -3,13 +3,12 @@ module github.com/gatework/fabric
 go 1.26.0
 
 require (
-	github.com/gatework/expect v0.5.0
-	github.com/gatework/net-connector v0.16.2
-	github.com/gatework/netops v0.17.0
+	github.com/gatework/expect v0.6.0
+	github.com/gatework/net-connector v0.17.0
+	github.com/gatework/netops v0.18.1
 	github.com/google/go-cmp v0.7.0
 	github.com/spf13/cobra v1.10.2
 	go.yaml.in/yaml/v3 v3.0.6
-	golang.org/x/term v0.48.0
 )
 
 require (
@@ -37,5 +36,6 @@ require (
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/term v0.48.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 )
