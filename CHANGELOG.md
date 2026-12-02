@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `fabric change` 通过 `--plan`、`--show REF`、`--apply PLAN_ID --confirm PLAN_ID` 和 `--verify EXECUTION_ID` 选择动作。恢复 checkpoint 时用 `--plan --rollback-from EXECUTION_ID --switch IP` 生成单独的恢复计划。
+- 批量端口分配复用接口、转发表及聚合成员索引。配置样式和目标端口的证据缺失会反映在模板或计划回执中。
+
 ## v0.15.0（2026-12-02）
 
 - 恢复 `port assign --dry-run`。普通端口、聚合与 vPC 分配均可先预览，意图文件和计划目录保持只读。顶层 `assign` 仍默认预览，显式 `--save` 保存本地接线方案。

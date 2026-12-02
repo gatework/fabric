@@ -44,8 +44,12 @@ func TestChangeModesRejectConflictsBeforeIO(t *testing.T) {
 		{"--verify", "attempt", "--emergency"},
 		{"--apply", id, "--confirm", id, "--prune"},
 		{"--show", id, "--snapshot", id},
+		{"--show", "bad-id"},
+		{"--verify", strings.Repeat("A", 32)},
+		{"--apply", id, "--confirm", id, "--lease-ttl", "0s"},
 		{"--apply", id, "--confirm", id, "--rollback-from", "attempt"},
 		{"--plan", "--rollback-from", "attempt"},
+		{"--plan", "--rollback-from", "attempt", "--switch", "192.0.2.1"},
 		{"--rollback-from", "attempt", "--switch", "192.0.2.1"},
 		{"apply", id, "--confirm", id},
 	} {

@@ -105,8 +105,14 @@ func (f *changeOptions) validate(cmd *cobra.Command, args []string) error {
 	if err := f.validateOptions(cmd); err != nil {
 		return err
 	}
+	if f.showID != "" && !evidence.Digest(f.showID).Valid() && !validExecutionID(f.showID) {
+		return fmt.Errorf("%w: --show 需要完整计划摘要或执行 ID", ncli.ErrUsage)
+	}
+	if f.verifyID != "" && !validExecutionID(f.verifyID) {
+		return fmt.Errorf("%w: --verify 需要完整执行 ID", ncli.ErrUsage)
+	}
 	if cmd.Flags().Changed("rollback-from") {
-		if f.rollbackFrom == "" || len(f.switches) != 1 {
+		if !validExecutionID(f.rollbackFrom) || len(f.switches) != 1 {
 			return fmt.Errorf("%w: --rollback-from 需要执行 ID 和一个 --switch 管理地址", ncli.ErrUsage)
 		}
 		addr, err := netip.ParseAddr(f.switches[0])
@@ -119,6 +125,9 @@ func (f *changeOptions) validate(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("%w: 输出格式 %q 不适用于所选操作", ncli.ErrUsage, f.format)
 	}
 	if f.applyID != "" {
+		if f.leaseTTL <= 0 {
+			return fmt.Errorf("%w: --lease-ttl 必须为正时长", ncli.ErrUsage)
+		}
 		if err := ncli.ConfirmDigest(evidence.Digest(f.applyID), f.confirm); err != nil {
 			if errors.Is(err, evidence.ErrInvalid) {
 				return fmt.Errorf("%w: --apply 和 --confirm 需要完整摘要", ncli.ErrUsage)
@@ -127,6 +136,11 @@ func (f *changeOptions) validate(cmd *cobra.Command, args []string) error {
 		}
 	}
 	return nil
+}
+
+// The journal encodes its 16-byte execution IDs as lowercase hexadecimal.
+func validExecutionID(id string) bool {
+	return len(id) == 32 && strings.Trim(id, "0123456789abcdef") == ""
 }
 
 func (f *changeOptions) validateOptions(cmd *cobra.Command) error {
