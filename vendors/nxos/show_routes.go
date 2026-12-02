@@ -33,7 +33,7 @@ func nextHops(fields []string) []string {
 
 func parseL2Routes(st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
-	st.L2Routes = []device.L2Route{}
+	st.L2Routes = make([]device.L2Route, 0, rowCapacity(text))
 	legend := true
 	var tok tokens
 	for line := range parse.Lines(text) {
@@ -65,7 +65,7 @@ func parseL2Routes(st *device.State, text string) *result {
 // the MAC, 7.0(3)I7 puts it after "Seq No". The header decides.
 func parseMACIPs(st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
-	st.MACIPs = []device.MACIPRoute{}
+	st.MACIPs = make([]device.MACIPRoute, 0, rowCapacity(text))
 	legend, ipFirst := true, true
 	var tok tokens
 	for line := range parse.Lines(text) {

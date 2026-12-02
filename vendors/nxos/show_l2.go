@@ -228,14 +228,14 @@ func addMembers(ms []device.PortChannelMember, text string) []device.PortChannel
 
 func parseMACs(st *device.State, text string) *result {
 	r := &result{}
-	st.MACs = make([]device.MACEntry, 0, strings.Count(text, "\n"))
+	st.MACs = make([]device.MACEntry, 0, rowCapacity(text))
 	legend := true
 	var tok tokens
 	for line := range parse.Lines(text) {
 		t := strings.TrimSpace(line.Text)
 		switch {
 		case t == "" || dashes(t):
-		case strings.Join(strings.Fields(t), " ") == "VLAN MAC Address Type age Secure NTFY Ports":
+		case strings.HasPrefix(t, "VLAN") && strings.Join(strings.Fields(t), " ") == "VLAN MAC Address Type age Secure NTFY Ports":
 			r.header, legend = true, false
 		case legend && macLegend(t):
 		default:

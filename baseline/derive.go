@@ -47,8 +47,8 @@ func deriveRegion(switches []*device.Switch) RegionProfile {
 		}
 		var vals []string
 		for _, c := range cfgs {
-			if c.Applicable(s) {
-				vals = append(vals, c.Get(s))
+			if v, ok := c.Lookup(s); ok {
+				vals = append(vals, v)
 			}
 		}
 		// Only positive expectations are derived: a majority that lacks
