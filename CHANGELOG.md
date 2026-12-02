@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.16.0（2026-12-03）
+
 - `fabric change` 通过 `--plan`、`--show REF`、`--apply PLAN_ID --confirm PLAN_ID` 和 `--verify EXECUTION_ID` 选择动作。恢复 checkpoint 时用 `--plan --rollback-from EXECUTION_ID --switch IP` 生成单独的恢复计划。
 - 批量端口分配复用接口、转发表及聚合成员索引。配置样式和目标端口的证据缺失会反映在模板或计划回执中。
 
