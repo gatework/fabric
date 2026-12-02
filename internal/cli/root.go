@@ -75,6 +75,10 @@ func run(ctx context.Context, args []string, e env) int {
 	root := newRoot(e) //nolint:contextcheck // Cobra passes ctx to every command through cmd.Context().
 	// Cobra handles --help before pre-run hooks and validates required flags after them.
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		// The root only displays help. Leave its flags at their declared defaults.
+		if cmd == root {
+			return nil
+		}
 		settings, err := cmd.Flags().GetString("settings")
 		if err != nil {
 			return err

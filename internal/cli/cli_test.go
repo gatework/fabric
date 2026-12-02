@@ -27,6 +27,40 @@ func TestHelpIsChinese(t *testing.T) {
 	}
 }
 
+func TestRootHelpWithConfiguredEnvironment(t *testing.T) {
+	t.Parallel()
+	var out, diag bytes.Buffer
+	e := testEnv(&out, &diag)
+	e.home = t.TempDir()
+	configDir := filepath.Join(e.home, ".gatework")
+	if err := os.Mkdir(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "fabric.yml"), []byte("environment: operator-fabric\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	help := func(args []string) string {
+		t.Helper()
+		out.Reset()
+		diag.Reset()
+		if code := run(t.Context(), args, e); code != ExitOK || diag.Len() != 0 {
+			t.Fatalf("%v: code %d, stderr %q", args, code, diag.String())
+		}
+		return out.String()
+	}
+	want := help([]string{"--help"})
+	if got := help([]string{}); got != want || !strings.Contains(got, "--environment") || strings.Contains(got, "operator-fabric") {
+		t.Error("empty invocation must show the same unconfigured help as --help")
+	}
+	for dir, only := range map[string]string{e.home: ".gatework", configDir: "fabric.yml"} {
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 1 || entries[0].Name() != only {
+			t.Errorf("help changed %s: entries %v, err %v", dir, entries, err)
+		}
+	}
+}
+
 func TestHelpWithInvalidConfig(t *testing.T) {
 	t.Parallel()
 	config := filepath.Join(t.TempDir(), "fabric.yml")
@@ -36,7 +70,7 @@ func TestHelpWithInvalidConfig(t *testing.T) {
 	var out, errb bytes.Buffer
 	e := testEnv(&out, &errb)
 	e.environ = map[string]string{"FABRIC_CONFIG": config}
-	for _, args := range [][]string{{"--help"}, {"backup", "--help"}, {"help", "backup"}} {
+	for _, args := range [][]string{{}, {"--help"}, {"backup", "--help"}, {"help", "backup"}} {
 		out.Reset()
 		errb.Reset()
 		if code := runFixture(t, args, e); code != ExitOK || !strings.Contains(out.String(), "用法：") || errb.Len() != 0 {
