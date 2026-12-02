@@ -47,8 +47,8 @@ func deriveRegion(switches []*device.Switch) RegionProfile {
 		}
 		var vals []string
 		for _, c := range cfgs {
-			if c.Applicable(s) {
-				vals = append(vals, c.Get(s))
+			if v, ok := c.Lookup(s); ok {
+				vals = append(vals, v)
 			}
 		}
 		// Only positive expectations are derived: a majority that lacks
@@ -114,20 +114,39 @@ func majorityFeatures(cfgs []*device.Config) []string {
 // majorityServers keeps servers present on most switches, each with its
 // most common settings.
 func majorityServers[S comparable](cfgs []*device.Config, list func(*device.Config) []S, key func(S) string) []S {
-	byAddr := map[string][]S{}
+	type ballot struct {
+		value     S
+		ambiguous bool
+	}
+	votes := make(map[string][]ballot)
+	perSwitch := make(map[string]ballot)
 	for _, c := range cfgs {
-		for _, s := range list(c) {
-			byAddr[key(s)] = append(byAddr[key(s)], s)
+		clear(perSwitch)
+		for _, server := range list(c) {
+			addr := key(server)
+			prev, ok := perSwitch[addr]
+			perSwitch[addr] = ballot{value: server, ambiguous: ok && (prev.ambiguous || prev.value != server)}
+		}
+		for addr, vote := range perSwitch {
+			votes[addr] = append(votes[addr], vote)
 		}
 	}
 	var out []S
-	for _, addr := range slices.Sorted(maps.Keys(byAddr)) {
-		seen := byAddr[addr]
-		if 2*len(seen) <= len(cfgs) {
+	for _, addr := range slices.Sorted(maps.Keys(votes)) {
+		present := votes[addr]
+		if len(present) <= len(cfgs)/2 {
 			continue
 		}
-		if v, ok := majority(seen); ok {
-			out = append(out, v)
+		counts := make(map[S]int)
+		for _, vote := range present {
+			if vote.ambiguous {
+				continue
+			}
+			counts[vote.value]++
+			if counts[vote.value] > len(present)/2 {
+				out = append(out, vote.value)
+				break
+			}
 		}
 	}
 	return out

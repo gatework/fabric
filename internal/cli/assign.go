@@ -37,7 +37,7 @@ func newAssign(e env) *cobra.Command {
 	f.bindInputs(c)
 	c.Flags().Lookup("intent").Usage = "意图文件；--save 时更新并保留 .bak"
 	c.Flags().StringVar(&f.file, "file", "", "已填写的 YAML 或 Excel 文件")
-	c.Flags().BoolVar(&f.save, "save", false, "保存本地意图和计划；设备下发使用 change apply")
+	c.Flags().BoolVar(&f.save, "save", false, "保存本地意图和计划；设备下发使用 change --apply")
 	c.Flags().StringVar(&f.sw, "switch", "", "普通物理口的交换机")
 	c.Flags().StringVar(&f.port, "port", "", "物理接口名，auto 表示推荐空闲口")
 	c.Flags().StringSliceVar(&f.members, "member", nil, "聚合成员 交换机:端口，可重复或用逗号分隔，端口可填 auto")
@@ -136,7 +136,7 @@ func (f *assignFlags) runAssign(cmd *cobra.Command, e env) error {
 			return exit(ExitIncomplete, "保存分配：%v", err)
 		}
 	}
-	result := assignmentReport{Wiring: out.Result.Wiring, Commands: map[string]string{}, PlanPath: path, Snapshot: string(snapshotDigest(f.snapshot))}
+	result := assignmentReport{Saved: f.save, Wiring: out.Result.Wiring, Commands: map[string]string{}, PlanPath: path, Snapshot: string(snapshotDigest(f.snapshot))}
 	for _, it := range out.Bundle.Items {
 		result.Commands[it.Member.Name] = it.Review
 	}
@@ -150,6 +150,7 @@ func (f *assignFlags) runAssign(cmd *cobra.Command, e env) error {
 }
 
 type assignmentReport struct {
+	Saved    bool                   `json:"saved"`
 	Wiring   []provision.AccessLink `json:"wiring"`
 	Commands map[string]string      `json:"commands"`
 	Snapshot string                 `json:"snapshot"`
@@ -176,12 +177,14 @@ func printAssignment(w io.Writer, result assignmentReport, b *workflow.Bundle, c
 	if result.PlanPath != "" {
 		fmt.Fprintf(&s, "意图已保存，计划 %s\n", result.PlanPath)
 		if len(b.Items) > 0 {
-			fmt.Fprintf(&s, "fabric change apply %s --confirm %s", result.PlanID, result.PlanID)
+			fmt.Fprintf(&s, "fabric change --apply %s --confirm %s", result.PlanID, result.PlanID)
 			if customRoot {
 				fmt.Fprintf(&s, " --plans %s", quotePath(filepath.Dir(result.PlanPath)))
 			}
 			s.WriteByte('\n')
 		}
+	} else if result.Saved {
+		s.WriteString("意图已保存。设备配置已满足申请，无需下发。\n")
 	} else {
 		s.WriteString("预览完成。使用 --save 保存本地分配和计划。\n")
 	}

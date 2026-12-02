@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -113,12 +114,28 @@ func snapshotDir(t *testing.T) string {
 	return root
 }
 
+// snapshotWithMACs adds the forwarding evidence needed for changing existing objects.
+func snapshotWithMACs(t *testing.T) string {
+	t.Helper()
+	root := snapshotDir(t)
+	for _, ip := range []string{"198.51.100.11", "198.51.100.12"} {
+		base := filepath.Join(root, ip, "04-show-mac-address-table")
+		if err := os.WriteFile(base+".output", []byte("VLAN MAC Address Type age Secure NTFY Ports\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(base+".json", []byte(`{"command":"show mac address-table","recorded_at":"2026-01-01T00:00:00Z"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
 func TestPlanAndDryRunDeploy(t *testing.T) {
 	t.Parallel()
-	snap := snapshotDir(t)
+	snap := snapshotWithMACs(t)
 	plans := t.TempDir()
 	var out, errb bytes.Buffer
-	code := runFixture(t, []string{"change", "plan", "<capture>", snap, "--intent", "../../testdata/intent.yaml", "--plans", plans}, testEnv(&out, &errb))
+	code := runFixture(t, []string{"change", "--plan", "<capture>", snap, "--intent", "../../testdata/intent.yaml", "--plans", plans}, testEnv(&out, &errb))
 	if code != ExitOK || !strings.Contains(out.String(), "2 台需要变更") {
 		t.Fatalf("plan code %d\n%s\n%s", code, out.String(), errb.String())
 	}
@@ -127,8 +144,21 @@ func TestPlanAndDryRunDeploy(t *testing.T) {
 		t.Fatalf("plan dirs = %v", dirs)
 	}
 	out.Reset()
-	if code := runFixture(t, []string{"change", "show", filepath.Base(dirs[0]), "--plans", plans}, testEnv(&out, &errb)); code != ExitOK || !strings.Contains(out.String(), "2 台") {
+	if code := runFixture(t, []string{"change", "--show", filepath.Base(dirs[0]), "--plans", plans}, testEnv(&out, &errb)); code != ExitOK || !strings.Contains(out.String(), "2 台") {
 		t.Fatalf("dry run code %d\n%s", code, out.String())
+	}
+	// Showing a saved plan neither resolves an unrelated configured snapshot
+	// nor changes the action-specific JSON schema used by scripts.
+	settings := filepath.Join(t.TempDir(), "fabric.yml")
+	if err := os.WriteFile(settings, []byte("snapshot: invalid-snapshot\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errb.Reset()
+	code = run(t.Context(), []string{"change", "--show", filepath.Base(dirs[0]), "--plans", plans, "--settings", settings, "--json"}, testEnv(&out, &errb))
+	var receipt struct{ Schema string }
+	if code != ExitOK || json.Unmarshal(out.Bytes(), &receipt) != nil || receipt.Schema != "fabric.change.show.v1" {
+		t.Fatalf("show saved plan: exit %d, schema %q, stderr %q", code, receipt.Schema, errb.String())
 	}
 	// The old deployment report is available through the reviewed execution.
 	ledger := t.TempDir()
@@ -137,12 +167,12 @@ func TestPlanAndDryRunDeploy(t *testing.T) {
 		t.Fatal(err)
 	}
 	out.Reset()
-	code = runFixture(t, []string{"change", "show", attempt.ID, "--plans", plans, "--journal", ledger, "--format", "markdown"}, testEnv(&out, &errb))
+	code = runFixture(t, []string{"change", "--show", attempt.ID, "--plans", plans, "--journal", ledger, "--format", "markdown"}, testEnv(&out, &errb))
 	if code != ExitOK || !strings.Contains(out.String(), "# 变更复盘") || !strings.Contains(out.String(), "执行中断") || !strings.Contains(out.String(), "DC1-LEF01") {
 		t.Fatalf("execution report: %d %s %s", code, out.String(), errb.String())
 	}
 	errb.Reset()
-	if code := runFixture(t, []string{"change", "apply", filepath.Base(dirs[0]), "--plans", plans}, testEnv(&out, &errb)); code != ExitError || !strings.Contains(errb.String(), "--confirm") {
+	if code := runFixture(t, []string{"change", "--apply", filepath.Base(dirs[0]), "--plans", plans}, testEnv(&out, &errb)); code != ExitError || !strings.Contains(errb.String(), "--confirm") {
 		t.Fatalf("unconfirmed apply code %d err %s", code, errb.String())
 	}
 }

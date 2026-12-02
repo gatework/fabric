@@ -205,15 +205,19 @@ func Run(r *fabric.Region, switches []*device.Switch) Audit {
 		}
 		for _, n := range sw.State.Neighbors {
 			remote, _ := device.CanonicalInterface(n.RemotePort)
-			adj := Adjacency{Switch: sw.Name, Port: n.LocalPort, Neighbor: NeighborName(n.DeviceID), RemotePort: remote}
-			cdp[portKey{sw.Name, n.LocalPort}] = adj
+			local, _ := device.CanonicalInterface(n.LocalPort)
+			adj := Adjacency{Switch: sw.Name, Port: local, Neighbor: NeighborName(n.DeviceID), RemotePort: remote}
+			cdp[portKey{sw.Name, local}] = adj
 		}
 	}
 	declared := map[portKey]bool{}
-	for _, l := range r.Links {
+	for _, original := range r.Links {
+		l := *original
+		l.A.Interface, _ = device.CanonicalInterface(l.A.Interface)
+		l.B.Interface, _ = device.CanonicalInterface(l.B.Interface)
 		declared[portKey{l.A.Switch, l.A.Interface}] = true
 		declared[portKey{l.B.Switch, l.B.Interface}] = true
-		a.Links = append(a.Links, check(l, byName, cdp))
+		a.Links = append(a.Links, check(&l, byName, cdp))
 	}
 	if r.Underlay != nil {
 		a.Links = append(a.Links, undeclared(r, cdp, declared)...)
@@ -222,7 +226,7 @@ func Run(r *fabric.Region, switches []*device.Switch) Audit {
 		ev.probe(&a.Links[i])
 	}
 	a.matrix(r)
-	a.redundancy(r, ev)
+	a.redundancy(r)
 	a.Neighbors = neighbors(r, switches, a.Links, ev)
 	for i := range a.Uplinks {
 		a.Uplinks[i].BGP = sessions(r, byName[a.Uplinks[i].Switch])

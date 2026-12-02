@@ -67,12 +67,12 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	preq := workflow.ProvisionRequest{Intent: in, Snapshot: snapshotDigest(f.snapshot), Request: req, Now: now, Change: rec}
 	if f.snapshot != "" {
 		if preq.Fleet, err = workflow.LoadSnapshot(cmd.Context(), f.snapshot, in, workflow.LoadOptions{
-			Dimensions: append(workflow.ImpactDimensions(), device.DimInterfaces),
+			Dimensions: workflow.AssignmentDimensions(),
 		}); err != nil {
 			return err
 		}
 	}
-	out, err := workflow.Provision(preq)
+	out, err := workflow.ProvisionContext(cmd.Context(), preq)
 	if err != nil {
 		return err
 	}
@@ -82,6 +82,14 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	}
 	if !machine {
 		printProvisioned(e, out)
+	}
+	if err := planOutcome(out.Bundle); err != nil {
+		if machine {
+			if writeErr := writeJSON(cmd, map[string]any{"changes": out.Result, "dry_run": f.dryRun, "plan_path": "", "refused": out.Bundle.Refused, "saved": false}); writeErr != nil {
+				return writeErr
+			}
+		}
+		return err
 	}
 	if f.dryRun {
 		if machine {
@@ -103,7 +111,7 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	}
 	_, _ = fmt.Fprintf(e.stdout, "\n意图已更新：%s（旧版本 %s.bak）\n", f.intent, intentPath)
 	if path != "" {
-		_, _ = fmt.Fprintf(e.stdout, "计划 %s 已写入 %s\n下发：fabric change apply %s --confirm %s\n", bundle.ID, path, bundle.ID, bundle.ID)
+		_, _ = fmt.Fprintf(e.stdout, "计划 %s 已写入 %s\n下发：fabric change --apply %s --confirm %s\n", bundle.ID, path, bundle.ID, bundle.ID)
 	}
 	return nil
 }

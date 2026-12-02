@@ -48,19 +48,11 @@ func (f *Fabric) Topology() topology.Audit {
 // Coverage is complete for a dimension only when every switch observed
 // it completely.
 func (f *Fabric) Coverage() evidence.Coverage {
+	absent := f.absentMembers()
 	out := evidence.Coverage{}
-	for _, d := range device.Dimensions() {
-		status := evidence.StatusComplete
-		for _, sw := range f.Switches {
-			if s := sw.Coverage.Status(d); !s.Complete() {
-				status = s
-				break
-			}
-		}
-		if len(f.Switches) == 0 {
-			status = evidence.StatusNotRequested
-		}
-		out = out.With(d, status)
+	for _, dim := range device.Dimensions() {
+		r := regionalRequirement{dimension: dim}
+		out = out.With(dim, r.status(f, absent))
 	}
 	return out
 }
@@ -132,8 +124,9 @@ func (r Report) Incomplete() bool {
 
 // Assessor runs both catalogs under one policy.
 type Assessor struct {
-	switches *assess.Engine[*device.Switch]
-	fabrics  *assess.Engine[*Fabric]
+	switches     *assess.Engine[*device.Switch]
+	fabrics      *assess.Engine[*Fabric]
+	requirements map[evidence.Dimension]regionalRequirement
 }
 
 // NewAssessor builds the catalogs and validates policy against them.
@@ -143,7 +136,7 @@ func NewAssessor(policy assess.Policy, verify assess.VerifyCommands) (*Assessor,
 	if err != nil {
 		return nil, fmt.Errorf("check: %w", err)
 	}
-	fc, err := assess.NewCatalog(FabricRules()...)
+	fc, requirements, err := regionalCatalog()
 	if err != nil {
 		return nil, fmt.Errorf("check: %w", err)
 	}
@@ -159,14 +152,14 @@ func NewAssessor(policy assess.Policy, verify assess.VerifyCommands) (*Assessor,
 	if err != nil {
 		return nil, fmt.Errorf("check: %w", err)
 	}
-	return &Assessor{switches: se, fabrics: fe}, nil
+	return &Assessor{switches: se, fabrics: fe, requirements: requirements}, nil
 }
 
 // Run assesses every fabric and its switches.
 func (a *Assessor) Run(ctx context.Context, fabrics []*Fabric) (Report, error) {
 	rep := Report{Fabrics: map[string]assess.Assessment{}, Switches: map[string]assess.Assessment{}}
 	for _, f := range fabrics {
-		res, err := a.fabrics.Run(ctx, f, f.Coverage())
+		res, err := a.Fabric(ctx, f)
 		rep.Fabrics[f.Name] = res
 		if err != nil {
 			return rep, fmt.Errorf("check: fabric %s: %w", f.Name, err)
@@ -185,7 +178,22 @@ func (a *Assessor) Run(ctx context.Context, fabrics []*Fabric) (Report, error) {
 // Fabric assesses one fabric with the fabric catalog. It is safe to call
 // concurrently.
 func (a *Assessor) Fabric(ctx context.Context, f *Fabric) (assess.Assessment, error) {
-	return a.fabrics.Run(ctx, f, f.Coverage())
+	absent := f.absentMembers()
+	entries := make(map[evidence.Dimension]evidence.Status, len(a.requirements))
+	for key, r := range a.requirements {
+		entries[key] = r.status(f, absent)
+	}
+	cov, err := evidence.NewCoverage(entries)
+	if err != nil {
+		return assess.Assessment{}, err
+	}
+	result, err := a.fabrics.Run(ctx, f, cov)
+	for _, run := range result.Rules {
+		for i, key := range run.Missing {
+			run.Missing[i] = a.requirements[key].dimension
+		}
+	}
+	return result, err
 }
 
 // Switch assesses one switch with the switch catalog. It is safe to call

@@ -33,7 +33,7 @@ func nextHops(fields []string) []string {
 
 func parseL2Routes(st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
-	st.L2Routes = []device.L2Route{}
+	st.L2Routes = make([]device.L2Route, 0, rowCapacity(text))
 	legend := true
 	var tok tokens
 	for line := range parse.Lines(text) {
@@ -51,7 +51,7 @@ func parseL2Routes(st *device.State, text string) *result {
 		switch {
 		case len(f) >= 6 && isMAC(f[1]):
 			st.L2Routes = append(st.L2Routes, device.L2Route{
-				Topology: f[0], MAC: fabric.MAC(f[1]), Producer: f[2], Flags: f[3],
+				Topology: f[0], MAC: fabric.MAC(strings.ToLower(f[1])), Producer: f[2], Flags: f[3],
 				Sequence: max(atoiStrict(f[4]), 0), NextHops: nextHops(f[5:]),
 			})
 		default:
@@ -65,7 +65,7 @@ func parseL2Routes(st *device.State, text string) *result {
 // the MAC, 7.0(3)I7 puts it after "Seq No". The header decides.
 func parseMACIPs(st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
-	st.MACIPs = []device.MACIPRoute{}
+	st.MACIPs = make([]device.MACIPRoute, 0, rowCapacity(text))
 	legend, ipFirst := true, true
 	var tok tokens
 	for line := range parse.Lines(text) {
@@ -83,7 +83,7 @@ func parseMACIPs(st *device.State, text string) *result {
 		f := tok.split(t)
 		switch {
 		case len(f) >= 7 && isMAC(f[1]):
-			e := device.MACIPRoute{Topology: f[0], MAC: fabric.MAC(f[1])}
+			e := device.MACIPRoute{Topology: f[0], MAC: fabric.MAC(strings.ToLower(f[1]))}
 			if ipFirst {
 				e.IP, e.Producer, e.Flags, e.Sequence = f[2], f[3], f[4], max(atoiStrict(f[5]), 0)
 			} else {

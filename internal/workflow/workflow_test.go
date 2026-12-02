@@ -103,7 +103,12 @@ func scriptedLeaf(t *testing.T, reads ...connectortest.Step) (*connector.Dialer,
 func TestCollectPublishesOriginalReceipts(t *testing.T) {
 	t.Parallel()
 	dialer, d := scriptedLeaf(t, reply("show running-config", "hostname leaf\r\n"),
-		reply("show cdp neighbors detail", "% Invalid command at '^' marker\r\n"))
+		reply("show cdp neighbors detail", "% Invalid command at '^' marker\r\n"),
+		reply("show interface brief", "Ethernet VLAN Type Mode Status Reason Speed Port\r\n"),
+		reply("show port-channel summary", "Group Port-channel Type Protocol Member Ports\r\n"),
+		reply("show mac address-table", "VLAN MAC Address Type age Secure NTFY Ports\r\n"),
+		reply("show bgp ipv4 unicast summary vrf all", "% Invalid command at '^' marker\r\n"),
+		reply("show ip route summary vrf all", "IP Route Table for VRF default\r\n"))
 	root := t.TempDir()
 	var original capture.Capture
 	rows, err := workflow.Collect(t.Context(), []nd.Device{d}, root, 1, batch.Events[workflow.CollectResult]{}, func(ctx context.Context, member nd.Device) (capture.Capture, error) {
@@ -111,14 +116,14 @@ func TestCollectPublishesOriginalReceipts(t *testing.T) {
 		original = c
 		return c, err
 	})
-	if err != nil || len(rows) != 1 || rows[0].Commands != 2 || rows[0].Error != string(failure.CodeRejected) {
+	if err != nil || len(rows) != 1 || rows[0].Commands != 7 || rows[0].Rejected != 2 || rows[0].Error != string(failure.CodeRejected) {
 		t.Fatalf("collection rows %v, error %v", rows, err)
 	}
 	saved, err := snapshot.ReadDir(t.Context(), filepath.Join(root, d.Mgmt.String()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(saved.Outputs) != 2 || !saved.Outputs[0].OK() || saved.Outputs[1].Failure != failure.CodeRejected ||
+	if len(saved.Outputs) != 7 || !saved.Outputs[6].OK() || !saved.Outputs[0].OK() || saved.Outputs[1].Failure != failure.CodeRejected ||
 		!saved.Outputs[0].RecordedAt.Before(saved.Outputs[1].RecordedAt) {
 		t.Fatal("receipt order, status or time lost")
 	}
@@ -134,7 +139,7 @@ func TestCollectPublishesOriginalReceipts(t *testing.T) {
 		t.Fatal("read fixed history", err)
 	}
 	r := fixed.Freshness[0].Receipt
-	if r == nil || len(r.Dimensions) != 2 {
+	if r == nil || len(r.Dimensions) != 5 {
 		t.Fatal("fixed history lost commands")
 	}
 	for i, dim := range r.Dimensions {

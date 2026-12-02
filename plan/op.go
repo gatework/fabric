@@ -758,6 +758,9 @@ func portEqual(a, b Port) bool {
 func (o PortOp) Holds(cfg *device.Config) error {
 	i, ok := cfg.Interfaces[o.Interface]
 	if o.Want == nil {
+		if _, kind := device.CanonicalInterface(o.Interface); kind == device.KindPortChannel && o.Have != nil {
+			return holds(o.Ref(), !ok)
+		}
 		return holds(o.Ref(), ok && !i.Layer2)
 	}
 	return holds(o.Ref(), ok && i.Layer2 && portEqual(portOf(i), *o.Want))

@@ -195,3 +195,21 @@ func TestTopologyNeighborsAndSessions(t *testing.T) {
 		}
 	}
 }
+
+func TestTopologyCanonicalLinksAndUnknownLayers(t *testing.T) {
+	t.Parallel()
+	f := small()
+	r := f.Intent.Regions[0]
+	l := r.Links[0]
+	l.A.Interface = strings.Replace(l.A.Interface, "Ethernet", "Eth", 1)
+	l.B.Interface = strings.Replace(l.B.Interface, "Ethernet", "Eth", 1)
+	a := topology.Run(r, assemble(f))
+	if !a.Links[0].Healthy() {
+		t.Fatalf("abbreviated link %+v", a.Links[0])
+	}
+	delete(outputsOf(f, l.A.Switch), "show interface brief")
+	a = topology.Run(r, assemble(f))
+	if a.Links[0].Healthy() || a.Links[0].Probe(topology.LayerPhysical).Verdict != topology.VerdictUnknown || uplinksOf(a, l.A.Switch).Redundancy != topology.RedundancyUnknown {
+		t.Fatalf("unknown uplink: %+v", a.Links[0])
+	}
+}

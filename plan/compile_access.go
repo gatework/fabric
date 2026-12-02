@@ -58,7 +58,7 @@ func compileAccess(d *Desired, r *fabric.Region, sw *fabric.Switch) {
 			member.ChannelGroup, member.ChannelMode = a.PortChannel, mode
 			if a.Access != nil {
 				member.STPPortType = a.Access.MemberSTP
-				member.Description = a.Access.MemberDescriptions[sw.Name][m]
+				member.Description = a.Access.MemberDescription(sw.Name, m)
 			}
 			d.Ports[name] = member
 		}
@@ -93,10 +93,8 @@ func CheckAccessVLANs(r *fabric.Region, sw *fabric.Switch, cfg *device.Config) e
 			continue
 		}
 		check := func(id fabric.VLAN) error {
-			if cfg != nil {
-				if v, ok := cfg.VLANs[id]; ok && !v.Unavailable() {
-					return nil
-				}
+			if !r.CoreVLAN(sw, id) && cfg.HostVLAN(id) {
+				return nil
 			}
 			return fmt.Errorf("%w: %s requires available VLAN %s", ErrPrerequisite, sw.Name, id)
 		}

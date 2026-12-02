@@ -4,16 +4,14 @@ import (
 	"cmp"
 	"slices"
 	"strings"
+
+	"github.com/gatework/fabric"
 )
 
 var interfacePrefixes = []struct {
 	short, long string
 	kind        InterfaceKind
 }{
-	{"ethernet", "Ethernet", KindEthernet},
-	{"eth", "Ethernet", KindEthernet},
-	{"port-channel", "port-channel", KindPortChannel},
-	{"po", "port-channel", KindPortChannel},
 	{"vlan", "Vlan", KindSVI},
 	{"loopback", "loopback", KindLoopback},
 	{"lo", "loopback", KindLoopback},
@@ -25,20 +23,28 @@ var interfacePrefixes = []struct {
 // name in any common abbreviation ("Eth1/1" becomes "Ethernet1/1", "Po10"
 // becomes "port-channel10") and its kind. Unknown names are returned as is.
 func CanonicalInterface(name string) (string, InterfaceKind) {
-	name = strings.TrimSpace(name)
+	name = fabric.CanonicalPort(name)
+	if suffix, ok := strings.CutPrefix(name, "Ethernet"); ok && numberedSuffix(suffix) {
+		return name, KindEthernet
+	}
+	if suffix, ok := strings.CutPrefix(name, "port-channel"); ok && numberedSuffix(suffix) {
+		return name, KindPortChannel
+	}
 	lower := strings.ToLower(name)
 	for _, p := range interfacePrefixes {
 		if !strings.HasPrefix(lower, p.short) {
 			continue
 		}
 		rest := strings.TrimSpace(name[len(p.short):])
-		if rest == "" || rest[0] < '0' || rest[0] > '9' {
+		if !numberedSuffix(rest) {
 			continue
 		}
 		return p.long + rest, p.kind
 	}
 	return name, KindOther
 }
+
+func numberedSuffix(s string) bool { return s != "" && s[0] >= '0' && s[0] <= '9' }
 
 // ComparePorts orders interface names naturally: "Ethernet1/9" before
 // "Ethernet1/10", and by name for different kinds.

@@ -77,3 +77,18 @@ func TestGate(t *testing.T) {
 		t.Errorf("expired: %v", err)
 	}
 }
+
+func TestStoredWindowUsesLocalMinutes(t *testing.T) {
+	t.Parallel()
+	// Old receipts preserve the input spelling as part of their plan ID.
+	w := governance.Window{Start: "9:00", End: "17:00", Zone: "Asia/Shanghai"}
+	for utc, want := range map[int]bool{0: false, 1: true, 8: true, 9: false} {
+		if got := w.Contains(time.Date(2026, 1, 3, utc, 0, 0, 0, time.UTC)); got != want {
+			t.Errorf("UTC hour %d: %t", utc, got)
+		}
+	}
+	w.Start = "25:00"
+	if w.Contains(time.Date(2026, 1, 3, 1, 0, 0, 0, time.UTC)) {
+		t.Fatal("invalid stored window opened the gate")
+	}
+}

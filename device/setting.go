@@ -85,11 +85,17 @@ func (c *Config) Applicable(s Setting) bool {
 // Get returns the current value of a setting; the empty string means unset
 // or off. Settings on objects the configuration lacks read as empty.
 func (c *Config) Get(s Setting) string {
+	v, _ := c.Lookup(s)
+	return v
+}
+
+// Lookup returns the current value and whether its owning object exists.
+func (c *Config) Lookup(s Setting) (string, bool) {
 	sp, ok := specOf(s)
 	if !ok || !sp.on(c) {
-		return ""
+		return "", false
 	}
-	return sp.get(c)
+	return sp.get(c), true
 }
 
 // Set changes a setting in the model. Setting a value on an object the
@@ -172,39 +178,36 @@ func hasBGP(c *Config) bool { return c.BGP != nil }
 
 // specOf returns the binding of a managed setting.
 func specOf(s Setting) (settingSpec, bool) {
-	sp, ok := specs()[s]
+	sp, ok := settingSpecs[s]
 	return sp, ok
 }
 
-// specs builds the setting table on demand so that the package keeps no
-// mutable state.
-func specs() map[Setting]settingSpec {
-	return map[Setting]settingSpec{
-		SettingHostname:   text(func(c *Config) *string { return &c.Hostname }),
-		SettingTimezone:   text(func(c *Config) *string { return &c.Management.Timezone }),
-		SettingDomainName: text(func(c *Config) *string { return &c.Management.DomainName }),
-		SettingAnycastGatewayMAC: {
-			get: func(c *Config) string { return string(c.AnycastGatewayMAC) },
-			set: func(c *Config, v string) { c.AnycastGatewayMAC = fabric.MAC(v) },
-		},
-		SettingNTPSource:          text(func(c *Config) *string { return &c.Management.NTP.SourceInterface }),
-		SettingNTPLogging:         toggle(nil, func(c *Config) *bool { return &c.Management.NTP.Logging }),
-		SettingLoggingSource:      text(func(c *Config) *string { return &c.Management.Logging.SourceInterface }),
-		SettingLoggingOrigin:      toggle(nil, func(c *Config) *bool { return &c.Management.Logging.OriginIDHostname }),
-		SettingLoggingTimestamp:   text(func(c *Config) *string { return &c.Management.Logging.TimestampUnit }),
-		SettingTACACSSource:       text(func(c *Config) *string { return &c.Management.TACACS.SourceInterface }),
-		SettingVTYExecTimeout:     count(func(c *Config) *int { return &c.Management.VTYExecTimeout }),
-		SettingVTYSessionLimit:    count(func(c *Config) *int { return &c.Management.VTYSessionLimit }),
-		SettingConsoleExecTimeout: count(func(c *Config) *int { return &c.Management.ConsoleExecTimeout }),
-		SettingNVEVirtualRMAC:     toggle(hasNVE, func(c *Config) *bool { return &c.NVE.AdvertiseVirtualRMAC }),
-		SettingBGPAdvertisePIP:    toggle(hasBGP, func(c *Config) *bool { return &c.BGP.AdvertisePIP }),
-		SettingBGPRetainRT:        toggle(hasBGP, func(c *Config) *bool { return &c.BGP.RetainRouteTargetAll }),
-		SettingBGPLogNeighbor:     toggle(hasBGP, func(c *Config) *bool { return &c.BGP.LogNeighborChanges }),
-		SettingVPCPeerSwitch:      vpcOption(VPCPeerSwitch),
-		SettingVPCPeerGateway:     vpcOption(VPCPeerGateway),
-		SettingVPCL3PeerRouter:    vpcOption(VPCL3PeerRouter),
-		SettingVPCAutoRecovery:    vpcOption(VPCAutoRecovery),
-		SettingVPCFastConvergence: vpcOption(VPCFastConvergence),
-		SettingVPCARPSynchronize:  vpcOption(VPCARPSynchronize),
-	}
+// settingSpecs is built once. Its accessors operate only on the supplied Config.
+var settingSpecs = map[Setting]settingSpec{
+	SettingHostname:   text(func(c *Config) *string { return &c.Hostname }),
+	SettingTimezone:   text(func(c *Config) *string { return &c.Management.Timezone }),
+	SettingDomainName: text(func(c *Config) *string { return &c.Management.DomainName }),
+	SettingAnycastGatewayMAC: {
+		get: func(c *Config) string { return string(c.AnycastGatewayMAC) },
+		set: func(c *Config, v string) { c.AnycastGatewayMAC = fabric.MAC(v) },
+	},
+	SettingNTPSource:          text(func(c *Config) *string { return &c.Management.NTP.SourceInterface }),
+	SettingNTPLogging:         toggle(nil, func(c *Config) *bool { return &c.Management.NTP.Logging }),
+	SettingLoggingSource:      text(func(c *Config) *string { return &c.Management.Logging.SourceInterface }),
+	SettingLoggingOrigin:      toggle(nil, func(c *Config) *bool { return &c.Management.Logging.OriginIDHostname }),
+	SettingLoggingTimestamp:   text(func(c *Config) *string { return &c.Management.Logging.TimestampUnit }),
+	SettingTACACSSource:       text(func(c *Config) *string { return &c.Management.TACACS.SourceInterface }),
+	SettingVTYExecTimeout:     count(func(c *Config) *int { return &c.Management.VTYExecTimeout }),
+	SettingVTYSessionLimit:    count(func(c *Config) *int { return &c.Management.VTYSessionLimit }),
+	SettingConsoleExecTimeout: count(func(c *Config) *int { return &c.Management.ConsoleExecTimeout }),
+	SettingNVEVirtualRMAC:     toggle(hasNVE, func(c *Config) *bool { return &c.NVE.AdvertiseVirtualRMAC }),
+	SettingBGPAdvertisePIP:    toggle(hasBGP, func(c *Config) *bool { return &c.BGP.AdvertisePIP }),
+	SettingBGPRetainRT:        toggle(hasBGP, func(c *Config) *bool { return &c.BGP.RetainRouteTargetAll }),
+	SettingBGPLogNeighbor:     toggle(hasBGP, func(c *Config) *bool { return &c.BGP.LogNeighborChanges }),
+	SettingVPCPeerSwitch:      vpcOption(VPCPeerSwitch),
+	SettingVPCPeerGateway:     vpcOption(VPCPeerGateway),
+	SettingVPCL3PeerRouter:    vpcOption(VPCL3PeerRouter),
+	SettingVPCAutoRecovery:    vpcOption(VPCAutoRecovery),
+	SettingVPCFastConvergence: vpcOption(VPCFastConvergence),
+	SettingVPCARPSynchronize:  vpcOption(VPCARPSynchronize),
 }

@@ -3,6 +3,7 @@ package nxos
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/gatework/netops/parse"
 
@@ -24,10 +25,25 @@ func VerifyAccessCommands(ctx context.Context, baseline *device.Config, ops []pl
 			}
 		case plan.PortOp:
 			if o.Want != nil {
+				if len(baseline.Interfaces[o.Interface].Unsupported) > 0 {
+					return fmt.Errorf("%w: unsupported settings on %s", plan.ErrUnsafe, o.Interface)
+				}
 				continue
 			}
 		}
 		return fmt.Errorf("%w: unexpected assignment operation %s", plan.ErrUnsafe, op.Ref())
+	}
+	return VerifyCommands(ctx, baseline, ops)
+}
+
+// VerifyCommands replays the rendered commands on an independent copy of the
+// observed configuration, checks each operation and rejects collateral changes.
+func VerifyCommands(ctx context.Context, baseline *device.Config, ops []plan.Op) error {
+	if baseline == nil {
+		return fmt.Errorf("%w: no running configuration", plan.ErrPrerequisite)
+	}
+	if len(ops) == 0 {
+		return ctx.Err()
 	}
 	script, err := RenderConfig(ops)
 	if err != nil {
@@ -37,16 +53,20 @@ func VerifyAccessCommands(ctx context.Context, baseline *device.Config, ops []pl
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrMalformed, err)
 	}
-	p := configParser{cfg: baseline.Clone()}
+	p := configParser{cfg: baseline.Clone(), replay: true}
 	for _, block := range buildTree(content) {
 		p.top(block)
 	}
 	for _, op := range ops {
 		if err := op.Holds(p.cfg); err != nil {
-			return fmt.Errorf("nxos: assignment render: %w", err)
+			return fmt.Errorf("nxos: rendered commands: %w", err)
 		}
-		if o, ok := op.(plan.PortOp); ok && len(p.cfg.Interfaces[o.Interface].Unsupported) > 0 {
-			return fmt.Errorf("%w: unsupported settings on %s", plan.ErrUnsafe, o.Interface)
+	}
+	for name, i := range p.cfg.Interfaces {
+		for _, family := range i.Unsupported {
+			if !slices.Contains(baseline.Interfaces[name].Unsupported, family) {
+				return fmt.Errorf("%w: unsupported rendered setting on %s", plan.ErrUnsafe, name)
+			}
 		}
 	}
 	return plan.Untouched(baseline, p.cfg, ops)

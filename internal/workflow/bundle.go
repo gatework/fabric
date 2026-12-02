@@ -36,6 +36,9 @@ func WriteBundle(ctx context.Context, st *store.Store, b *Bundle) error {
 }
 
 func writeBundleManifest(ctx context.Context, st *store.Store, b *Bundle, name string) error {
+	if err := b.refused(); err != nil {
+		return err
+	}
 	if err := b.validate(); err != nil {
 		return err
 	}
@@ -171,6 +174,9 @@ func (b *Bundle) validate() error {
 		if it == nil || it.Plan == nil || names[safe(it.Member.Name)] || addresses[it.Mgmt] ||
 			it.Member.Name != it.Plan.Target().Name || it.Mgmt != it.Plan.Target().Mgmt.String() || it.Plan.Target().ID != it.Mgmt || it.Plan.Target().Platform != nxos.Platform {
 			return fmt.Errorf("%w: invalid or repeated switch", ErrTampered)
+		}
+		if p := it.Peer; p != nil && (p.Device.Name != it.Member.VPCPeer || !p.Device.Mgmt.IsValid() || p.Device.Mgmt.String() == it.Mgmt || p.Hostname == "" || !p.Fingerprint.Valid() || p.Domain < 1) {
+			return fmt.Errorf("%w: invalid unchanged peer baseline", ErrTampered)
 		}
 		if _, restore := it.Plan.Change().(nxos.CheckpointRestore); restore != (b.RestoreHealth != nil) || restore && len(b.Items) != 1 {
 			return fmt.Errorf("%w: checkpoint restores require a single switch", ErrTampered)

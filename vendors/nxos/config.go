@@ -42,7 +42,8 @@ func ParseConfig(ctx context.Context, text string) (*device.Config, error) {
 }
 
 type configParser struct {
-	cfg *device.Config
+	cfg    *device.Config
+	replay bool // configuration commands can replace observed addresses
 }
 
 func (p *configParser) unparsed(n *node) {
@@ -58,6 +59,9 @@ func (p *configParser) unparsed(n *node) {
 
 // top dispatches one top-level block.
 func (p *configParser) top(n *node) {
+	if p.replay && p.removeTop(n) {
+		return
+	}
 	switch {
 	case n.has("version"):
 		p.cfg.Version = n.arg(1)

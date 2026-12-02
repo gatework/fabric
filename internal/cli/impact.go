@@ -24,7 +24,7 @@ func newImpact(e env) *cobra.Command {
 		Short: "维护影响评估：交换机重启、升级或下线期间会断什么，能否现在维护",
 		Long: "spine：哪些 VTEP 只剩本机一条健康上行（会失联）、哪些 VTEP 的 EVPN 会话只建在本机上、哪些会失去冗余。\n" +
 			"leaf / border：本机学到的终端分为单归（会中断）与 vPC 双归（由对端接管），并检查 vPC 对端能否独自承载：上行、peer、keepalive、一致性与对应 vPC 是否 up；外部设备单独列出。\n" +
-			"结论为 可以维护 / 有风险 / 不可维护，并给出维护前要做的事。只有 可以维护 时退出码为 0。",
+			"结论为 可以维护 / 有风险 / 不可维护 / 证据不足，并给出维护前要做的事。只有 可以维护 时退出码为 0。",
 		Example:           "  fabric impact SHA2-SPN01\n  fabric impact SHA2-LEF15 -v",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: switchArg(e),
@@ -41,6 +41,9 @@ func newImpact(e env) *cobra.Command {
 			}
 			if err != nil {
 				return err
+			}
+			if rep.Verdict == maintenance.VerdictUnknown {
+				return exit(ExitIncomplete, "")
 			}
 			if rep.Verdict != maintenance.VerdictReady {
 				return exit(ExitFindings, "")

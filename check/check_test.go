@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/check"
@@ -134,4 +135,41 @@ func TestPolicyDisablesRule(t *testing.T) {
 	if ids := check.RuleIDs(); !slices.Contains(ids, check.RuleIntentDrift) || len(ids) < 30 {
 		t.Errorf("rule ids = %d", len(ids))
 	}
+}
+
+func TestScopedRuleEvidence(t *testing.T) {
+	t.Parallel()
+	a, err := check.NewAssessor(assess.Policy{}, nxos.Profile{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw := leaf(t, "L1", "198.51.100.1", func(s string) string { return s })
+	oob := &device.Switch{Identity: device.Identity{Name: "OOB", Role: fabric.RoleOOB}}
+	f := &check.Fabric{Name: "r", Switches: []*device.Switch{sw, oob}}
+	assertRule := func(id assess.RuleID, state assess.RuleState, missing ...evidence.Dimension) {
+		t.Helper()
+		result, err := a.Fabric(t.Context(), f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, run := range result.Rules {
+			if run.Rule == id {
+				if run.State != state || !slices.Equal(run.Missing, missing) {
+					t.Errorf("%s = %+v", id, run)
+				}
+				return
+			}
+		}
+		t.Fatalf("missing rule %s", id)
+	}
+	assertRule(check.RuleVTEPReachability, assess.RuleRan)
+	assertRule(check.RuleIntentDrift, assess.RuleSkipped, device.DimConfig)
+	prev := *sw
+	prev.Coverage = prev.Coverage.With(device.DimBGP, evidence.StatusPartial)
+	f.Previous = map[string]*device.Switch{sw.Key(): &prev}
+	assertRule(check.RuleRegression, assess.RuleSkipped, device.DimBGP)
+	sw.Coverage = sw.Coverage.With(device.DimNVEPeers, evidence.StatusPartial)
+	assertRule(check.RuleVTEPReachability, assess.RuleSkipped, device.DimNVEPeers)
+	f.Intent = &fabric.Region{Switches: []*fabric.Switch{{Name: "uncaptured", Role: fabric.RoleLeaf}}}
+	assertRule(check.RuleVTEPReachability, assess.RuleSkipped, device.DimConfig, device.DimNVEPeers)
 }

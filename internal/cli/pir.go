@@ -78,7 +78,7 @@ func renderPIR(rep workflow.DeployReport, md bool) string {
 			line("第 %d 批 %-16s %-10s %-8s %s %s", r.Wave, r.Switch, outcomeText(r.Outcome), dur, healthDelta(r.Before, r.After), note)
 		}
 		if r.Checkpoint != "" && r.Outcome != workflow.OutcomeVerified && r.Outcome != workflow.OutcomeSkipped {
-			rollbacks = append(rollbacks, fmt.Sprintf("fabric change plan rollback %s --switch %s", rep.Attempt, r.Mgmt))
+			rollbacks = append(rollbacks, fmt.Sprintf("fabric change --plan --rollback-from %s --switch %s", rep.Attempt, r.Mgmt))
 		}
 	}
 	if len(rollbacks) > 0 {

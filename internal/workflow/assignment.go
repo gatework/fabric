@@ -2,7 +2,6 @@ package workflow
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -20,7 +19,7 @@ func PrepareAssignment(ctx context.Context, fleet *Fleet, snapshot evidence.Dige
 	if fleet == nil || fleet.Intent == nil {
 		return nil, ErrNoIntent
 	}
-	out, err := provisionRequest(ctx, ProvisionRequest{Intent: fleet.Intent, Fleet: fleet, Snapshot: snapshot, Request: sheet, Change: record, Now: now})
+	out, err := ProvisionContext(ctx, ProvisionRequest{Intent: fleet.Intent, Fleet: fleet, Snapshot: snapshot, Request: sheet, Change: record, Now: now})
 	if err != nil {
 		return nil, err
 	}
@@ -31,11 +30,7 @@ func PrepareAssignment(ctx context.Context, fleet *Fleet, snapshot evidence.Dige
 	if b == nil {
 		return nil, fmt.Errorf("workflow: no observed assignment targets")
 	}
-	var refusals []error
-	for _, refusal := range b.Refused {
-		refusals = append(refusals, fmt.Errorf("%s: %s", refusal.Switch, refusal.Reason))
-	}
-	if err := errors.Join(refusals...); err != nil {
+	if err := b.refused(); err != nil {
 		return nil, err
 	}
 	if len(b.Items)+b.Unchanged != len(out.Result.Affected) {

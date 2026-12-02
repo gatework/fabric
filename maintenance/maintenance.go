@@ -171,19 +171,25 @@ func spine(rep *Report, a topology.Audit) {
 	for _, u := range a.Uplinks {
 		switch {
 		case u.Redundancy == topology.RedundancyUnknown:
-			continue
+			rep.Missing = append(rep.Missing, u.Switch+" 的上行冗余")
 		case slices.Equal(u.Spines, []string{rep.Switch}):
 			rep.Isolated = append(rep.Isolated, u.Switch)
 		case slices.Contains(u.Spines, rep.Switch):
 			rep.Degraded = append(rep.Degraded, u.Switch)
 		}
 		var up []string
+		unknown := len(u.BGP) == 0
 		for _, s := range u.BGP {
+			if s.Verdict == topology.VerdictUnknown {
+				unknown = true
+			}
 			if s.Verdict == topology.VerdictOK {
 				up = append(up, s.Spine)
 			}
 		}
-		if slices.Equal(up, []string{rep.Switch}) {
+		if unknown {
+			rep.Missing = append(rep.Missing, u.Switch+" 的 EVPN 会话")
+		} else if slices.Equal(up, []string{rep.Switch}) {
 			rep.OverlayOnly = append(rep.OverlayOnly, u.Switch)
 		}
 	}
@@ -227,7 +233,11 @@ func leaf(rep *Report, a topology.Audit, byName map[string]*device.Switch) {
 	}
 	ports := hostPorts(sw, a)
 	for _, p := range ports {
-		if p.VPC != 0 && peer != nil && vpcUp(peer, p.VPC) {
+		if p.VPC != 0 && (peer == nil || !peer.Has(device.DimVPC) || peer.State.VPC == nil) {
+			rep.Missing = append(rep.Missing, fmt.Sprintf("%s 的 vPC %d 对端状态", p.Name, p.VPC))
+			continue
+		}
+		if p.VPC != 0 && vpcUp(peer, p.VPC) {
 			rep.DualHomed = append(rep.DualHomed, p)
 		} else {
 			rep.SingleHomed = append(rep.SingleHomed, p)
@@ -239,6 +249,11 @@ func leaf(rep *Report, a topology.Audit, byName map[string]*device.Switch) {
 		}
 	}
 	single, dual := rep.Endpoints()
+	if dual > 0 && !slices.ContainsFunc(a.Uplinks, func(u topology.Uplinks) bool {
+		return u.Switch == rep.Peer && u.Redundancy != topology.RedundancyUnknown
+	}) && rep.Role.VTEP() {
+		rep.Missing = append(rep.Missing, rep.Peer+" 的上行冗余")
+	}
 	switch {
 	case dual > 0 && len(rep.PeerIssues) > 0:
 		rep.Blockers = append(rep.Blockers, fmt.Sprintf("%d 个双归终端依赖 vPC 对端 %s 接管，但对端有问题：%s", dual, rep.Peer, strings.Join(rep.PeerIssues, "；")))
@@ -306,7 +321,7 @@ func hostPorts(sw *device.Switch, a topology.Audit) []Port {
 	byPort := map[string]*Port{}
 	for _, m := range sw.State.MACs {
 		port, kind := device.CanonicalInterface(m.Port)
-		if m.RemoteVTEP != "" || (kind != device.KindEthernet && kind != device.KindPortChannel) {
+		if m.PeerLearned || m.RemoteVTEP != "" || (kind != device.KindEthernet && kind != device.KindPortChannel) {
 			continue
 		}
 		if p, ok := member[port]; ok {
@@ -377,11 +392,20 @@ func newPort(sw *device.Switch, name string) *Port {
 	return p
 }
 
-func (p *Port) add(m device.MACEntry, ips map[string][]string) {
+type vlanMAC struct {
+	vlan fabric.VLAN
+	mac  fabric.MAC
+}
+
+func (p *Port) add(m device.MACEntry, ips map[vlanMAC][]string) {
 	mac := string(m.MAC)
 	if !slices.Contains(p.MACs, mac) {
 		p.MACs = append(p.MACs, mac)
-		p.IPs = append(p.IPs, ips[mac]...)
+	}
+	for _, ip := range ips[vlanMAC{m.VLAN, m.MAC}] {
+		if !slices.Contains(p.IPs, ip) {
+			p.IPs = append(p.IPs, ip)
+		}
 	}
 	if v := int(m.VLAN); !slices.Contains(p.VLANs, v) {
 		p.VLANs = append(p.VLANs, v)
@@ -389,8 +413,8 @@ func (p *Port) add(m device.MACEntry, ips map[string][]string) {
 }
 
 // localIPs maps MAC addresses to the IPs this switch learned locally.
-func localIPs(sw *device.Switch) map[string][]string {
-	out := map[string][]string{}
+func localIPs(sw *device.Switch) map[vlanMAC][]string {
+	out := map[vlanMAC][]string{}
 	for _, r := range sw.State.MACIPs {
 		local := false
 		for _, h := range r.NextHops {
@@ -399,7 +423,10 @@ func localIPs(sw *device.Switch) map[string][]string {
 			}
 		}
 		if local && r.IP != "" {
-			out[string(r.MAC)] = append(out[string(r.MAC)], r.IP)
+			if vlan, err := fabric.ParseVLAN(r.Topology); err == nil {
+				key := vlanMAC{vlan, r.MAC}
+				out[key] = append(out[key], r.IP)
+			}
 		}
 	}
 	return out

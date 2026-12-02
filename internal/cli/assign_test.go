@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/netip"
 	"os"
@@ -12,8 +13,13 @@ import (
 	"time"
 
 	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/store"
 
+	"github.com/gatework/fabric"
+	"github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/governance"
 	"github.com/gatework/fabric/internal/workflow"
+	"github.com/gatework/fabric/plan"
 	"github.com/gatework/fabric/provision"
 	"github.com/gatework/netops/store/snapshot"
 )
@@ -34,6 +40,10 @@ func assignmentFixture(t *testing.T) (string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	vpc, err := os.ReadFile("../../vendors/nxos/testdata/vpc.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
 	other := strings.NewReplacer("DC1-LEF01", "DC1-LEF02", ".0.11", ".0.12", ".0.12", ".0.11", ".100.11", ".100.12", ".100.12", ".100.11").Replace(string(leaf))
 	for addr, cfg := range map[string]string{"198.51.100.11": string(leaf), "198.51.100.12": other, "192.0.2.8": "hostname OOB01\nvlan 100\n"} {
 		c := capture.Capture{Host: netip.MustParseAddr(addr)}
@@ -42,7 +52,7 @@ func assignmentFixture(t *testing.T) (string, string) {
 			cfg += "\ninterface " + port + "\n  shutdown\n"
 			status += port + " 1 eth access down Link not connected auto --\n"
 		}
-		for cmd, raw := range map[string]string{"show running-config": cfg, "show interface brief": status, "show mac address-table": "VLAN MAC Address Type age Secure NTFY Ports\n---------+-----------------+--------+---------+------+----+------------------\n"} {
+		for cmd, raw := range map[string]string{"show running-config": cfg, "show interface brief": status, "show port-channel summary": "Group Port-channel Type Protocol Member Ports\n", "show vpc brief": string(vpc), "show mac address-table": "VLAN MAC Address Type age Secure NTFY Ports\n---------+-----------------+--------+---------+------+----+------------------\n"} {
 			c.Outputs = append(c.Outputs, capture.Output{Command: cmd, Raw: raw, RecordedAt: time.Now().UTC()})
 		}
 		if err = snapshot.WriteDir(t.Context(), filepath.Join(root, addr), c); err != nil {
@@ -89,7 +99,7 @@ func TestServerWiringAcrossFormats(t *testing.T) {
 			t.Fatal(err)
 		}
 		rep := envelope.Result
-		if envelope.Schema != "fabric.assign.v1" || len(rep.Wiring) != 3 || len(rep.Commands) != 3 || rep.PlanPath != "" {
+		if envelope.Schema != "fabric.assign.v1" || len(rep.Wiring) != 3 || len(rep.Commands) != 3 || rep.PlanPath != "" || rep.Saved {
 			t.Fatalf("unexpected preview %s", out)
 		}
 		if strings.Contains(rep.Commands["OOB01"], "router") || !strings.Contains(rep.Commands["OOB01"], "access vlan 100") {
@@ -116,7 +126,7 @@ func TestServerWiringAcrossFormats(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, err := workflow.ReadBundle(t.Context(), saved.Result.PlanPath)
-	if err != nil || b.ID != saved.Result.PlanID || len(b.Wiring) != 3 || len(b.Waves) < 2 {
+	if err != nil || !saved.Result.Saved || b.ID != saved.Result.PlanID || len(b.Wiring) != 3 || len(b.Waves) < 2 {
 		t.Fatalf("saved bundle %v: %v", b, err)
 	}
 	if old, _ := os.ReadFile(in + ".bak"); !bytes.Equal(old, before) {
@@ -150,5 +160,111 @@ func TestAssignRefusesWholeRequest(t *testing.T) {
 	out := runOK(t, "assign", "--switch", "OOB01", "--port", "Eth1/8", "--vlans", "100", "--intent", intent, "<capture>", snap)
 	if !strings.Contains(out, "Ethernet1/8") {
 		t.Fatal(out)
+	}
+}
+
+// Both accepted Ethernet spellings identify the same physical link. Validate
+// the other peer's bundle even after its own plan has fully converged.
+func TestAssignmentReplanChecksBothPeers(t *testing.T) {
+	t.Parallel()
+	file, dir := assignmentFixture(t)
+	body, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := fabric.DecodeIntent(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := in.Regions[0]
+	const first, second = "DC1-LEF01", "DC1-LEF02"
+	a := &fabric.Attachment{
+		Kind: fabric.AttachVPC, Switch: first, PortChannel: 78, Networks: []fabric.VLAN{100},
+		Members: map[string][]string{first: {"Eth1/8"}, second: {"Ethernet1/8"}}, Access: &fabric.AccessPolicy{},
+	}
+	r.Attachments = append(r.Attachments, a)
+	if err := in.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := workflow.LoadSnapshot(t.Context(), dir, in, workflow.LoadOptions{Dimensions: workflow.AssignmentDimensions()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := workflow.PlanRequest{Fleet: f, Switches: []string{first}}
+	if b, err := workflow.PlanContext(t.Context(), req); err == nil || b != nil {
+		t.Fatalf("one-sided abbreviated vPC accepted: %v", err)
+	}
+	peer, err := f.Switch(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw, _ := r.Switch(second)
+	for _, op := range plan.Diff(plan.Compile(r, sw), peer.Config, plan.Options{}) {
+		if err := op.Apply(peer.Config); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req.Switches = []string{first, second}
+	b, err := workflow.PlanContext(t.Context(), req)
+	if err != nil || len(b.Items) != 1 || b.Unchanged != 1 || len(b.Refused) != 0 {
+		t.Fatalf("one-sided repair with converged peer: %+v, %v", b, err)
+	}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := workflow.WriteBundle(t.Context(), st, b); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := workflow.ReadBundle(t.Context(), st.Root())
+	if err != nil || saved.Items[0].Peer == nil || saved.Items[0].Peer.Device.Mgmt != peer.Mgmt {
+		t.Fatalf("lost unchanged peer baseline: %+v %v", saved, err)
+	}
+	drifted := peer.Config.Clone()
+	drifted.Fingerprint = "changed-after-review"
+	rep := workflow.Deploy(t.Context(), workflow.DeployRequest{Bundle: saved, Gate: governance.GateOptions{AckRisk: true},
+		Dial: func(mgmt netip.Addr) workflow.Switch {
+			if mgmt != peer.Mgmt {
+				t.Errorf("reached writing switch %v before guarding unchanged peer", mgmt)
+			}
+			return &unchangedPeer{cfg: drifted}
+		}})
+	if len(rep.Results) != 1 || rep.Results[0].Outcome != workflow.OutcomeDrifted || rep.Results[0].Checkpoint != "" {
+		t.Fatalf("changed peer allowed deployment: %+v", rep)
+	}
+	peer.Config.Interfaces["Ethernet1/88"] = device.Interface{Kind: device.KindEthernet, ChannelGroup: 78, Layer2: true}
+	if b, err := workflow.PlanContext(t.Context(), req); err == nil || b != nil {
+		t.Fatalf("accepted foreign bundle member on unchanged peer: %v", err)
+	}
+}
+
+type unchangedPeer struct {
+	workflow.Switch
+	cfg *device.Config
+}
+
+func (s *unchangedPeer) Read(context.Context) (*device.Config, error) { return s.cfg, nil }
+
+func TestAssignSaveRecordsAlreadyConformingPort(t *testing.T) {
+	t.Parallel()
+	intent, dir := assignmentFixture(t)
+	host := netip.MustParseAddr("192.0.2.8")
+	c := capture.Capture{Host: host}
+	for cmd, raw := range map[string]string{
+		"show running-config":       "hostname OOB01\nvlan 100\ninterface Ethernet1/8\n  switchport\n  switchport mode access\n  switchport access vlan 100\n  no shutdown\n",
+		"show interface brief":      "Ethernet VLAN Type Mode Status Reason Speed Port\nEth1/8 100 eth access up none 10G --\n",
+		"show mac address-table":    "VLAN MAC Address Type age Secure NTFY Ports\n* 100 5254.00aa.0003 dynamic 0 F F Eth1/8\n",
+		"show port-channel summary": "Group Port-channel Type Protocol Member Ports\n",
+	} {
+		c.Outputs = append(c.Outputs, capture.Output{Command: cmd, Raw: raw, RecordedAt: time.Now().UTC()})
+	}
+	if err := snapshot.WriteDir(t.Context(), filepath.Join(dir, host.String()), c); err != nil {
+		t.Fatal(err)
+	}
+	out := runOK(t, "assign", "--switch", "OOB01", "--port", "Eth1/8", "--vlans", "100", "--expect-mac", "5254.00aa.0003",
+		"--server", "registered-bmc", "--intent", intent, "<capture>", dir, "--save", "--output", t.TempDir())
+	body, err := os.ReadFile(intent)
+	if err != nil || !strings.Contains(string(body), "registered-bmc") || !strings.Contains(out, "无需下发") || strings.Contains(out, "预览完成") {
+		t.Fatalf("conforming registration: %s, %v", out, err)
 	}
 }

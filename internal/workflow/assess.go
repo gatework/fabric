@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/gatework/netops/assess"
 
@@ -25,6 +27,14 @@ type CheckRequest struct {
 	Region   string
 }
 
+func regionalSwitches(f *Fleet) map[string][]*device.Switch {
+	groups := make(map[string][]*device.Switch)
+	for _, sw := range f.Switches {
+		groups[sw.Region] = append(groups[sw.Region], sw)
+	}
+	return groups
+}
+
 // Check assesses every region of the fleet.
 func Check(ctx context.Context, req CheckRequest) (check.Report, error) {
 	a, err := check.NewAssessor(req.Policy, nxos.Profile{})
@@ -32,16 +42,18 @@ func Check(ctx context.Context, req CheckRequest) (check.Report, error) {
 		return check.Report{}, err
 	}
 	var fabrics []*check.Fabric
-	for _, name := range req.Fleet.Regions() {
+	regions := regionalSwitches(req.Fleet)
+	var prev map[string]*device.Switch
+	if req.Previous != nil {
+		prev = req.Previous.ByKey()
+	}
+	for _, name := range slices.Sorted(maps.Keys(regions)) {
 		if req.Region != "" && name != req.Region {
 			continue
 		}
-		f := &check.Fabric{Name: name, Switches: req.Fleet.Members(name), Baseline: req.Baseline}
+		f := &check.Fabric{Name: name, Switches: regions[name], Baseline: req.Baseline, Previous: prev}
 		if req.Fleet.Intent != nil {
 			f.Intent, _ = req.Fleet.Intent.Region(name)
-		}
-		if req.Previous != nil {
-			f.Previous = req.Previous.ByKey()
 		}
 		fabrics = append(fabrics, f)
 	}
@@ -72,8 +84,9 @@ func assessAll(ctx context.Context, a *check.Assessor, fabrics []*check.Fabric) 
 func Adopt(f *Fleet) (*fabric.Intent, []adopt.Conflict) {
 	in := &fabric.Intent{Schema: fabric.IntentSchema}
 	conflicts := []adopt.Conflict{}
-	for _, name := range f.Regions() {
-		rep := adopt.Region(name, f.Members(name))
+	regions := regionalSwitches(f)
+	for _, name := range slices.Sorted(maps.Keys(regions)) {
+		rep := adopt.Region(name, regions[name])
 		in.Regions = append(in.Regions, rep.Region)
 		conflicts = append(conflicts, rep.Conflicts...)
 	}
@@ -83,8 +96,9 @@ func Adopt(f *Fleet) (*fabric.Intent, []adopt.Conflict) {
 // DeriveBaseline drafts a baseline from the fleet's majority.
 func DeriveBaseline(f *Fleet) *baseline.Profile {
 	var groups []baseline.Group
-	for _, name := range f.Regions() {
-		groups = append(groups, baseline.Group{Region: name, Switches: f.Members(name)})
+	regions := regionalSwitches(f)
+	for _, name := range slices.Sorted(maps.Keys(regions)) {
+		groups = append(groups, baseline.Group{Region: name, Switches: regions[name]})
 	}
 	return baseline.Derive(groups)
 }

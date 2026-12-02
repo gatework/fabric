@@ -12,6 +12,7 @@ import (
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/numbering"
 	"github.com/gatework/fabric/provision"
 )
 
@@ -23,7 +24,9 @@ const (
 func cabledSwitch(name string, ports ...int) *device.Switch {
 	address := map[string]string{leafA: "198.51.100.11", leafB: "198.51.100.12", "BMC-SW": "203.0.113.8"}
 	s := &device.Switch{Identity: device.Identity{Name: name, Mgmt: netip.MustParseAddr(address[name])}, Config: device.NewConfig()}
-	for _, dim := range []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs} {
+	s.Config.Hostname = name
+	s.State.VPC = &device.VPCStatus{DomainID: 10, PeerOK: true, KeepaliveOK: true}
+	for _, dim := range []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs, device.DimPortChannels, device.DimVPC} {
 		s.Coverage = s.Coverage.With(dim, evidence.StatusComplete)
 	}
 	for _, n := range ports {
@@ -121,13 +124,20 @@ func TestPhysicalAccessEvidence(t *testing.T) {
 	check("", "", false)
 	st.Status, st.Up = "up", true
 	check("", "", false)
-	a.State.MACs = []device.MACEntry{{Port: p, MAC: "1234.0000.abcd"}}
+	a.State.MACs = []device.MACEntry{{Port: p, MAC: "1234.0000.abcd", Type: "dynamic"}}
 	check("12:34:00:00:AB:CD", "", true)
 	check("12:34:00:00:AB:01", "", false)
 	check("12:34:00:00:AB:CD", "bmc", false)
 	a.Coverage = a.Coverage.With(device.DimCDP, evidence.StatusComplete)
 	a.State.Neighbors = []device.CDPNeighbor{{LocalPort: p, SystemName: "bmc"}}
 	check("12:34:00:00:AB:CD", "bmc", true)
+	a.State.MACs[0].PeerLearned = true
+	check("12:34:00:00:AB:CD", "", false)
+	a.State.MACs[0].PeerLearned = false
+	a.State.MACs[0].Type = "static"
+	check("12:34:00:00:AB:CD", "", false)
+	check("12:34:00:00:AB:CD", "bmc", true)
+	check("12:34:00:00:AB:CD", "another-server", false)
 	a.Coverage = a.Coverage.With(device.DimMACs, evidence.StatusPartial)
 	check("", "bmc", false)
 }
@@ -138,7 +148,7 @@ func TestSheetPreservesPrewiredIdentity(t *testing.T) {
 	const port = "Ethernet1/8"
 	a := cabledSwitch(leafA, 8)
 	a.State.Interfaces[0] = device.InterfaceStatus{Name: port, Status: "up", Up: true}
-	a.State.MACs = []device.MACEntry{{Port: port, MAC: "1234.0000.abcd"}}
+	a.State.MACs = []device.MACEntry{{Port: port, MAC: "1234.0000.abcd", Type: "dynamic"}}
 	a.State.Neighbors = []device.CDPNeighbor{{LocalPort: port, DeviceID: "server42"}}
 	a.Coverage = a.Coverage.With(device.DimCDP, evidence.StatusComplete)
 	m := provision.AccessMember{Switch: leafA, Port: "Eth1/8", ExpectedMAC: "1234.0000.abcd", ExpectedNeighbor: "server42"}
@@ -191,6 +201,29 @@ func TestQuickVPCCrossChecksPeerIdentity(t *testing.T) {
 	if _, _, err := provision.Apply(in, sheet, obs); err == nil || !strings.Contains(err.Error(), "keepalive") {
 		t.Fatalf("wrong peer address: %v", err)
 	}
+	a.Config.VPC.KeepaliveDest = b.Mgmt.String()
+	a.State.VPC.PeerOK = false
+	if _, _, err := provision.Apply(in, sheet, obs); !errors.Is(err, provision.ErrNotFound) {
+		t.Fatalf("unestablished peer accepted: %v", err)
+	}
+	a.State.VPC.PeerOK = true
+	r, _, _ := in.Locate(leafA)
+	pair, _ := r.Pair(leafA)
+	pair.PeerLink, pair.PortChannel = fabric.PeerLinkPhysical, 99
+	for i, peer := range []*device.Switch{a, b} {
+		pair.Members[i].PeerLinkPorts = []string{"Eth1/48"}
+		peer.Config.VPC.VirtualPeerLink = ""
+		peer.Config.Interfaces["port-channel99"] = device.Interface{Kind: device.KindPortChannel, PeerLink: true}
+		peer.Config.Interfaces["Ethernet1/48"] = device.Interface{Kind: device.KindEthernet, ChannelGroup: 99}
+	}
+	if err := provision.VerifyAccessPair(r, obs, leafA); err != nil {
+		t.Fatalf("valid physical peers: %v", err)
+	}
+	delete(a.Config.Interfaces, "Ethernet1/48")
+	a.Config.Interfaces["Ethernet1/47"] = device.Interface{Kind: device.KindEthernet, ChannelGroup: 99}
+	if err := provision.VerifyAccessPair(r, obs, leafA); !errors.Is(err, provision.ErrConflict) {
+		t.Fatalf("wrong physical peer-link member: %v", err)
+	}
 }
 
 func TestServerOOBWithFabricLinks(t *testing.T) {
@@ -217,5 +250,55 @@ func TestServerOOBWithFabricLinks(t *testing.T) {
 	}
 	if _, err := fabric.EncodeIntent(out); err != nil {
 		t.Fatalf("OOB intent serialization: %v", err)
+	}
+}
+
+func TestSheetRejectsReservedVLANsAndWrongHostname(t *testing.T) {
+	t.Parallel()
+	in, _ := setup(t)
+	sw := cabledSwitch(leafA, 8)
+	sw.Config.VLANs[999] = device.VLAN{VNI: 50000}
+	sw.Config.VRFs["observed-only"] = device.VRF{VNI: 60001}
+	sw.Config.VLANs[500] = device.VLAN{VNI: 60001}
+	sw.Config.VLANs[501] = device.VLAN{}
+	sw.Config.Interfaces["Vlan501"] = device.Interface{IPForward: true}
+	sw.Config.VLANs[502] = device.VLAN{}
+	sw.Config.NVEInfraVLANs = numbering.Of[uint16](502)
+	obs := provision.NewObservation([]*device.Switch{sw})
+	for _, vlan := range []string{"999", "500", "501", "502"} {
+		link := provision.AccessLink{VLANs: vlan, Members: []provision.AccessMember{{Switch: leafA, Port: "auto"}}}
+		if _, _, err := provision.Apply(in, provision.AssignmentSheet{Links: []provision.AccessLink{link}}, obs); err == nil {
+			t.Fatalf("assigned reserved VLAN %s", vlan)
+		}
+	}
+	sw.Config.Hostname = "existing-switch"
+	sheet := provision.AssignmentSheet{Links: []provision.AccessLink{{VLANs: "100", Members: []provision.AccessMember{{Switch: leafA, Port: "auto"}}}}}
+	if _, _, err := provision.Apply(in, sheet, obs); !errors.Is(err, provision.ErrConflict) {
+		t.Fatalf("accepted unregistered hostname: %v", err)
+	}
+	_, inventory, _ := in.Locate(leafA)
+	inventory.Aliases = []string{"EXISTING-SWITCH"}
+	if _, _, err := provision.Apply(in, sheet, obs); err != nil {
+		t.Fatalf("declared hostname alias: %v", err)
+	}
+}
+
+func TestRuntimeBundleNumberClaims(t *testing.T) {
+	t.Parallel()
+	sw := cabledSwitch(leafA, 8)
+	sw.State.Interfaces = append(sw.State.Interfaces, device.InterfaceStatus{Name: "Po3"})
+	sw.State.PortChannels = []device.PortChannel{{Group: 4}}
+	sw.State.VPC.Members = []device.VPCMember{{ID: 5, Port: "Po6"}}
+	for _, id := range []int{3, 4, 5, 6} {
+		if err := provision.CheckAccessBundleNumber(sw, id, true); !errors.Is(err, provision.ErrInUse) {
+			t.Fatalf("claim %d: %v", id, err)
+		}
+	}
+	if err := provision.CheckAccessBundleNumber(sw, 7, true); err != nil {
+		t.Fatal(err)
+	}
+	sw.Coverage = sw.Coverage.With(device.DimPortChannels, evidence.StatusPartial)
+	if err := provision.CheckAccessBundleNumber(sw, 7, false); !errors.Is(err, provision.ErrNotFound) {
+		t.Fatalf("unknown Po summary: %v", err)
 	}
 }

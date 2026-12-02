@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/gatework/netops/assess"
@@ -21,22 +22,47 @@ import (
 
 // Status runs the assessment and summarizes health per switch and region.
 func Status(ctx context.Context, req CheckRequest) (status.Report, check.Report, error) {
-	rep, err := Check(ctx, req)
-	if err != nil {
-		return status.Report{}, rep, err
-	}
-	var inputs []status.Input
-	for _, name := range req.Fleet.Regions() {
-		if req.Region != "" && name != req.Region {
-			continue
+	groups := regionalSwitches(req.Fleet)
+	inputs := make(map[string]status.Input)
+	for name, switches := range groups {
+		if req.Region == "" || req.Region == name {
+			inputs[name] = status.Input{Name: name, Switches: switches}
 		}
-		in := status.Input{Name: name, Switches: req.Fleet.Members(name), Findings: regionFindings(rep, req.Fleet, name)}
-		if req.Fleet.Intent != nil {
-			in.Intent, _ = req.Fleet.Intent.Region(name)
-		}
-		inputs = append(inputs, in)
 	}
-	return status.Build(inputs), rep, nil
+	hasObservations := len(inputs) > 0
+	if req.Fleet.Intent != nil {
+		for _, r := range req.Fleet.Intent.Regions {
+			if req.Region != "" && req.Region != r.Name {
+				continue
+			}
+			in := inputs[r.Name]
+			in.Name, in.Intent = r.Name, r
+			in.Expected = make([]*fabric.Switch, 0, len(r.Switches))
+			for _, sw := range r.Switches {
+				if req.Fleet.selected == nil || req.Fleet.selected[sw.Mgmt.Addr] {
+					in.Expected = append(in.Expected, sw)
+				}
+			}
+			if len(in.Switches) > 0 || len(in.Expected) > 0 {
+				inputs[r.Name] = in
+			}
+		}
+	}
+	var rep check.Report
+	if hasObservations || len(inputs) == 0 {
+		var err error
+		rep, err = Check(ctx, req)
+		if err != nil {
+			return status.Report{}, rep, err
+		}
+	}
+	ordered := make([]status.Input, 0, len(inputs))
+	for _, name := range slices.Sorted(maps.Keys(inputs)) {
+		in := inputs[name]
+		in.Findings = regionFindings(rep, req.Fleet, name)
+		ordered = append(ordered, in)
+	}
+	return status.Build(ordered), rep, nil
 }
 
 func regionFindings(rep check.Report, f *Fleet, region string) []assess.Finding {

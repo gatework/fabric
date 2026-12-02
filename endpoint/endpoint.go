@@ -23,6 +23,8 @@ type Location struct {
 	// Local is set where the host is attached; Port is then its port.
 	Local bool   `json:"local"`
 	Port  string `json:"port,omitempty"`
+	// PeerLearned records a MAC learned through the vPC peer link.
+	PeerLearned bool `json:"peer_learned,omitempty"`
 	// VTEP and Owners name the remote VTEP and the switches behind it.
 	VTEP     string   `json:"vtep,omitempty"`
 	Owners   []string `json:"owners,omitempty"`
@@ -39,18 +41,23 @@ type Region struct {
 	Peers map[string]string
 }
 
+type regionVTEP struct{ region, address string }
+
 // Index locates hosts across regions.
 type Index struct {
-	byMAC   map[fabric.MAC][]Location
-	byLocal map[string][]Location
-	byIP    map[string][]fabric.MAC
-	owners  map[string][]string
-	peers   map[string]string
+	byMAC      map[fabric.MAC][]Location
+	byLocal    map[string][]Location
+	byIP       map[string][]fabric.MAC
+	owners     map[regionVTEP][]string
+	peers      map[string]string
+	missingMAC []string
+	missingIP  []string
+	claims     ipClaims
 }
 
 // Build indexes every switch whose tables were collected.
 func Build(regions []Region) *Index {
-	x := &Index{byMAC: map[fabric.MAC][]Location{}, byLocal: map[string][]Location{}, byIP: map[string][]fabric.MAC{}, owners: map[string][]string{}, peers: map[string]string{}}
+	x := &Index{byMAC: map[fabric.MAC][]Location{}, byLocal: map[string][]Location{}, byIP: map[string][]fabric.MAC{}, owners: map[regionVTEP][]string{}, peers: map[string]string{}, claims: ipClaims{}}
 	for _, r := range regions {
 		maps.Copy(x.peers, r.Peers)
 		for _, sw := range r.Switches {
@@ -58,16 +65,22 @@ func Build(regions []Region) *Index {
 				continue
 			}
 			if a, ok := sw.Config.VTEPAddress(); ok {
-				x.owners[a.String()] = append(x.owners[a.String()], sw.Name)
+				x.owners[regionVTEP{r.Name, a.String()}] = append(x.owners[regionVTEP{r.Name, a.String()}], sw.Name)
 			}
 			if a, ok := sw.Config.PIPAddress(); ok && a.String() != "" {
-				x.owners[a.String()] = appendOnce(x.owners[a.String()], sw.Name)
+				x.owners[regionVTEP{r.Name, a.String()}] = appendOnce(x.owners[regionVTEP{r.Name, a.String()}], sw.Name)
 			}
 		}
 	}
 	for _, r := range regions {
 		for _, sw := range r.Switches {
 			x.add(r.Name, sw)
+			if !sw.Has(device.DimMACs) || !sw.Has(device.DimL2Routes) || !sw.Has(device.DimMACIPs) {
+				x.missingMAC = append(x.missingMAC, sw.Name)
+			}
+			if !sw.Has(device.DimMACIPs) {
+				x.missingIP = append(x.missingIP, sw.Name)
+			}
 		}
 	}
 	for _, locs := range x.byMAC {
@@ -93,23 +106,40 @@ func appendOnce(list []string, s string) []string {
 
 func vniOf(cfg *device.Config, topology string) (fabric.VLAN, fabric.VNI) {
 	v, err := fabric.ParseVLAN(topology)
-	if err != nil || cfg == nil {
+	if err != nil {
 		return 0, 0
+	}
+	if cfg == nil {
+		return v, 0
 	}
 	return v, cfg.VLANs[v].VNI
 }
 
-// localPorts maps MACs learned on the switch's own ports to the port.
-func localPorts(sw *device.Switch) map[fabric.MAC]string {
-	out := map[fabric.MAC]string{}
+type vlanMAC struct {
+	vlan fabric.VLAN
+	mac  fabric.MAC
+}
+
+// localPorts indexes physical observations in each forwarding VLAN.
+func localPorts(sw *device.Switch) map[vlanMAC]string {
+	out := map[vlanMAC]string{}
+	add := func(key vlanMAC, port string) {
+		name, _ := device.CanonicalInterface(port)
+		if old, ok := out[key]; ok && old != name {
+			out[key] = ""
+			return
+		}
+		out[key] = name
+	}
 	for _, e := range sw.State.MACs {
-		if e.RemoteVTEP == "" && e.Port != "" && !strings.Contains(e.Port, " ") {
-			out[e.MAC] = e.Port
+		if !e.PeerLearned && e.RemoteVTEP == "" && e.Port != "" && !strings.Contains(e.Port, " ") {
+			add(vlanMAC{e.VLAN, e.MAC}, e.Port)
 		}
 	}
 	for _, e := range sw.State.L2Routes {
 		if e.Producer == "Local" && len(e.NextHops) > 0 {
-			out[e.MAC], _ = device.CanonicalInterface(e.NextHops[0])
+			vlan, _ := vniOf(sw.Config, e.Topology)
+			add(vlanMAC{vlan, e.MAC}, e.NextHops[0])
 		}
 	}
 	return out
@@ -122,18 +152,36 @@ type Result struct {
 	Attached  []Location   `json:"attached"`
 	Remote    []Location   `json:"remote"`
 	Anomalies []string     `json:"anomalies,omitempty"`
+	Missing   []string     `json:"missing,omitempty"`
 }
 
 // Lookup finds a MAC (any common notation) or an IP address.
 func (x *Index) Lookup(query string) Result {
 	res := Result{Query: query}
+	ip := ""
 	if mac, err := fabric.ParseMAC(query); err == nil {
 		res.MACs = []fabric.MAC{mac}
+		res.Missing = slices.Clone(x.missingMAC)
 	} else if a, err := netip.ParseAddr(query); err == nil {
-		res.MACs = x.byIP[a.String()]
+		ip = a.String()
+		res.MACs = slices.Clone(x.byIP[ip])
+		res.Missing = slices.Clone(x.missingIP)
 	}
 	for _, m := range res.MACs {
-		for _, l := range x.byMAC[m] {
+		locs := x.byMAC[m]
+		var domains map[segment]bool
+		if ip != "" {
+			domains = map[segment]bool{}
+			for _, l := range locs {
+				if l.IP == ip {
+					domains[l.segment()] = true
+				}
+			}
+		}
+		for _, l := range locs {
+			if ip != "" && (l.IP != "" && l.IP != ip || !domains[l.segment()]) {
+				continue
+			}
 			if l.Local {
 				res.Attached = append(res.Attached, l)
 			} else {
@@ -143,13 +191,26 @@ func (x *Index) Lookup(query string) Result {
 	}
 	sortLocations(res.Attached)
 	sortLocations(res.Remote)
-	res.Anomalies = x.anomalies(res)
+	res.Anomalies = x.anomalies(res, ip)
 	return res
+}
+
+type segment struct {
+	region string
+	vni    fabric.VNI
+	vlan   fabric.VLAN
+}
+
+func (l Location) segment() segment {
+	if l.VNI != 0 {
+		return segment{region: l.Region, vni: l.VNI}
+	}
+	return segment{region: l.Region, vlan: l.VLAN}
 }
 
 func sortLocations(ls []Location) {
 	slices.SortFunc(ls, func(a, b Location) int {
-		return cmp.Or(cmp.Compare(a.Region, b.Region), cmp.Compare(a.Switch, b.Switch), cmp.Compare(a.MAC, b.MAC))
+		return cmp.Or(cmp.Compare(a.Region, b.Region), cmp.Compare(a.Switch, b.Switch), cmp.Compare(a.MAC, b.MAC), cmp.Compare(a.VLAN, b.VLAN), device.ComparePorts(a.Port, b.Port), cmp.Compare(a.IP, b.IP))
 	})
 }
 
@@ -162,15 +223,7 @@ func joinMACs(ms []fabric.MAC) string {
 }
 
 // DuplicateIPs lists IPs announced with more than one MAC.
-func (x *Index) DuplicateIPs() map[string][]fabric.MAC {
-	out := map[string][]fabric.MAC{}
-	for ip, macs := range x.byIP {
-		if len(macs) > 1 && ip != "" {
-			out[ip] = macs
-		}
-	}
-	return out
-}
+func (x *Index) DuplicateIPs() map[string][]fabric.MAC { return x.claims.duplicates() }
 
 // Count returns the number of distinct MACs and IPs indexed.
 func (x *Index) Count() (macs, ips int) { return len(x.byMAC), len(x.byIP) }
@@ -178,6 +231,9 @@ func (x *Index) Count() (macs, ips int) { return len(x.byMAC), len(x.byIP) }
 // AttachedOn returns the MACs attached locally on the switch in vlan, or
 // on any VLAN when vlan is zero; port, when set, limits to that port.
 func (x *Index) AttachedOn(sw string, vlan fabric.VLAN, port string) int {
+	if port != "" {
+		port, _ = device.CanonicalInterface(port)
+	}
 	seen := map[fabric.MAC]bool{}
 	for _, l := range x.byLocal[sw] {
 		if (vlan == 0 || l.VLAN == vlan) && (port == "" || l.Port == port) {
@@ -188,7 +244,20 @@ func (x *Index) AttachedOn(sw string, vlan fabric.VLAN, port string) int {
 }
 
 func (x *Index) add(region string, sw *device.Switch) {
-	seen := map[fabric.MAC]bool{}
+	type placement struct {
+		vlanMAC
+		local      bool
+		port, vtep string
+	}
+	seen := map[placement]bool{}
+	record := func(loc Location, withIP bool) {
+		k := placement{vlanMAC{loc.VLAN, loc.MAC}, loc.Local, loc.Port, loc.VTEP}
+		if !withIP && seen[k] {
+			return
+		}
+		x.byMAC[loc.MAC] = append(x.byMAC[loc.MAC], loc)
+		seen[k] = true
+	}
 	ports := localPorts(sw)
 	for _, e := range sw.State.MACIPs {
 		vlan, vni := vniOf(sw.Config, e.Topology)
@@ -196,25 +265,21 @@ func (x *Index) add(region string, sw *device.Switch) {
 			Producer: e.Producer, Sequence: e.Sequence, Flags: e.Flags}
 		x.place(&loc, e.NextHops, e.Producer)
 		if loc.Local && loc.Port == "" {
-			loc.Port = ports[e.MAC]
+			loc.Port = ports[vlanMAC{vlan, e.MAC}]
 		}
-		x.byMAC[e.MAC] = append(x.byMAC[e.MAC], loc)
+		record(loc, true)
 		x.byIP[e.IP] = append(x.byIP[e.IP], e.MAC)
-		seen[e.MAC] = true
+		x.claims.add(sw, region, e)
 	}
 	for _, e := range sw.State.L2Routes {
-		if seen[e.MAC] {
-			continue
-		}
 		vlan, vni := vniOf(sw.Config, e.Topology)
 		loc := Location{Region: region, Switch: sw.Name, VLAN: vlan, VNI: vni, MAC: e.MAC,
 			Producer: e.Producer, Sequence: e.Sequence, Flags: e.Flags}
 		x.place(&loc, e.NextHops, e.Producer)
-		x.byMAC[e.MAC] = append(x.byMAC[e.MAC], loc)
-		seen[e.MAC] = true
+		record(loc, false)
 	}
 	for _, e := range sw.State.MACs {
-		if seen[e.MAC] || e.VLAN == 0 {
+		if e.VLAN == 0 {
 			continue
 		}
 		loc := Location{Region: region, Switch: sw.Name, VLAN: e.VLAN, MAC: e.MAC, Producer: "mac-table"}
@@ -222,11 +287,20 @@ func (x *Index) add(region string, sw *device.Switch) {
 			loc.VNI = sw.Config.VLANs[e.VLAN].VNI
 		}
 		if e.RemoteVTEP != "" {
-			loc.VTEP, loc.Owners = e.RemoteVTEP, x.owners[e.RemoteVTEP]
+			loc.VTEP, loc.Owners = e.RemoteVTEP, x.owners[regionVTEP{region, e.RemoteVTEP}]
+		} else if e.PeerLearned {
+			loc.PeerLearned = true
+			if peer := x.peers[sw.Name]; peer != "" {
+				loc.Owners = []string{peer}
+			}
 		} else {
-			loc.Local, loc.Port = true, e.Port
+			port, kind := device.CanonicalInterface(e.Port)
+			if kind != device.KindEthernet && kind != device.KindPortChannel {
+				continue
+			}
+			loc.Local, loc.Port = true, port
 		}
-		x.byMAC[e.MAC] = append(x.byMAC[e.MAC], loc)
+		record(loc, false)
 	}
 }
 
@@ -239,74 +313,99 @@ func (x *Index) place(loc *Location, hops []string, producer string) {
 			loc.Port, _ = device.CanonicalInterface(hops[0])
 		}
 	case len(hops) > 0:
-		loc.VTEP, loc.Owners = hops[0], x.owners[hops[0]]
+		loc.VTEP, loc.Owners = hops[0], x.owners[regionVTEP{loc.Region, hops[0]}]
 	}
 }
 
-func (x *Index) anomalies(res Result) []string {
+func (x *Index) anomalies(res Result, ip string) []string {
 	var out []string
 	if len(res.MACs) > 1 {
-		out = append(out, fmt.Sprintf("IP 对应 %d 个 MAC：%s", len(res.MACs), joinMACs(res.MACs)))
-	}
-	for _, m := range res.MACs {
-		if sites := x.localSites(m); len(sites) > 1 {
-			out = append(out, fmt.Sprintf("MAC %s 在非 vPC 对端的多台交换机本地学习：%s", m, strings.Join(sites, "、")))
-		}
-		for _, l := range x.byMAC[m] {
-			if strings.Contains(l.Flags, "Dup") || strings.Contains(l.Flags, "PF") {
-				out = append(out, fmt.Sprintf("MAC %s 在 %s 被 EVPN 标记为重复/冻结（%s）", m, l.Switch, l.Flags))
-				break
-			}
+		if macs := x.claims.duplicates()[ip]; len(macs) > 1 {
+			out = append(out, fmt.Sprintf("IP 对应 %d 个 MAC：%s", len(macs), joinMACs(macs)))
 		}
 	}
-	return out
-}
-
-// localSites groups the switches that learned m locally, a vPC pair
-// counting as one site.
-func (x *Index) localSites(m fabric.MAC) []string {
-	sites := map[string]bool{}
-	for _, l := range x.byMAC[m] {
-		if !l.Local {
-			continue
+	type host struct {
+		mac     fabric.MAC
+		segment segment
+	}
+	sites := map[host]map[string]bool{}
+	for _, l := range res.Attached {
+		key := host{l.MAC, l.segment()}
+		if sites[key] == nil {
+			sites[key] = map[string]bool{}
 		}
 		site := l.Switch
-		if p, ok := x.peers[l.Switch]; ok && p < site {
-			site = p + "+" + site
-		} else if ok {
-			site = site + "+" + p
+		if peer := x.peers[l.Switch]; peer != "" {
+			site = min(l.Switch, peer) + "+" + max(l.Switch, peer)
 		}
-		sites[site] = true
+		sites[key][site] = true
 	}
-	return slices.Sorted(maps.Keys(sites))
+	for h, places := range sites {
+		if len(places) > 1 {
+			out = append(out, fmt.Sprintf("MAC %s 在非 vPC 对端的多台交换机本地学习：%s", h.mac, strings.Join(slices.Sorted(maps.Keys(places)), "、")))
+		}
+	}
+	for _, ls := range [][]Location{res.Attached, res.Remote} {
+		for _, l := range ls {
+			if strings.Contains(l.Flags, "Dup") || strings.Contains(l.Flags, "PF") {
+				out = append(out, fmt.Sprintf("MAC %s 在 %s 被 EVPN 标记为重复/冻结（%s）", l.MAC, l.Switch, l.Flags))
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
-// DuplicateIPs finds IPs announced with more than one MAC straight from
-// the switches' MAC-IP tables, without building an index.
-func DuplicateIPs(switches []*device.Switch) map[string][]fabric.MAC {
-	byIP := map[string]fabric.MAC{}
-	out := map[string][]fabric.MAC{}
-	for _, sw := range switches {
-		for _, e := range sw.State.MACIPs {
-			if e.IP == "" {
-				continue
-			}
-			first, seen := byIP[e.IP]
-			switch {
-			case !seen:
-				byIP[e.IP] = e.MAC
-			case first != e.MAC:
-				if !slices.Contains(out[e.IP], first) {
-					out[e.IP] = append(out[e.IP], first)
-				}
-				if !slices.Contains(out[e.IP], e.MAC) {
-					out[e.IP] = append(out[e.IP], e.MAC)
-				}
-			}
+// A VRF scopes routed addresses. Without one, an address is visible within
+// its bridge domain (a VNI can map to different local VLAN numbers).
+type scopedIP struct {
+	segment segment
+	vrf     string
+	ip      string
+}
+
+type ipClaims map[scopedIP][]fabric.MAC
+
+func (claims ipClaims) add(sw *device.Switch, region string, route device.MACIPRoute) {
+	if route.IP == "" {
+		return
+	}
+	vlan, vni := vniOf(sw.Config, route.Topology)
+	l := Location{Region: region, VLAN: vlan, VNI: vni}
+	k := scopedIP{segment: l.segment(), ip: route.IP}
+	if sw.Config != nil {
+		if vrf := sw.Config.Interfaces["Vlan"+vlan.String()].VRF; vrf != "" {
+			k.vrf = vrf
+			k.segment = segment{region: region}
 		}
 	}
-	for ip := range out {
-		slices.Sort(out[ip])
+	if !slices.Contains(claims[k], route.MAC) {
+		claims[k] = append(claims[k], route.MAC)
+	}
+}
+
+func (claims ipClaims) duplicates() map[string][]fabric.MAC {
+	out := map[string][]fabric.MAC{}
+	for k, macs := range claims {
+		if len(macs) > 1 {
+			out[k.ip] = append(out[k.ip], macs...)
+		}
+	}
+	for ip, macs := range out {
+		slices.Sort(macs)
+		out[ip] = slices.Compact(macs)
 	}
 	return out
+}
+
+// DuplicateIPs finds addresses claimed by different MACs in the same
+// region and routing or bridging domain without building a location index.
+func DuplicateIPs(switches []*device.Switch) map[string][]fabric.MAC {
+	claims := ipClaims{}
+	for _, sw := range switches {
+		for _, e := range sw.State.MACIPs {
+			claims.add(sw, sw.Region, e)
+		}
+	}
+	return claims.duplicates()
 }

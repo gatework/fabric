@@ -94,7 +94,7 @@ func outliers[K comparable, V comparable](f *Fabric, sub func(K) assess.Subject,
 		}
 		want, ok := a.Value, true
 		devs := a.Outliers
-		if a.Tied || a.Count < 2 {
+		if a.Tied || a.Count <= len(members)/2 {
 			// No clear majority: every member is in question.
 			var zero V
 			want, ok, devs = zero, false, members
@@ -203,6 +203,7 @@ func vtepReachability(f *Fabric, sub assess.Subject) []assess.Finding {
 		all[a] = true
 	}
 	var out []assess.Finding
+	ordered := slices.Sorted(maps.Keys(all))
 	for _, sw := range f.VTEPs() {
 		own, ok := addrs[sw.Name]
 		if !ok || len(sw.Config.Segments()) == 0 {
@@ -213,7 +214,7 @@ func vtepReachability(f *Fabric, sub assess.Subject) []assess.Finding {
 			seen[p.Peer] = true
 		}
 		var missing []string
-		for _, a := range slices.Sorted(maps.Keys(all)) {
+		for _, a := range ordered {
 			if a != own && !seen[a] {
 				missing = append(missing, a)
 			}
@@ -242,6 +243,7 @@ func rrSessions(f *Fabric, sub assess.Subject) []assess.Finding {
 		names[n] = true
 	}
 	var out []assess.Finding
+	ordered := slices.Sorted(maps.Keys(names))
 	for _, sw := range f.VTEPs() {
 		up := map[string]bool{}
 		for _, n := range sw.State.BGP.Neighbors {
@@ -250,7 +252,7 @@ func rrSessions(f *Fabric, sub assess.Subject) []assess.Finding {
 			}
 		}
 		var missing []string
-		for _, n := range slices.Sorted(maps.Keys(names)) {
+		for _, n := range ordered {
 			if !up[n] {
 				missing = append(missing, n)
 			}
@@ -379,7 +381,12 @@ func regression(f *Fabric, sub assess.Subject) []assess.Finding {
 			continue
 		}
 		s := sub.Child("switch", sw.Name)
-		out = append(out, lost(s, "NVE 对端", upPeers(prev), upPeers(sw))...)
+		if sw.Role == fabric.RoleOOB {
+			continue
+		}
+		if sw.Role.VTEP() || !sw.Role.Valid() {
+			out = append(out, lost(s, "NVE 对端", upPeers(prev), upPeers(sw))...)
+		}
 		out = append(out, lost(s, "EVPN 会话", establishedSessions(prev), establishedSessions(sw))...)
 		out = append(out, lost(s, "OSPF 邻居", fullNeighbors(prev), fullNeighbors(sw))...)
 	}

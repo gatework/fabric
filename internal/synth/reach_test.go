@@ -1,9 +1,13 @@
 package synth_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/gatework/netops/evidence"
+
+	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/endpoint"
 	"github.com/gatework/fabric/reach"
@@ -113,5 +117,30 @@ func TestTraceBreaksOnAnUnderlayBelowStandardFrames(t *testing.T) {
 	}
 	if tr.Break == nil || !strings.HasPrefix(tr.Break.Step, "MTU") {
 		t.Fatalf("break = %+v", tr.Break)
+	}
+}
+
+func TestUnknownForwardingModeCannotPass(t *testing.T) {
+	t.Parallel()
+	var switches []*device.Switch
+	for i, vlan := range []fabric.VLAN{100, 200} {
+		name := fmt.Sprintf("leaf%d", i)
+		port := "Ethernet1/1"
+		vni := fabric.VNI(10000 + vlan)
+		sw := &device.Switch{Identity: device.Identity{Name: name}, Config: device.NewConfig()}
+		sw.Config.VLANs[vlan] = device.VLAN{VNI: vni}
+		sw.Config.Interfaces[port] = device.Interface{Name: port, Kind: device.KindEthernet, Layer2: true, AccessVLAN: vlan}
+		sw.State.Interfaces = []device.InterfaceStatus{{Name: port, Up: true, Status: "up"}}
+		sw.State.MACs = []device.MACEntry{{MAC: fabric.MAC(fmt.Sprintf("0000.0000.000%d", i)), VLAN: vlan, Port: port}}
+		sw.State.NVEVNIs = []device.NVEVNI{{VNI: vni, Up: true}}
+		for _, d := range []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimNVEVNIs, device.DimMACs} {
+			sw.Coverage = sw.Coverage.With(d, evidence.StatusComplete)
+		}
+		switches = append(switches, sw)
+	}
+	fab := reach.Fabric{Index: endpoint.Build([]endpoint.Region{{Name: "r", Switches: switches}}), Switches: switches}
+	tr, err := fab.Trace("0000.0000.0000", "0000.0000.0001")
+	if err != nil || tr.Mode != reach.ModeUnknown || tr.Verdict != topology.VerdictUnknown {
+		t.Fatalf("%+v %v", tr, err)
 	}
 }

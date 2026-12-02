@@ -62,15 +62,19 @@ func (c *Client) CollectCapture(ctx context.Context) (capture.Capture, error) {
 		if err != nil {
 			return err
 		}
+		var commands []string
 		for _, p := range nxos.EffectiveProbes(cfg, nil)[1:] {
-			got, err := readCommands(ctx, s, []string{p.Command})
-			out.Outputs = append(out.Outputs, got.Outputs...)
-			if err != nil {
-				return err
-			}
+			commands = append(commands, p.Command)
 		}
-		raw, err := s.Collect(ctx, nxos.RawCaptures())
-		out.Outputs = append(out.Outputs, raw.Outputs...)
+		// A command rejection leaves the session synchronized. Collect later
+		// tables and supplementary receipts until the transport itself fails.
+		runtime, err := readCommands(ctx, s, commands)
+		out.Outputs = append(out.Outputs, runtime.Outputs...)
+		if canContinue(ctx, s, err) {
+			raw, rawErr := s.Collect(ctx, nxos.RawCaptures())
+			out.Outputs = append(out.Outputs, raw.Outputs...)
+			err = errors.Join(err, rawErr)
+		}
 		return err
 	})
 	return out, err

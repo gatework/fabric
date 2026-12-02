@@ -98,6 +98,8 @@ type Input struct {
 	Name     string
 	Intent   *fabric.Region
 	Switches []*device.Switch
+	// Expected is the selected inventory. A nil slice uses all switches in Intent.
+	Expected []*fabric.Switch
 	// Findings are the assessment findings; each is attributed to the
 	// switch named in its subject.
 	Findings []assess.Finding
@@ -114,21 +116,35 @@ func Build(regions []Input) Report {
 
 func region(in Input) Region {
 	r := Region{Name: in.Name, Levels: map[string]int{}}
-	vteps := vtepAddresses(in.Switches)
-	spines := routerIDs(in.Switches, func(r fabric.Role) bool { return r == fabric.RoleSpine })
-	vtepIDs := routerIDs(in.Switches, fabric.Role.VTEP)
+	p := expectedPeers(in)
 	byName := findingsBySwitch(in.Findings)
+	seen := make(map[string]bool, len(in.Switches))
 	total, known := 0, 0
 	r.Worst = 100
 	for _, sw := range in.Switches {
-		s := health(in, sw, peers{vteps: vteps, spines: spines, vtepIDs: vtepIDs}, byName[sw.Name])
+		seen[sw.Name] = true
+		s := health(in, sw, p, byName[sw.Name])
 		r.Switches = append(r.Switches, s)
 		r.Levels[s.Level.String()]++
 		if s.Level != LevelUnknown {
 			total += s.Score
 			known++
 			r.Worst = min(r.Worst, s.Score)
+			r.Level = max(r.Level, s.Level)
 		}
+	}
+	expected := in.Expected
+	if expected == nil && in.Intent != nil {
+		expected = in.Intent.Switches
+	}
+	for _, sw := range expected {
+		if !seen[sw.Name] {
+			r.Switches = append(r.Switches, Switch{Name: sw.Name, Region: in.Name, Role: sw.Role, Level: LevelUnknown, Missing: []evidence.Dimension{device.DimConfig}})
+			r.Levels[LevelUnknown.String()]++
+		}
+	}
+	if r.Level == LevelHealthy && r.Levels[LevelUnknown.String()] > 0 {
+		r.Level = LevelUnknown
 	}
 	slices.SortFunc(r.Switches, func(a, b Switch) int { return cmp.Or(cmp.Compare(a.Score, b.Score), cmp.Compare(a.Name, b.Name)) })
 	if known == 0 {
@@ -136,7 +152,6 @@ func region(in Input) Region {
 		return r
 	}
 	r.Mean = total / known
-	r.Level = levelOf(r.Worst, false)
 	return r
 }
 
@@ -153,26 +168,25 @@ func findingsBySwitch(fs []assess.Finding) map[string][]assess.Finding {
 	return out
 }
 
-func vtepAddresses(switches []*device.Switch) map[string]netip.Addr {
-	out := map[string]netip.Addr{}
-	for _, sw := range switches {
-		if sw.Role.VTEP() && sw.Config != nil {
+// Expected peers include declared devices outside the acquisition scope. A
+// switch without declared addresses falls back to its observed configuration.
+func expectedPeers(in Input) peers {
+	p := peers{vteps: map[string]netip.Addr{}, spines: map[string]bool{}, vtepIDs: map[string]bool{}}
+	declaredIDs := p.declaredAddresses(in.Intent)
+	for _, sw := range in.Switches {
+		if sw.Config == nil {
+			continue
+		}
+		if !declaredIDs[sw.Name] && sw.Config.BGP != nil && sw.Config.BGP.RouterID != "" {
+			p.addRouterID(sw.Role, sw.Config.BGP.RouterID)
+		}
+		if sw.Role.VTEP() && !p.vteps[sw.Name].IsValid() {
 			if a, ok := sw.Config.VTEPAddress(); ok {
-				out[sw.Name] = a
+				p.vteps[sw.Name] = a
 			}
 		}
 	}
-	return out
-}
-
-func routerIDs(switches []*device.Switch, role func(fabric.Role) bool) map[string]bool {
-	out := map[string]bool{}
-	for _, sw := range switches {
-		if role(sw.Role) && sw.Config != nil && sw.Config.BGP != nil {
-			out[sw.Config.BGP.RouterID] = true
-		}
-	}
-	return out
+	return p
 }
 
 // peers is what a switch is expected to peer with.
@@ -182,10 +196,43 @@ type peers struct {
 	vtepIDs map[string]bool
 }
 
+func (p peers) addRouterID(role fabric.Role, id string) {
+	switch {
+	case role == fabric.RoleSpine:
+		p.spines[id] = true
+	case role.VTEP():
+		p.vtepIDs[id] = true
+	}
+}
+
+func (p peers) declaredAddresses(intent *fabric.Region) map[string]bool {
+	declaredIDs := map[string]bool{}
+	if intent == nil {
+		return declaredIDs
+	}
+	for _, sw := range intent.Switches {
+		if sw.RouterID.IsValid() {
+			declaredIDs[sw.Name] = true
+			p.addRouterID(sw.Role, sw.RouterID.String())
+		}
+		if sw.Role.VTEP() && sw.VTEP.IsValid() {
+			p.vteps[sw.Name] = sw.VTEP.Addr
+		}
+	}
+	for _, pair := range intent.VPCPairs {
+		if pair.AnycastVTEP.IsValid() {
+			for _, member := range pair.Members {
+				p.vteps[member.Switch] = pair.AnycastVTEP.Addr
+			}
+		}
+	}
+	return declaredIDs
+}
+
 func health(in Input, sw *device.Switch, p peers, findings []assess.Finding) Switch {
 	s := Switch{Name: sw.Name, Region: in.Name, Role: sw.Role, Findings: map[string]int{}}
 	for _, d := range device.Dimensions() {
-		if st := sw.Coverage.Status(d); !st.Complete() && st != evidence.StatusNotRequested {
+		if st := sw.Coverage.Status(d); !st.Complete() && (st != evidence.StatusNotRequested || neededForHealth(sw, d)) {
 			s.Missing = append(s.Missing, d)
 		}
 	}
@@ -197,7 +244,10 @@ func health(in Input, sw *device.Switch, p peers, findings []assess.Finding) Swi
 	} else {
 		// Spines carry no overlay: nothing is expected there.
 		s.NVEPeers, s.VNIs = Ratio{Known: true}, Ratio{Known: true}
-		s.Sessions = sessionsTo(sw, p.vtepIDs, len(p.vtepIDs), has(device.DimBGP))
+		s.Sessions = Ratio{Known: true}
+		if sw.Role == fabric.RoleSpine {
+			s.Sessions = sessionsTo(sw, p.vtepIDs, len(p.vtepIDs), has(device.DimBGP))
+		}
 	}
 	s.OSPF = ospf(in.Intent, sw, has(device.DimOSPF))
 	s.VPC = vpc(sw, has(device.DimVPC))
@@ -213,6 +263,33 @@ func health(in Input, sw *device.Switch, p peers, findings []assess.Finding) Swi
 	}
 	s.Score, s.Level = score(s)
 	return s
+}
+
+// A missing applicable probe leaves health unknown even on config-only backups.
+func neededForHealth(sw *device.Switch, d evidence.Dimension) bool {
+	switch d {
+	case device.DimConfig:
+		return true
+	case device.DimInterfaces:
+		return sw.Role == fabric.RoleOOB
+	case device.DimNVEPeers, device.DimNVEVNIs:
+		return sw.Role.VTEP()
+	case device.DimBGP:
+		return sw.Role == fabric.RoleSpine || sw.Role.VTEP()
+	case device.DimOSPF:
+		return sw.Config != nil && len(sw.Config.OSPF) > 0
+	case device.DimVPC:
+		return sw.Config != nil && sw.Config.VPC != nil
+	case device.DimPortChannels:
+		if sw.Config != nil {
+			for _, i := range sw.Config.Interfaces {
+				if i.Kind == device.KindPortChannel {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func nvePeers(sw *device.Switch, vteps map[string]netip.Addr, known bool) Ratio {

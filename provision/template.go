@@ -36,7 +36,7 @@ func DiscoverPortStyles(in *fabric.Intent, switches []*device.Switch) (*PortCata
 	}
 	for _, sw := range slices.Sorted(maps.Keys(idx.switches)) {
 		s := idx.switches[sw]
-		for _, name := range slices.SortedFunc(maps.Keys(s.Config.Interfaces), device.ComparePorts) {
+		for _, name := range idx.ports[s] {
 			i := s.Config.Interfaces[name]
 			if !idx.hostPort(s, i) || i.ChannelGroup != 0 || c.refs[sw+":"+name] != "" {
 				continue

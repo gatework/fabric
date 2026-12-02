@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -60,15 +61,22 @@ type Numbering struct {
 
 // Switch is one managed Nexus switch.
 type Switch struct {
-	Name  string `yaml:"name" json:"name"`
-	Mgmt  Addr   `yaml:"mgmt" json:"mgmt"`
-	Role  Role   `yaml:"role" json:"role"`
-	Model string `yaml:"model,omitempty" json:"model,omitempty"`
+	Name string `yaml:"name" json:"name"`
+	// Aliases are additional running hostnames accepted at this management address.
+	Aliases []string `yaml:"aliases,omitempty" json:"aliases,omitempty"`
+	Mgmt    Addr     `yaml:"mgmt" json:"mgmt"`
+	Role    Role     `yaml:"role" json:"role"`
+	Model   string   `yaml:"model,omitempty" json:"model,omitempty"`
 	// RouterID is the loopback0 address: OSPF and BGP router-id and BGP
 	// update source. Required when the region manages its underlay.
 	RouterID Addr `yaml:"router_id,omitempty" json:"router_id,omitzero"`
 	// VTEP is the loopback1 primary address, the NVE source of a VTEP.
 	VTEP Addr `yaml:"vtep,omitempty" json:"vtep,omitzero"`
+}
+
+// MatchesHostname reports whether an observed hostname identifies this inventory switch.
+func (s *Switch) MatchesHostname(name string) bool {
+	return name != "" && (strings.EqualFold(s.Name, name) || slices.ContainsFunc(s.Aliases, func(alias string) bool { return strings.EqualFold(alias, name) }))
 }
 
 // Tenant is a routed VRF stretched over the VTEPs of a region.
@@ -289,6 +297,11 @@ func (r *Region) Hosts(t *Tenant, s *Switch) bool {
 		}
 	}
 	return !routed || s.Role == RoleBorder
+}
+
+// CoreVLAN reports whether this switch uses id for a tenant's L3VNI.
+func (r *Region) CoreVLAN(sw *Switch, id VLAN) bool {
+	return slices.ContainsFunc(r.Tenants, func(t *Tenant) bool { return t.VLAN == id && r.Hosts(t, sw) })
 }
 
 // Problem is one violated invariant of an intent.

@@ -348,7 +348,10 @@ func diffResets(d *Desired, cfg *device.Config) []Op {
 		if _, managed := d.Ports[name]; managed {
 			continue
 		}
-		ops = append(ops, ResetOp{Interface: name, Saved: i})
+		reset := ResetOp{Interface: name, Saved: i}
+		if reset.Holds(cfg) != nil {
+			ops = append(ops, reset)
+		}
 	}
 	return ops
 }

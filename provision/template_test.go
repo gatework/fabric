@@ -2,6 +2,7 @@ package provision_test
 
 import (
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -123,4 +124,63 @@ func ExampleDiscoverPortStyles() {
 	link := sheet.Links[0]
 	fmt.Println(link.Kind, link.Mode, link.VLANs)
 	// Output: port-channel access 100
+}
+
+func TestTemplateManagementKeepaliveAndPortAliases(t *testing.T) {
+	t.Parallel()
+	a := templateSwitch("a", "", "192.0.2.2")
+	b := templateSwitch("b", "", "192.0.2.1")
+	a.Mgmt = netip.MustParseAddr("192.0.2.1")
+	b.Mgmt = netip.MustParseAddr("192.0.2.2")
+	a.Config.VPC.KeepaliveVRF = "management"
+	b.Config.VPC.KeepaliveVRF = "management"
+	in := &fabric.Intent{Regions: []*fabric.Region{{Links: []*fabric.Link{{A: fabric.LinkEnd{Switch: "a", Interface: "Eth1/1"}}}}}}
+	c, err := provision.DiscoverPortStyles(in, []*device.Switch{a, b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Select([]string{"a:Ethernet1/1"}, nil); err == nil {
+		t.Fatal("uplink alias included in template catalog")
+	}
+	sheet, err := c.Select([]string{"a:Po5"}, nil)
+	if err != nil || len(sheet.Links[0].Members) != 2 || len(sheet.Links[0].Issues) > 0 {
+		t.Fatalf("management default source: %v %v", sheet, err)
+	}
+	b.Config.VPC.KeepaliveVRF = "other"
+	c, err = provision.DiscoverPortStyles(in, []*device.Switch{a, b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sheet, err = c.Select([]string{"a:Po5"}, nil)
+	if err != nil || len(sheet.Links[0].Issues) == 0 {
+		t.Fatalf("unproven nonmanagement peer: %v %v", sheet, err)
+	}
+}
+
+func TestTemplatePeerIdentityAndRegion(t *testing.T) {
+	t.Parallel()
+	a := templateSwitch("a", "2001:db8:0::1", "2001:db8::2")
+	b := templateSwitch("b", "2001:db8:0::2", "2001:db8::1")
+	c := templateSwitch("c", "2001:db8::1", "2001:db8::2")
+	d := templateSwitch("d", "2001:db8::2", "2001:db8::1")
+	in := &fabric.Intent{Regions: []*fabric.Region{
+		{Name: "first", Switches: []*fabric.Switch{{Name: "a"}, {Name: "b"}}},
+		{Name: "second", Switches: []*fabric.Switch{{Name: "c"}, {Name: "d"}}},
+	}}
+	check := func(switches []*device.Switch, matches bool) {
+		t.Helper()
+		catalog, err := provision.DiscoverPortStyles(in, switches)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sheet, err := catalog.Select([]string{"a:Po5"}, nil)
+		if err != nil || (len(sheet.Links[0].Issues) == 0) != matches {
+			t.Fatalf("pair match %t: %+v %v", matches, sheet, err)
+		}
+	}
+	check([]*device.Switch{a, b, c, d}, true)
+	check([]*device.Switch{a, d}, false)
+	a.Config.VPC.KeepaliveSource, a.Config.VPC.KeepaliveDest = "bad-source", "bad-dest"
+	b.Config.VPC.KeepaliveSource, b.Config.VPC.KeepaliveDest = "bad-dest", "bad-source"
+	check([]*device.Switch{a, b}, false)
 }

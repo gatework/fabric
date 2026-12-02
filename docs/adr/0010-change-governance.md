@@ -11,5 +11,5 @@ Status: accepted (2026-11-19)
   - major — underlay or control-plane objects, any spine, deleting objects with endpoints, more than one region, or more than 50 disturbed endpoints (tunable).
   Major changes are scheduled one switch per wave behind a canary.
 - Endpoints are counted from the snapshot's MAC tables on the VLANs and ports whose existing state changes; creations disturb nobody.
-- `change apply` passes the gate first and contacts no device when refused: expired plan; outside the window (unless `--emergency` with a reason, recorded as a bypass); missing ticket when `--require-ticket`; major change without `--ack-risk`.
-- The execution record keeps the gate decision, timings, and every switch's health before and after; `fabric change show EXECUTION_ID` renders the post-implementation review (text or Markdown) with rollback commands. `fabric change plan rollback` re-checks health around the rollback and reports what came back.
+- `change --apply` passes the gate first and contacts no device when refused: expired plan; outside the window (unless `--emergency` with a reason, recorded as a bypass); missing ticket when `--require-ticket`; major change without `--ack-risk`.
+- The execution record keeps the gate decision, timings, and every switch's health before and after; `fabric change --show EXECUTION_ID` renders the post-implementation review (text or Markdown) with rollback commands. `fabric change --plan --rollback-from` re-checks health around the rollback and reports what came back.

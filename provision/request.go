@@ -147,7 +147,7 @@ func (o *Observation) inventory(in *fabric.Intent) *Observation {
 	bound := &Observation{byName: map[string]*device.Switch{}, byMgmt: o.byMgmt}
 	for _, r := range in.Regions {
 		for _, target := range r.Switches {
-			if sw := o.byMgmt[target.Mgmt.Addr]; sw != nil && sw.Name == target.Name {
+			if sw := o.byMgmt[target.Mgmt.Addr]; sw != nil && target.MatchesHostname(sw.Config.Hostname) {
 				bound.byName[target.Name] = sw
 			}
 		}

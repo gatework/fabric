@@ -21,7 +21,7 @@ func TestApplyRequiresExplicitFullDigest(t *testing.T) {
 		e := testEnv(&out, &diag)
 		input := strings.NewReader(id + "\n")
 		e.stdin = input
-		args := []string{"change", "apply", tc.plan, "--plans", root, "--journal", ledger}
+		args := []string{"change", "--apply", tc.plan, "--plans", root, "--journal", ledger}
 		if tc.confirm != "" {
 			args = append(args, "--confirm", tc.confirm)
 		}
@@ -31,5 +31,49 @@ func TestApplyRequiresExplicitFullDigest(t *testing.T) {
 	}
 	if _, err := os.Stat(ledger); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("execution store after rejected confirmations: %v", err)
+	}
+}
+
+func TestChangeModesRejectConflictsBeforeIO(t *testing.T) {
+	t.Parallel()
+	id := strings.Repeat("b", 64)
+	missing := filepath.Join(t.TempDir(), "absent")
+	for _, args := range [][]string{
+		{"--show", id, "--apply", id, "--confirm", id},
+		{"--plan", "--apply", id, "--confirm", id},
+		{"--verify", "attempt", "--emergency"},
+		{"--apply", id, "--confirm", id, "--prune"},
+		{"--show", id, "--snapshot", id},
+		{"--show", "bad-id"},
+		{"--verify", strings.Repeat("A", 32)},
+		{"--apply", id, "--confirm", id, "--lease-ttl", "0s"},
+		{"--apply", id, "--confirm", id, "--rollback-from", "attempt"},
+		{"--plan", "--rollback-from", "attempt"},
+		{"--plan", "--rollback-from", "attempt", "--switch", "192.0.2.1"},
+		{"--rollback-from", "attempt", "--switch", "192.0.2.1"},
+		{"apply", id, "--confirm", id},
+	} {
+		var out, diag bytes.Buffer
+		e := testEnv(&out, &diag)
+		args = append([]string{"change", "--no-settings", "--plans", missing, "--journal", missing}, args...)
+		if code := run(t.Context(), args, e); code != ExitError || out.Len() != 0 {
+			t.Errorf("%v: exit %d, stdout %q, stderr %q", args, code, out.String(), diag.String())
+		}
+	}
+	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid arguments created execution state: %v", err)
+	}
+}
+
+func TestChangeHelpListsAllModes(t *testing.T) {
+	t.Parallel()
+	code, out, diag := runCLI(t, "change", "--help")
+	if code != ExitOK || diag != "" {
+		t.Fatalf("change help: %d, %s", code, diag)
+	}
+	for _, flag := range []string{"--plan", "--show", "--apply", "--verify", "--rollback-from", "--confirm"} {
+		if !strings.Contains(out, flag) {
+			t.Errorf("missing %s", flag)
+		}
 	}
 }

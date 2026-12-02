@@ -155,18 +155,21 @@ func (g *gen) spine(i int) map[string]string {
 	fmt.Fprintf(&c, "router ospf 10\n  router-id %s\n", g.lo0(200+i))
 	fmt.Fprintf(&c, "router bgp %d\n  router-id %s\n  template peer VTEPS\n    remote-as %d\n    update-source loopback0\n    address-family l2vpn evpn\n      send-community\n      send-community extended\n      route-reflector-client\n  neighbor 10.%d.0.0/24\n    inherit peer VTEPS\n",
 		65000+g.r, g.lo0(200+i), 65000+g.r, g.r)
-	var bgp, ospf, cdp strings.Builder
+	var bgp, ospf, cdp, ifs strings.Builder
+	fmt.Fprintf(&ifs, "Port   VRF          Status IP Address\nmgmt0  --           up     %s 1000 1500\n", g.mgmt(200+i))
+	ifs.WriteString("Ethernet        VLAN    Type Mode   Status  Reason                 Speed     Port\n")
 	fmt.Fprintf(&bgp, "BGP router identifier %s, local AS number %d\nBGP table version is 1, L2VPN EVPN config peers 1, capable peers %d\n\nNeighbor        V    AS    MsgRcvd    MsgSent   TblVer  InQ OutQ Up/Down  State/PfxRcd\n", g.lo0(200+i), 65000+g.r, s.Leaves)
 	_, _ = fmt.Fprintf(&ospf, " OSPF Process ID 10 VRF default\n Total number of neighbors: %d\n Neighbor ID     Pri State            Up Time  Address         Interface\n", s.Leaves)
 	for l := range s.Leaves {
 		fmt.Fprintf(&bgp, "%s 4 %d 100 100 1 0 0 1w0d 50\n", g.lo0(l), 65000+g.r)
+		fmt.Fprintf(&ifs, "Eth1/%d          --      eth  routed up      none                      100G(D) --\n", l+1)
 		fmt.Fprintf(&ospf, " %s 1 FULL/ -  1w0d %s Eth1/%d\n", g.lo0(l), g.linkEnd(l, i, 0).Addr(), l+1)
 		fmt.Fprintf(&cdp, "----------------------------------------\nDevice ID:%s(FDO%07d)\nPlatform: N9K-C93180YC-FX, Capabilities: Router Switch\nInterface: Ethernet1/%d, Port ID (outgoing port): Ethernet1/%d\n", g.name("LEF", l), l, l+1, 49+i)
 	}
 	return map[string]string{
 		"show running-config": c.String(), "show bgp l2vpn evpn summary": bgp.String(),
 		"show ip ospf neighbors": ospf.String(), "show cdp neighbors detail": cdp.String(),
-		"show interface brief":      "Port   VRF          Status IP Address\nmgmt0  --           up     " + g.mgmt(200+i).String() + " 1000 1500\n",
+		"show interface brief":      ifs.String(),
 		"show port-channel summary": "Group Port-       Type     Protocol  Member Ports\n",
 		"show mac address-table":    "   VLAN     MAC Address      Type      age     Secure NTFY Ports\n",
 	}

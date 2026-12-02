@@ -33,6 +33,24 @@ func TestReplanPortGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := plan.CheckAccessBundle(r, sw, a, wired); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plan.AccessTargets(r, sw, wired, []plan.Op{plan.FeatureOp{Name: "lacp", Enable: false}}); !errors.Is(err, plan.ErrPrerequisite) {
+		t.Fatalf("disabled LACP on a conforming bundle: %v", err)
+	}
+	wrongMode := wired.Clone()
+	member := wrongMode.Interfaces["Ethernet1/1"]
+	member.ChannelMode = "on"
+	wrongMode.Interfaces[member.Name] = member
+	if err := plan.CheckAccessBundle(r, sw, a, wrongMode); !errors.Is(err, plan.ErrUnsafe) {
+		t.Fatalf("static member on LACP peer: %v", err)
+	}
+	extra := wired.Clone()
+	extra.Interfaces["Ethernet1/9"] = device.Interface{ChannelGroup: 7}
+	if err := plan.CheckAccessBundle(r, sw, a, extra); !errors.Is(err, plan.ErrUnsafe) {
+		t.Fatalf("foreign member on unchanged peer: %v", err)
+	}
 	wired.Interfaces["Ethernet1/2"] = cfg.Interfaces["Ethernet1/2"]
 	repair := plan.Diff(d, wired, plan.Options{})
 	got, err = plan.AccessTargets(r, sw, wired, repair)

@@ -88,3 +88,21 @@ func ExampleSwitch_Kinds() {
 	fmt.Println(rep.Switches[0].Kinds())
 	// Output: interface ×2，ntp
 }
+
+func TestMACMovementIsPerVLAN(t *testing.T) {
+	t.Parallel()
+	a := observed("leaf", nil, nil, nil)
+	a.State.MACs = []device.MACEntry{{MAC: "0000.1111.2222", VLAN: 100, Port: "Eth1/1"}, {MAC: "0000.1111.2222", VLAN: 200, Port: "Eth1/2"}}
+	b := *a
+	b.State.MACs = []device.MACEntry{a.State.MACs[1], a.State.MACs[0]}
+	changes := func() []delta.StateChange {
+		return delta.Compare("a", "b", []delta.Pair{{Before: a, After: &b}}).Switches[0].State
+	}
+	if cs := changes(); len(cs) != 0 {
+		t.Fatalf("row reordering reported movement: %+v", cs)
+	}
+	b.State.MACs[0].Port = "Eth1/3"
+	if cs := changes(); len(cs) != 1 || cs[0].What != "0000.1111.2222 VLAN 200 换端口" {
+		t.Fatalf("VLAN-specific move: %+v", cs)
+	}
+}

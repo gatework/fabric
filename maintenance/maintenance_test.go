@@ -49,9 +49,10 @@ func pair(keepalive bool) (*fabric.Region, topology.Audit, []*device.Switch) {
 		{VLAN: 100, MAC: "5254.0000.0001", Port: "Eth1/1"},
 		{VLAN: 100, MAC: "5254.0000.0002", Port: "Po10"},
 		{VLAN: 200, MAC: "5254.0000.0003", Port: "Eth1/5"},
+		{VLAN: 200, MAC: "5254.0000.0004", Port: "Eth1/6", PeerLearned: true},
 		{VLAN: 100, MAC: "5254.0000.0009", Port: "nve1(10.0.0.2)", RemoteVTEP: "10.0.0.2"},
 	}
-	l1.State.MACIPs = []device.MACIPRoute{{MAC: "5254.0000.0003", IP: "10.2.0.3", NextHops: []string{"Local"}}}
+	l1.State.MACIPs = []device.MACIPRoute{{Topology: "200", MAC: "5254.0000.0003", IP: "10.2.0.3", NextHops: []string{"Local"}}, {Topology: "300", MAC: "5254.0000.0003", IP: "10.3.0.3", NextHops: []string{"Local"}}}
 	full(l1, device.DimConfig, device.DimMACs, device.DimPortChannels)
 	l2 := &device.Switch{Identity: device.Identity{Name: "L2", Role: fabric.RoleLeaf}}
 	l2.State.VPC = &device.VPCStatus{PeerOK: true, KeepaliveOK: keepalive, KeepaliveStatus: "peer is not reachable", ConsistencyOK: true,
@@ -190,5 +191,15 @@ func TestBorderExitBackups(t *testing.T) {
 				t.Errorf("through: %+v", e)
 			}
 		}
+	}
+}
+
+func TestSpineWithUnknownPathsCannotBeCleared(t *testing.T) {
+	t.Parallel()
+	r, a, sws := pair(true)
+	a.Uplinks = []topology.Uplinks{{Switch: "L1", Declared: 2, Redundancy: topology.RedundancyUnknown}}
+	rep, err := maintenance.Assess(r, a, sws, "SPN1")
+	if err != nil || rep.Verdict != maintenance.VerdictUnknown || len(rep.Missing) == 0 {
+		t.Fatalf("incomplete maintenance assessment: %+v %v", rep, err)
 	}
 }

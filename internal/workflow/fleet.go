@@ -7,11 +7,8 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"slices"
-
-	"github.com/gatework/netops/store/backup"
 
 	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/cache"
@@ -37,6 +34,8 @@ type Fleet struct {
 	Intent    *fabric.Intent
 	Switches  []*device.Switch
 	Freshness []cache.Freshness
+	// selected is the roster for this acquisition. A nil roster covers the full intent.
+	selected map[netip.Addr]bool
 }
 
 // LoadOptions tune LoadSnapshot.
@@ -46,23 +45,23 @@ type LoadOptions struct {
 	// SubnetBits groups switches into regions by management prefix when
 	// there is no intent.
 	SubnetBits int
-	// Dimensions limits parsing; nil reads everything. Planning needs only
-	// the configuration, which is several times faster to load.
+	// Dimensions limits parsing; nil reads everything. Select the dimensions
+	// required by the operation, including live evidence for write preconditions.
 	Dimensions []evidence.Dimension
 	// Workers bounds concurrency; zero uses every CPU.
 	Workers int
 }
 
-// ImpactDimensions loads configurations and the tables that locate
-// endpoints, so plans can count the hosts they disturb.
+// ImpactDimensions loads configurations and the local forwarding table used
+// to count endpoints on affected ports and VLANs.
 func ImpactDimensions() []evidence.Dimension {
-	return []evidence.Dimension{device.DimConfig, device.DimMACs, device.DimL2Routes, device.DimMACIPs}
+	return []evidence.Dimension{device.DimConfig, device.DimMACs}
 }
 
 // AssignmentDimensions includes endpoint impact and the evidence for preconditions
 // persisted on server access ports, including an explicitly expected CDP peer.
 func AssignmentDimensions() []evidence.Dimension {
-	return append(ImpactDimensions(), device.DimInterfaces, device.DimCDP, device.DimPortChannels)
+	return append(ImpactDimensions(), device.DimInterfaces, device.DimCDP, device.DimPortChannels, device.DimVPC)
 }
 
 // ConfigOnly loads only running configurations.
@@ -79,7 +78,7 @@ func LoadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 // A diff also needs the original configuration text for ordered, masked line
 // comparison. Return it from the same verified read as the parsed switch.
 func loadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOptions, configs map[string]string) (*Fleet, error) {
-	dirs, readCapture, err := captureSource(ctx, dir)
+	dirs, readCapture, err := snapshot.OpenSource(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -122,6 +121,17 @@ func loadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 	}
 	f.identify(opt.SubnetBits)
 	if opt.Selector != nil {
+		f.selected = make(map[netip.Addr]bool)
+		if in != nil {
+			for _, region := range in.Regions {
+				for _, s := range region.Switches {
+					id := nd.Device{Mgmt: s.Mgmt.Addr, ID: s.Mgmt.String(), Name: s.Name, Role: s.Role.String(), Model: s.Model, Platform: nxos.Platform, Site: region.Name}
+					if opt.Selector.MatchNames(id, s.Aliases...) {
+						f.selected[s.Mgmt.Addr] = true
+					}
+				}
+			}
+		}
 		f.Switches = slices.DeleteFunc(f.Switches, func(sw *device.Switch) bool {
 			id, hostname := snapshotIdentity(sw)
 			return !opt.Selector.MatchNames(id, hostname)
@@ -139,45 +149,6 @@ func loadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 	return f, nil
 }
 
-// captureSource adapts canonical backup receipts to the same NX-OS observations
-// used by runtime snapshots. A missing configuration stays a missing dimension.
-func captureSource(ctx context.Context, root string) ([]string, func(context.Context, string, func(string) bool) (capture.Capture, error), error) {
-	if _, err := os.Stat(filepath.Join(root, "plan.json")); errors.Is(err, os.ErrNotExist) {
-		dirs, err := snapshot.List(root)
-		return dirs, snapshot.ReadCapture, err
-	} else if err != nil {
-		return nil, nil, err
-	}
-	dir, err := backup.Open(ctx, root)
-	if err != nil {
-		return nil, nil, err
-	}
-	var hosts []string
-	for _, r := range dir.Records() {
-		hosts = append(hosts, r.Host.String())
-	}
-	return hosts, func(ctx context.Context, name string, keep func(string) bool) (capture.Capture, error) {
-		host, err := netip.ParseAddr(name)
-		if err != nil {
-			return capture.Capture{}, err
-		}
-		c := capture.Capture{Host: host}
-		if keep != nil && !keep(nxos.RunningConfig) {
-			return c, nil
-		}
-		raw, at, found, err := dir.Read(ctx, host, 64<<20)
-		o := capture.Output{Command: nxos.RunningConfig, RecordedAt: at, Raw: raw}
-		if err != nil || !found {
-			if ctx.Err() != nil {
-				return c, ctx.Err()
-			}
-			o.Failure = failure.CodeIncomplete
-		}
-		c.Outputs = []capture.Output{o}
-		return c, nil
-	}, nil
-}
-
 // A fixed export describes the commands actually recorded, including failures.
 // Commands missing from a backup have no historical attempt or receipt.
 func storedFreshness(c capture.Capture) cache.Freshness {
@@ -193,8 +164,9 @@ func storedFreshness(c capture.Capture) cache.Freshness {
 
 // LiveFleet assembles the evidence selected by the environment query for each device.
 func LiveFleet(ctx context.Context, in *fabric.Intent, bits int, rows []batch.Result[Observation]) *Fleet {
-	f := &Fleet{Intent: in}
+	f := &Fleet{Intent: in, selected: make(map[netip.Addr]bool, len(rows))}
 	for _, row := range rows {
+		f.selected[row.Device.Mgmt] = true
 		o := row.Value
 		meta := o.Freshness
 		meta.Device = row.Device
@@ -291,9 +263,22 @@ func (f *Fleet) Switch(name string) (*device.Switch, error) {
 
 // identify fills identities from the intent or from subnets.
 func (f *Fleet) identify(bits int) {
+	type member struct {
+		region   *fabric.Region
+		declared *fabric.Switch
+	}
+	inventory := make(map[netip.Addr]member)
+	if f.Intent != nil {
+		for _, r := range f.Intent.Regions {
+			for _, sw := range r.Switches {
+				inventory[sw.Mgmt.Addr] = member{r, sw}
+			}
+		}
+	}
 	for _, sw := range f.Switches {
 		if f.Intent != nil {
-			if r, s, ok := f.locate(sw.Mgmt); ok {
+			if m, ok := inventory[sw.Mgmt]; ok {
+				r, s := m.region, m.declared
 				sw.Name, sw.Region, sw.Role, sw.Model = s.Name, r.Name, s.Role, s.Model
 				continue
 			}
@@ -312,15 +297,4 @@ func (f *Fleet) identify(bits int) {
 	slices.SortFunc(f.Switches, func(a, b *device.Switch) int {
 		return cmp.Or(cmp.Compare(a.Region, b.Region), cmp.Compare(a.Name, b.Name), a.Mgmt.Compare(b.Mgmt))
 	})
-}
-
-func (f *Fleet) locate(mgmt netip.Addr) (*fabric.Region, *fabric.Switch, bool) {
-	for _, r := range f.Intent.Regions {
-		for _, s := range r.Switches {
-			if s.Mgmt.Addr == mgmt {
-				return r, s, true
-			}
-		}
-	}
-	return nil, nil, false
 }

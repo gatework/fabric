@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/gatework/fabric"
-	"github.com/gatework/fabric/device"
 )
 
 // Redundancy is how many independent paths a VTEP keeps to the spines.
@@ -78,17 +77,22 @@ type SpineLoad struct {
 	Healthy  int    `json:"healthy"`
 }
 
-func (a *Audit) redundancy(r *fabric.Region, e *evidenceSet) {
+func (a *Audit) redundancy(r *fabric.Region) {
 	spines := map[string]*SpineLoad{}
 	for _, s := range r.ByRole(fabric.RoleSpine) {
 		spines[s.Name] = &SpineLoad{Switch: s.Name}
 	}
+	links := make(map[string][]*LinkCheck)
+	for i := range a.Links {
+		c := &a.Links[i]
+		links[c.A.Switch] = append(links[c.A.Switch], c)
+		links[c.B.Switch] = append(links[c.B.Switch], c)
+	}
 	for _, v := range r.VTEPs() {
 		u := Uplinks{Switch: v.Name, Role: v.Role}
 		reached, declared := map[string]bool{}, map[string]bool{}
-		unknown := 0
-		for i := range a.Links {
-			c := &a.Links[i]
+		unknown := map[string]bool{}
+		for _, c := range links[v.Name] {
 			sp, ok := otherEnd(c, v.Name)
 			if !ok {
 				continue
@@ -101,8 +105,8 @@ func (a *Audit) redundancy(r *fabric.Region, e *evidenceSet) {
 			load.Declared++
 			declared[sp] = true
 			switch {
-			case c.State == StateUnknown:
-				unknown++
+			case c.Diagnosis == nil && !c.Healthy():
+				unknown[sp] = true
 			case c.Healthy():
 				u.Healthy++
 				load.Healthy++
@@ -115,13 +119,13 @@ func (a *Audit) redundancy(r *fabric.Region, e *evidenceSet) {
 		for sp := range declared {
 			if reached[sp] {
 				u.Spines = append(u.Spines, sp)
-			} else if unknown == 0 {
+			} else if !unknown[sp] {
 				u.Lost = append(u.Lost, sp)
 			}
 		}
 		slices.Sort(u.Spines)
 		slices.Sort(u.Lost)
-		u.Redundancy = level(u, unknown, e.observed(v.Name, device.DimCDP))
+		u.Redundancy = level(u, len(unknown))
 		a.Uplinks = append(a.Uplinks, u)
 	}
 	for _, s := range r.ByRole(fabric.RoleSpine) {
@@ -129,9 +133,9 @@ func (a *Audit) redundancy(r *fabric.Region, e *evidenceSet) {
 	}
 }
 
-func level(u Uplinks, unknown int, seen bool) Redundancy {
+func level(u Uplinks, unknown int) Redundancy {
 	switch {
-	case u.Declared == 0 || (!seen && u.Healthy == 0) || unknown == u.Declared:
+	case u.Declared == 0 || unknown > 0:
 		return RedundancyUnknown
 	case u.Healthy == 0:
 		return RedundancyIsolated

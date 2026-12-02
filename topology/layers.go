@@ -189,7 +189,7 @@ func (e *evidenceSet) physical(a, b fabric.LinkEnd) Probe {
 	switch {
 	case len(down) > 0:
 		p.Verdict, p.Evidence = VerdictFail, strings.Join(down, "；")
-	case known > 0:
+	case known == 2:
 		p.Verdict = VerdictOK
 		if st, ok := e.ports[portKey{a.Switch, a.Interface}]; ok && st.Speed != "" {
 			p.Evidence = "up " + st.Speed
@@ -247,10 +247,9 @@ func adjacencyOn(ns []device.OSPFNeighbor) (routerID, state string) {
 	return "", state
 }
 
-// Healthy reports whether no layer of the link failed and its cabling is
-// as declared.
+// Healthy reports whether every layer of a declared link was verified.
 func (c *LinkCheck) Healthy() bool {
-	return c.Diagnosis == nil && (c.State == StateOK || c.State == StateUndeclared)
+	return c.State == StateOK && len(c.Layers) == 4 && !slices.ContainsFunc(c.Layers, func(p Probe) bool { return p.Verdict != VerdictOK })
 }
 
 // Probe returns the link's verdict at one layer.
@@ -283,7 +282,7 @@ func diagnose(c *LinkCheck) *Diagnosis {
 			d.Cause, d.Hint = "端口 up 但 CDP 未发现对端", "检查端口是否关闭了 CDP（no cdp enable），或对端不是意图中的设备"
 		}
 	case LayerConfig:
-		d.Cause, d.Hint = "两端配置不一致："+p.Evidence, "用 fabric change plan 生成修正计划，审阅后用 fabric change apply 执行"
+		d.Cause, d.Hint = "两端配置不一致："+p.Evidence, "用 fabric change --plan 生成修正计划，审阅后用 fabric change --apply 执行"
 	case LayerRouting:
 		d.Hint = "检查两端 OSPF 网络类型、认证、MTU 与区域是否一致；fabric switch show 查看该交换机的邻接"
 	}

@@ -24,13 +24,22 @@ type BGP struct {
 
 func (b *BGP) clone() *BGP {
 	out := *b
-	out.Templates = maps.Clone(b.Templates)
-	out.Neighbors = maps.Clone(b.Neighbors)
+	out.Templates = clonePeers(b.Templates)
+	out.Neighbors = clonePeers(b.Neighbors)
 	out.VRFs = make(map[string]BGPVRF, len(b.VRFs))
 	for k, v := range b.VRFs {
 		out.VRFs[k] = v.clone()
 	}
 	return &out
+}
+
+func clonePeers(peers map[string]BGPPeer) map[string]BGPPeer {
+	out := maps.Clone(peers)
+	for k, v := range out {
+		v.Families = slices.Clone(v.Families)
+		out[k] = v
+	}
+	return out
 }
 
 // BGPPeer is a neighbor or a peer template. Neighbors are keyed by address
@@ -67,7 +76,7 @@ type BGPVRF struct {
 func (v BGPVRF) clone() BGPVRF {
 	v.Redistribute = maps.Clone(v.Redistribute)
 	v.Networks = slices.Clone(v.Networks)
-	v.Neighbors = maps.Clone(v.Neighbors)
+	v.Neighbors = clonePeers(v.Neighbors)
 	return v
 }
 

@@ -45,10 +45,14 @@ type Provisioned struct {
 // Provision applies the request and, given a fleet, plans exactly the
 // switches it affects, including the targeted removals it asks for.
 func Provision(req ProvisionRequest) (*Provisioned, error) {
-	return provisionRequest(context.Background(), req)
+	return ProvisionContext(context.Background(), req)
 }
 
-func provisionRequest(ctx context.Context, req ProvisionRequest) (*Provisioned, error) {
+// ProvisionContext applies the request and plans it under the caller's context.
+func ProvisionContext(ctx context.Context, req ProvisionRequest) (*Provisioned, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var obs *provision.Observation
 	if req.Fleet != nil {
 		obs = provision.NewObservation(req.Fleet.Switches)
@@ -68,9 +72,15 @@ func provisionRequest(ctx context.Context, req ProvisionRequest) (*Provisioned, 
 		fleet.Switches = append(fleet.Switches, &copySwitch)
 	}
 	fleet.identify(0)
+	present := make(map[string]bool, len(fleet.Switches))
+	for _, sw := range fleet.Switches {
+		if sw.Region != Unassigned {
+			present[sw.Name] = true
+		}
+	}
 	var observed []string
 	for _, name := range res.Affected {
-		if sw, err := fleet.Switch(name); err == nil && sw.Configured() {
+		if present[name] {
 			observed = append(observed, name)
 		} else {
 			out.Unobserved = append(out.Unobserved, name)
@@ -79,7 +89,7 @@ func provisionRequest(ctx context.Context, req ProvisionRequest) (*Provisioned, 
 	if len(observed) == 0 {
 		return out, nil
 	}
-	out.Bundle, err = planFleet(ctx, PlanRequest{
+	out.Bundle, err = PlanContext(ctx, PlanRequest{
 		Fleet: fleet, Snapshot: req.Snapshot, Switches: observed, Reset: res.Reset, Networks: res.RemovedNetworks,
 		Removed: res.RemovedNeighbors, Now: req.Now, Before: req.Intent, Change: req.Change,
 	})
@@ -90,6 +100,11 @@ func provisionRequest(ctx context.Context, req ProvisionRequest) (*Provisioned, 
 // backs them up and replaces the intent. A non-nil bundle stays unavailable
 // to deployment until its intent has been committed and directory-synced.
 func SaveProvision(ctx context.Context, intentPath, plans string, original []byte, in *fabric.Intent, b *Bundle) (path string, err error) {
+	if b != nil {
+		if err := b.refused(); err != nil {
+			return "", err
+		}
+	}
 	intentPath, err = filepath.EvalSymlinks(intentPath)
 	if err != nil {
 		return "", fmt.Errorf("workflow: resolve intent: %w", err)

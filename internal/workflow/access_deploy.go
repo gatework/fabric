@@ -2,11 +2,13 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -42,96 +44,237 @@ func observeProbes(ctx context.Context, sw Switch, obs *device.Switch, probes []
 	return nil
 }
 
-func verifyAccessPorts(ctx context.Context, sw Switch, cfg *device.Config, name string, members []plan.AccessTarget) error {
-	if len(members) == 0 {
+var errImpactIncreased = errors.New("workflow: more locally learned endpoints than the reviewed plan")
+
+// verifyAccessPorts rechecks endpoint impact, physical ports and new bundle numbers
+// against one collection. Optional CDP observations can still disprove idleness.
+func verifyAccessPorts(ctx context.Context, sw Switch, cfg *device.Config, it *Item) error {
+	if len(it.AccessTargets) == 0 && len(it.Impact.Disruptive) == 0 {
 		return nil
 	}
-	dims := []evidence.Dimension{device.DimInterfaces, device.DimMACs}
-	if slices.ContainsFunc(members, func(m plan.AccessTarget) bool { return m.ExpectedNeighbor != "" }) {
-		dims = append(dims, device.DimCDP)
+	dims := []evidence.Dimension{device.DimMACs}
+	if len(it.AccessTargets) > 0 {
+		dims = append(provision.AccessPortDimensions(""), device.DimCDP)
+		if cfg.VPC != nil {
+			dims = append(dims, device.DimVPC)
+		}
 	}
-	obs := &device.Switch{Identity: device.Identity{Name: name}, Config: cfg}
+	probes := nxos.EffectiveProbes(cfg, dims)[1:]
+	commands := make([]string, len(probes))
+	for i, p := range probes {
+		commands[i] = p.Command
+	}
+	outs, err := sw.Run(ctx, commands)
+	if err != nil {
+		// NX-OS may reject CDP when disabled. Require each mandatory table below.
+		for _, code := range failure.Classify(err) {
+			if code != failure.CodeRejected && code != failure.CodeUnsupported {
+				return err
+			}
+		}
+	}
+	obs := &device.Switch{Identity: device.Identity{Name: it.Member.Name}, Config: cfg}
 	obs.Coverage = obs.Coverage.With(device.DimConfig, evidence.StatusComplete)
-	if err := observeProbes(ctx, sw, obs, nxos.EffectiveProbes(cfg, dims)[1:]); err != nil {
+	for _, p := range probes {
+		if body := outs[p.Command]; strings.TrimSpace(body) != "" {
+			nxos.Observe(ctx, obs, p.Dimension, body)
+		}
+	}
+	n, err := countEndpoints(obs, it.Impact)
+	if err != nil {
 		return err
 	}
-	for _, m := range members {
-		if err := provision.CheckAccessPort(obs, m.Port, m.ExpectedMAC, m.ExpectedNeighbor); err != nil {
+	if n > it.Impact.Endpoints {
+		return fmt.Errorf("%w: reviewed %d, observed %d", errImpactIncreased, it.Impact.Endpoints, n)
+	}
+	if len(it.AccessTargets) == 0 {
+		return nil
+	}
+	if accessVPC(cfg, it) {
+		if cfg.VPC == nil {
+			return errPeerDrift
+		}
+		if err := checkLiveDomain(obs, cfg.VPC.ID); err != nil {
 			return err
 		}
 	}
-	return nil
-}
-
-// A replan of a saved vPC needs both peers, including a peer already conforming.
-func checkAssignmentPeers(f *Fleet, b *Bundle, selected []*device.Switch) error {
-	ok := map[string]bool{}
-	for _, sw := range selected {
-		ok[sw.Name] = sw.Configured()
-	}
-	for _, r := range b.Refused {
-		ok[r.Switch] = false
-	}
-	checked := map[string]bool{}
-	obs := provision.NewObservation(selected)
-	for _, it := range b.Items {
-		if len(it.AccessTargets) == 0 || it.Member.VPCPeer == "" || checked[it.Member.Name] {
-			continue
-		}
-		r, _, _ := f.Intent.Locate(it.Member.Name)
-		if !touchesAccessPair(it, r) {
-			continue
-		}
-		if !ok[it.Member.VPCPeer] {
-			return fmt.Errorf("workflow: %s: both vPC peers must be selected and pass planning (%s)", it.Member.Name, it.Member.VPCPeer)
-		}
-		if err := provision.VerifyAccessPair(r, obs, it.Member.Name); err != nil {
+	ports := provision.ObserveAccessPorts(obs)
+	for _, m := range it.AccessTargets {
+		if err := ports.Check(m.Port, m.ExpectedMAC, m.ExpectedNeighbor); err != nil {
 			return err
 		}
-		checked[it.Member.Name], checked[it.Member.VPCPeer] = true, true
 	}
-	return nil
+	return checkAccessNumbers(obs, it)
 }
 
-func touchesAccessPair(it *Item, r *fabric.Region) bool {
-	for _, a := range r.Attachments {
-		if a.Access == nil || a.Kind != fabric.AttachVPC {
-			continue
+// accessGroups identifies bundle numbers from the reviewed physical port changes.
+func accessGroups(it *Item) map[string]int {
+	if len(it.AccessTargets) == 0 {
+		return nil
+	}
+	targets := make(map[string]bool, len(it.AccessTargets))
+	for _, t := range it.AccessTargets {
+		targets[t.Port] = true
+	}
+	groups := map[string]int{}
+	for _, op := range it.Ops {
+		p, ok := op.(plan.PortOp)
+		if ok && p.Want != nil && p.Want.ChannelGroup > 0 && targets[p.Interface] {
+			groups[fabric.PortChannelName(p.Want.ChannelGroup)] = p.Want.ChannelGroup
 		}
-		for _, member := range it.AccessTargets {
-			if slices.Contains(a.Members[it.Member.Name], member.Port) {
-				return true
+	}
+	return groups
+}
+
+// Only newly created server bundles claim a number. An existing conforming
+// bundle can receive a missing physical member without claiming its own ID.
+func checkAccessNumbers(sw *device.Switch, it *Item) error {
+	groups := accessGroups(it)
+	if len(groups) == 0 {
+		return nil
+	}
+	for _, op := range it.Ops {
+		p, ok := op.(plan.PortOp)
+		if ok && p.Have == nil && p.Want != nil && groups[p.Interface] > 0 {
+			if err := provision.CheckAccessBundleNumber(sw, groups[p.Interface], p.Want.VPC != 0); err != nil {
+				return err
 			}
+		}
+	}
+	return nil
+}
+
+// accessVPC reports whether a reviewed access member belongs to a vPC under creation or repair.
+func accessVPC(cfg *device.Config, it *Item) bool {
+	groups := accessGroups(it)
+	if len(groups) == 0 {
+		return false
+	}
+	for name := range groups {
+		if cfg.Interfaces[name].VPC != 0 {
+			return true
+		}
+	}
+	for _, op := range it.Ops {
+		p, ok := op.(plan.PortOp)
+		if ok && p.Want != nil && p.Want.VPC != 0 && groups[p.Interface] > 0 {
+			return true
 		}
 	}
 	return false
 }
 
-// A general replan may include other intent or baseline drift. Parse back the
-// server-port operations and their LACP dependency independently of that drift.
-func verifyAccessChanges(ctx context.Context, cfg *device.Config, d *plan.Desired, targets []plan.AccessTarget, ops []plan.Op) error {
-	if len(targets) == 0 {
+// A peer with no operations has no execution record of its own. Verify its
+// reviewed configuration and operational domain under the wave lease.
+func checkUnchangedPeer(ctx context.Context, req DeployRequest, it *Item) error {
+	if it.Peer == nil {
 		return nil
 	}
-	ports := map[string]bool{}
-	for _, t := range targets {
-		ports[t.Port] = true
-		if group := d.Ports[t.Port].ChannelGroup; group > 0 {
-			ports[fabric.PortChannelName(group)] = true
+	p := it.Peer
+	sw := req.Dial(p.Device.Mgmt)
+	cfg, err := sw.Read(ctx)
+	if err != nil {
+		return err
+	}
+	if cfg == nil || !strings.EqualFold(cfg.Hostname, p.Hostname) || cfg.Fingerprint != string(p.Fingerprint) || cfg.VPC == nil || cfg.VPC.ID != p.Domain {
+		return fmt.Errorf("%w: vPC peer %s no longer matches its reviewed baseline", errPeerDrift, p.Device.Name)
+	}
+	obs := &device.Switch{Config: cfg}
+	if err := observeProbes(ctx, sw, obs, nxos.EffectiveProbes(cfg, []evidence.Dimension{device.DimVPC})[1:]); err != nil {
+		return err
+	}
+	return checkLiveDomain(obs, p.Domain)
+}
+
+var errPeerDrift = errors.New("workflow: vPC peer drift")
+
+func checkLiveDomain(sw *device.Switch, domain int) error {
+	v := sw.State.VPC
+	if !sw.Has(device.DimVPC) || v == nil || v.DomainID != domain || !v.PeerOK || !v.KeepaliveOK {
+		return fmt.Errorf("%w: domain %d lacks healthy peer and keepalive evidence", errPeerDrift, domain)
+	}
+	return nil
+}
+
+// For each changed vPC attachment, inspect the resulting bundle on both
+// peers, including a peer that contributes no operations to the plan.
+func checkAssignmentPeers(f *Fleet, b *Bundle, selected []*device.Switch) error {
+	ready := map[string]*device.Switch{}
+	for _, sw := range selected {
+		if sw.Configured() {
+			ready[sw.Name] = sw
 		}
 	}
-	var subset []plan.Op
-	for _, op := range ops {
-		switch o := op.(type) {
-		case plan.PortOp:
-			if ports[o.Interface] {
-				subset = append(subset, op)
+	for _, refusal := range b.Refused {
+		delete(ready, refusal.Switch)
+	}
+	obs := provision.NewObservation(selected)
+	final := map[string]*device.Config{}
+	checked := map[*fabric.Attachment]bool{}
+	for _, it := range b.Items {
+		if len(it.AccessTargets) == 0 || it.Member.VPCPeer == "" {
+			continue
+		}
+		r, _, _ := f.Intent.Locate(it.Member.Name)
+		for _, a := range r.Attachments {
+			if checked[a] || !touchesAccessPair(it, a) {
+				continue
 			}
-		case plan.FeatureOp:
-			if o.Enable && o.Name == "lacp" {
-				subset = append(subset, op)
+			peer := ready[it.Member.VPCPeer]
+			if peer == nil {
+				return fmt.Errorf("workflow: %s: both vPC peers must be selected and pass planning (%s)", it.Member.Name, it.Member.VPCPeer)
 			}
+			if err := provision.VerifyAccessPair(r, obs, it.Member.Name); err != nil {
+				return err
+			}
+			if err := checkPairBundles(r, a, b, ready, final); err != nil {
+				return err
+			}
+			if _, planned := b.Item(peer.Name); !planned {
+				id, _ := snapshotIdentity(peer)
+				id.ID = peer.Name
+				it.Peer = &PeerBaseline{Device: id, Hostname: peer.Config.Hostname, Fingerprint: evidence.Digest(peer.Config.Fingerprint), Domain: peer.Config.VPC.ID}
+			}
+			checked[a] = true
 		}
 	}
-	return nxos.VerifyAccessCommands(ctx, cfg, subset)
+	return nil
+}
+
+func checkPairBundles(r *fabric.Region, a *fabric.Attachment, b *Bundle, ready map[string]*device.Switch, final map[string]*device.Config) error {
+	for _, name := range a.Switches() {
+		if final[name] == nil {
+			base := ready[name]
+			if base == nil {
+				return fmt.Errorf("workflow: missing observed vPC member %s", name)
+			}
+			cfg := base.Config
+			if member, ok := b.Item(name); ok {
+				var err error
+				cfg, err = plan.Simulate(cfg, member.Ops)
+				if err != nil {
+					return err
+				}
+			}
+			final[name] = cfg
+		}
+		target, _ := r.Switch(name)
+		if err := plan.CheckAccessBundle(r, target, a, final[name]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func touchesAccessPair(it *Item, a *fabric.Attachment) bool {
+	if a.Access == nil || a.Kind != fabric.AttachVPC {
+		return false
+	}
+	for _, name := range a.Members[it.Member.Name] {
+		port, _ := device.CanonicalInterface(name)
+		if slices.ContainsFunc(it.AccessTargets, func(t plan.AccessTarget) bool { return t.Port == port }) {
+			return true
+		}
+	}
+	return false
 }

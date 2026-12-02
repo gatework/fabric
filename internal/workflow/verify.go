@@ -184,7 +184,7 @@ func CheckRestore(ctx context.Context, root string, source *journal.Attempt, b *
 		return ErrTampered
 	}
 	original, ok := b.Item(it.Member.Name)
-	if !ok || original.Mgmt != it.Mgmt || original.Member != it.Member {
+	if !ok || original.Mgmt != it.Mgmt || original.Member != it.Member || original.Hostname != it.Hostname {
 		return ErrTampered
 	}
 	st, err := store.OpenExisting(root)
@@ -232,14 +232,14 @@ func PlanRestore(ctx context.Context, root string, source *journal.Attempt, b *B
 	if err != nil {
 		return nil, err
 	}
-	if !plan.Fingerprint(cfg).Valid() {
+	if cfg == nil || !it.matchesHostname(cfg.Hostname) || !plan.Fingerprint(cfg).Valid() {
 		return nil, ErrTampered
 	}
 	p, err := change.NewPlan(change.Meta{ID: "restore-" + it.Plan.Meta().ID, Created: now.UTC()}, it.Plan.Target(), cfg, change.Change[*device.Config](restore), plan.Fingerprint)
 	if err != nil {
 		return nil, err
 	}
-	item := &Item{Member: it.Member, Mgmt: it.Mgmt, Plan: p, Review: p.Commands()[0].Display(), Summary: map[string]int{"restore checkpoint": 1}}
+	item := &Item{Member: it.Member, Mgmt: it.Mgmt, Hostname: it.Hostname, Plan: p, Review: p.Commands()[0].Display(), Summary: map[string]int{"restore checkpoint": 1}}
 	out := &Bundle{Snapshot: b.Snapshot, Intent: b.Intent, Baseline: b.Baseline, RestoreHealth: cp.Before, CreatedAt: now.UTC(), Save: save, Items: []*Item{item}, Change: record, Risk: b.Risk, Strategy: rollout.Strategy{WaveSize: 1}}
 	out.Waves = rollout.Schedule([]rollout.Member{item.Member}, out.Strategy)
 	out.ID, err = bundleID(out)

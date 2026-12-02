@@ -30,7 +30,6 @@ import (
 	"github.com/gatework/fabric/internal/bootstrap"
 	"github.com/gatework/fabric/internal/workflow"
 	"github.com/gatework/fabric/report"
-	"github.com/gatework/fabric/rollout"
 	"github.com/gatework/fabric/vendors/nxos"
 )
 
@@ -238,13 +237,17 @@ type fleetFlags struct {
 }
 
 func (f *fleetFlags) bind(c *cobra.Command, needIntent bool) {
-	c.Flags().StringVar(&f.snapshot, "snapshot", "", "设备环境中的快照 ID")
-	c.Flags().StringVar(&f.intent, "intent", "", "意图文件")
-	c.Flags().IntVar(&f.bits, "subnet-bits", 24, "无意图时按管理地址前缀长度划分区域")
+	f.bindInputs(c)
 	_ = c.MarkFlagRequired("snapshot")
 	if needIntent {
 		_ = c.MarkFlagRequired("intent")
 	}
+}
+
+func (f *fleetFlags) bindInputs(c *cobra.Command) {
+	c.Flags().StringVar(&f.snapshot, "snapshot", "", "设备环境中的快照 ID")
+	c.Flags().StringVar(&f.intent, "intent", "", "意图文件")
+	c.Flags().IntVar(&f.bits, "subnet-bits", 24, "无意图时按管理地址前缀长度划分区域")
 }
 
 // load reads the snapshot; dims limits parsing (nil reads everything).
@@ -480,71 +483,59 @@ func newAdopt(e env) *cobra.Command {
 	return c
 }
 
-func newPlan(e env, plans *string) *cobra.Command {
-	var ff fleetFlags
-	var basePath, region string
-	var switches []string
-	var prune, save bool
-	var strategy rollout.Strategy
-	var rf recordFlags
-	c := &cobra.Command{
-		Use: "plan", Args: cobra.NoArgs,
-		Short: "按意图（与基线）生成经过闭环验证的分批变更计划",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			fleet, err := ff.load(cmd, workflow.AssignmentDimensions())
-			if err != nil {
-				return err
-			}
-			base, err := bootstrap.ReadBaseline(basePath)
-			if err != nil {
-				return err
-			}
-			now := time.Now()
-			rec, err := rf.record(e, now)
-			if err != nil {
-				return err
-			}
-			b, err := workflow.Plan(workflow.PlanRequest{
-				Fleet: fleet, Snapshot: snapshotDigest(ff.snapshot), Baseline: base, Region: region, Switches: switches,
-				Prune: prune, Save: save, Strategy: strategy, Now: now, Change: rec,
-			})
-			if err != nil {
-				return err
-			}
-			machine := jsonRequested(cmd)
-			if !machine {
-				printBundle(e, b)
-			}
-			if len(b.Items) == 0 {
-				if machine {
-					return writeJSON(cmd, map[string]any{"plan": b, "path": ""})
-				}
-				return nil
-			}
-			st, err := store.Open(filepath.Join(*plans, b.ID))
-			if err != nil {
-				return err
-			}
-			if err := workflow.WriteBundle(cmd.Context(), st, b); err != nil {
-				return err
-			}
-			if machine {
-				return writeJSON(cmd, map[string]any{"plan": reviewBundle(b), "path": st.Root()})
-			}
-			_, _ = fmt.Fprintf(e.stdout, "\n计划 %s 已写入 %s\n下发：fabric change apply %s --confirm %s\n", b.ID, st.Root(), b.ID, b.ID)
-			return nil
-		},
+func (f *changeOptions) plan(cmd *cobra.Command, e env) error {
+	fleet, err := f.fleet.load(cmd, workflow.AssignmentDimensions())
+	if err != nil {
+		return err
 	}
-	ff.bind(c, true)
-	c.Flags().StringVar(&basePath, "baseline", "", "基线文件（同时纠正基线偏差）")
-	c.Flags().StringVar(&region, "region", "", "只规划一个区域")
-	c.Flags().StringSliceVar(&switches, "switch", nil, "只规划这些交换机，可重复")
-	c.Flags().BoolVar(&save, "save", false, "验证成功后保存启动配置")
-	c.Flags().BoolVar(&prune, "prune", false, "删除意图中未声明的 fabric 对象（VNI 映射、L3VNI VRF、anycast SVI 等）")
-	c.Flags().IntVar(&strategy.WaveSize, "wave-size", 4, "每批 leaf 数量上限")
-	c.Flags().BoolVar(&strategy.NoCanary, "no-canary", false, "不单独先变更一台金丝雀 leaf")
-	rf.bind(c)
-	return c
+	base, err := bootstrap.ReadBaseline(f.baseline)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	rec, err := f.record.record(e, now)
+	if err != nil {
+		return err
+	}
+	b, err := workflow.PlanContext(cmd.Context(), workflow.PlanRequest{
+		Fleet: fleet, Snapshot: snapshotDigest(f.fleet.snapshot), Baseline: base, Region: f.region, Switches: f.switches,
+		Prune: f.prune, Save: f.save, Strategy: f.strategy, Now: now, Change: rec,
+	})
+	if err != nil {
+		return err
+	}
+	machine := jsonRequested(cmd)
+	outcome := planOutcome(b)
+	if !machine {
+		printBundle(e, b)
+	}
+	if outcome != nil || len(b.Items) == 0 {
+		if machine {
+			if err := writeChange(cmd, "plan", map[string]any{"plan": reviewBundle(b), "path": ""}); err != nil {
+				return err
+			}
+		}
+		return outcome
+	}
+	st, err := store.Open(filepath.Join(f.plans, b.ID))
+	if err != nil {
+		return err
+	}
+	if err := workflow.WriteBundle(cmd.Context(), st, b); err != nil {
+		return err
+	}
+	if machine {
+		return writeChange(cmd, "plan", map[string]any{"plan": reviewBundle(b), "path": st.Root()})
+	}
+	_, _ = fmt.Fprintf(e.stdout, "\n计划 %s 已写入 %s\n下发：fabric change --apply %s --confirm %s\n", b.ID, st.Root(), b.ID, b.ID)
+	return nil
+}
+
+func planOutcome(b *workflow.Bundle) error {
+	if b != nil && len(b.Refused) > 0 {
+		return exit(ExitIncomplete, "%d 台交换机拒绝规划", len(b.Refused))
+	}
+	return nil
 }
 
 // snapshotDigest extracts the verified set ID from its resolved runtime or configuration directory.

@@ -1,6 +1,7 @@
 package nxos_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/gatework/netops/evidence"
@@ -86,8 +87,45 @@ func TestObserveTables(t *testing.T) {
 		t.Errorf("port-channels = %+v", pcs)
 	}
 	macs := observe(t, device.DimMACs, "macs.txt").State.MACs
-	if len(macs) != 4 || macs[0].RemoteVTEP != "10.0.1.200" || macs[1].Port != "port-channel10" || macs[3].VLAN != 0 {
+	if len(macs) != 4 || macs[0].RemoteVTEP != "10.0.1.200" || macs[1].Port != "port-channel10" || macs[1].PeerLearned || !macs[2].PeerLearned || macs[3].VLAN != 0 {
 		t.Errorf("macs = %+v", macs)
+	}
+}
+
+func TestPortChannelEmptySummaryRequiresHeader(t *testing.T) {
+	t.Parallel()
+	header, _, ok := strings.Cut(readFixture(t, "port_channels.txt"), "10    Po10")
+	if !ok {
+		t.Fatal("missing port-channel fixture data row")
+	}
+	for _, tc := range []struct {
+		text string
+		want evidence.Status
+	}{
+		{"   \n", evidence.StatusPartial}, {"Group unknown", evidence.StatusPartial}, {header, evidence.StatusComplete},
+	} {
+		sw := &device.Switch{Config: device.NewConfig()}
+		nxos.Observe(t.Context(), sw, device.DimPortChannels, tc.text)
+		if got := sw.Coverage.Status(device.DimPortChannels); got != tc.want || len(sw.State.PortChannels) != 0 {
+			t.Errorf("summary %q: status %s, rows %v", tc.text, got, sw.State.PortChannels)
+		}
+	}
+	sw := &device.Switch{}
+	nxos.Observe(t.Context(), sw, device.DimPortChannels, header+"10 Po10(SU) Eth LACP Eth1/1(P) Eth1/2(?)\n")
+	if sw.Has(device.DimPortChannels) {
+		t.Fatal("accepted unknown member in port-channel summary")
+	}
+}
+
+func TestMACCaseMatchesAcrossShowTables(t *testing.T) {
+	t.Parallel()
+	sw := &device.Switch{}
+	const want = "aabc.0000.ddef"
+	nxos.Observe(t.Context(), sw, device.DimMACs, "VLAN MAC Address Type age Secure NTFY Ports\n* 100 AABC.0000.DdEF dynamic 0 F F Eth1/1")
+	nxos.Observe(t.Context(), sw, device.DimL2Routes, "Topology MAC Address Prod Flags Seq No Next-Hops\n100 AaBC.0000.DDEF Local L 0 Ethernet1/1")
+	nxos.Observe(t.Context(), sw, device.DimMACIPs, "Topology MAC Address Host IP Prod Flags Seq No Next-Hops\n100 AABC.0000.DDEF 192.0.2.1 HMM L 0 Local")
+	if len(sw.State.MACs) != 1 || len(sw.State.L2Routes) != 1 || len(sw.State.MACIPs) != 1 || sw.State.MACs[0].MAC != want || sw.State.L2Routes[0].MAC != want || sw.State.MACIPs[0].MAC != want {
+		t.Fatalf("MAC evidence: %+v", sw.State)
 	}
 }
 

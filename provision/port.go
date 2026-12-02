@@ -148,13 +148,47 @@ func observedPortChannels(obs *Observation, sw string, mark func(int)) {
 		}
 		for _, iface := range st.Interfaces {
 			mark(iface.PortChannel)
+			if p, k := device.CanonicalInterface(iface.Name); k == device.KindPortChannel {
+				mark(portNumber(p))
+			}
 		}
 		if st.VPC != nil {
 			for _, m := range st.VPC.Members {
 				mark(m.ID)
+				if p, k := device.CanonicalInterface(m.Port); k == device.KindPortChannel {
+					mark(portNumber(p))
+				}
 			}
 		}
 	}
+}
+
+// CheckAccessBundleNumber verifies that a new logical bundle has no operational claim on its number.
+func CheckAccessBundleNumber(sw *device.Switch, id int, vpc bool) error {
+	if id < 1 || id > 4096 || sw == nil || !sw.Configured() || !sw.Has(device.DimInterfaces) || !sw.Has(device.DimPortChannels) ||
+		(vpc || sw.Config.VPC != nil) && (!sw.Has(device.DimVPC) || sw.State.VPC == nil) {
+		return fmt.Errorf("%w: incomplete operating evidence for port-channel%d", ErrNotFound, id)
+	}
+	po := fabric.PortChannelName(id)
+	occupied := func() error { return fmt.Errorf("%w: %s %s has an existing operational claim", ErrInUse, sw.Name, po) }
+	for _, pc := range sw.State.PortChannels {
+		if pc.Group == id || samePort(pc.Name, po) {
+			return occupied()
+		}
+	}
+	for _, i := range sw.State.Interfaces {
+		if i.PortChannel == id || samePort(i.Name, po) {
+			return occupied()
+		}
+	}
+	if sw.State.VPC != nil {
+		for _, m := range sw.State.VPC.Members {
+			if m.ID == id || samePort(m.Port, po) {
+				return occupied()
+			}
+		}
+	}
+	return nil
 }
 
 func portNumber(name string) int {

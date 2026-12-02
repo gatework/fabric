@@ -70,7 +70,7 @@ func TestDryRunWritesNothing(t *testing.T) {
 
 func TestPortAssignAndRelease(t *testing.T) {
 	t.Parallel()
-	intent, snap := intentCopy(t), snapshotDir(t)
+	intent, snap := intentCopy(t), snapshotWithMACs(t)
 	before, err := os.ReadFile(intent)
 	if err != nil {
 		t.Fatal(err)
@@ -128,5 +128,32 @@ func TestSwitchAddAndDay0(t *testing.T) {
 	var o, eb bytes.Buffer
 	if code := runFixture(t, []string{"switch", "add", "--intent", intent, "--region", "dc1", "--name", "DC1-LEF03", "--mgmt", "198.51.100.14"}, testEnv(&o, &eb)); code == ExitOK {
 		t.Error("duplicate switch accepted")
+	}
+}
+
+func TestRefusedPlanLeavesIntentUntouched(t *testing.T) {
+	t.Parallel()
+	intent, plans := intentCopy(t), t.TempDir()
+	original, err := os.ReadFile(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"change", "--plan", "--plans", plans},
+		{"port", "assign", "--vpc", "DC1-LEF01", "--member", "DC1-LEF01:Eth1/2", "--member", "DC1-LEF02:Eth1/2", "--vlans", "100,300", "--mode", "trunk", "-o", plans},
+	} {
+		var out, diag bytes.Buffer
+		code := runFixture(t, append(args, "--intent", intent, "<capture>", snapshotDir(t), "--json"), testEnv(&out, &diag))
+		if code != ExitIncomplete || !json.Valid(out.Bytes()) || !strings.Contains(out.String(), "refused") {
+			t.Fatalf("refused %s: exit %d, stdout %q, stderr %q", args[0], code, out.String(), diag.String())
+		}
+	}
+	body, err := os.ReadFile(intent)
+	if err != nil || !bytes.Equal(body, original) {
+		t.Fatalf("refusal changed intent: %v", err)
+	}
+	entries, err := os.ReadDir(plans)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected plans after refusal: %v, %v", entries, err)
 	}
 }

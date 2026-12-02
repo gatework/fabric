@@ -130,3 +130,21 @@ func TestDeriveMajority(t *testing.T) {
 		t.Fatalf("round trip: %v\n%s", err, body)
 	}
 }
+
+func TestRepeatedServersHaveOneVotePerSwitch(t *testing.T) {
+	t.Parallel()
+	first := &device.Switch{Config: device.NewConfig()}
+	first.Coverage = first.Coverage.With(device.DimConfig, evidence.StatusComplete)
+	second := *first
+	second.Config = device.NewConfig()
+	s := device.NTPServer{Address: "192.0.2.1"}
+	first.Config.Management.NTP.Servers = []device.NTPServer{s, s}
+	groups := []baseline.Group{{Region: "r", Switches: []*device.Switch{first, &second}}}
+	if got := baseline.Derive(groups).Default.NTPServers; len(got) != 0 {
+		t.Fatalf("one switch supplied a majority: %v", got)
+	}
+	second.Config.Management.NTP.Servers = []device.NTPServer{s}
+	if got := baseline.Derive(groups).Default.NTPServers; len(got) != 1 || got[0] != s {
+		t.Fatalf("shared server missing: %v", got)
+	}
+}

@@ -1,6 +1,7 @@
 package adopt_test
 
 import (
+	"fmt"
 	"net/netip"
 	"os"
 	"strings"
@@ -94,4 +95,26 @@ func TestInferRole(t *testing.T) {
 	if r := adopt.InferRole(cfg); r != fabric.RoleSpine {
 		t.Errorf("spine inferred as %s", r)
 	}
+}
+
+func TestPluralityAndAmbiguousVPC(t *testing.T) {
+	t.Parallel()
+	var members []*device.Switch
+	for i, asn := range []fabric.ASN{65001, 65001, 65002, 65003} {
+		s := sw(t, fmt.Sprintf("L%d", i+1), fmt.Sprintf("198.51.100.%d", i+11), keep)
+		s.Config.BGP.ASN = asn
+		members = append(members, s)
+	}
+	members[2].Config.VPC.KeepaliveSource = members[1].Config.VPC.KeepaliveSource
+	members[2].Config.VPC.KeepaliveDest = members[1].Config.VPC.KeepaliveDest
+	rep := adopt.Region("dc1", members)
+	if rep.Region.Fabric.ASN != 0 || len(rep.Region.VPCPairs) != 0 {
+		t.Fatalf("unexpected adoption: ASN %v, vPC pairs %d", rep.Region.Fabric.ASN, len(rep.Region.VPCPairs))
+	}
+	for _, c := range rep.Conflicts {
+		if c.Subject == "fabric.asn" && c.Chosen == "" && len(c.Outliers) == 4 {
+			return
+		}
+	}
+	t.Fatalf("missing ASN conflict: %+v", rep.Conflicts)
 }

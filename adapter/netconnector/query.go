@@ -49,6 +49,24 @@ func (q *Query) Open(ctx context.Context, d device.Device, run func(context.Cont
 	return run(ctx, querySession{q.session, q.CacheDir, q.ConfigTTL}), nil
 }
 
+// CanContinue reports whether the synchronized session can collect another
+// command group after the previous read's per-command rejections.
+func (q *Query) CanContinue(ctx context.Context, err error) bool {
+	return canContinue(ctx, q.session, err)
+}
+
+func canContinue(ctx context.Context, s *connector.Session, err error) bool {
+	if s == nil || ctx.Err() != nil || !s.Healthy() {
+		return false
+	}
+	for _, code := range failure.Classify(err) {
+		if code != failure.CodeRejected {
+			return false
+		}
+	}
+	return true
+}
+
 // CollectRaw reads supplementary commands on the same live session.
 // Rejected commands keep their individual receipts in the capture.
 func (q *Query) CollectRaw(ctx context.Context, commands []string) (capture.Capture, error) {

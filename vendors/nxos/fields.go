@@ -18,14 +18,15 @@ func (t *tokens) split(s string) []string {
 		}
 		end := strings.IndexAny(s, " \t")
 		if end < 0 {
-			return append(t.buf, s)
+			t.buf = append(t.buf, s)
+			return t.buf
 		}
 		t.buf = append(t.buf, s[:end])
 		s = s[end:]
 	}
 }
 
-// isMAC reports Cisco dotted notation, "xxxx.xxxx.xxxx", lower case.
+// isMAC reports Cisco dotted notation, "xxxx.xxxx.xxxx".
 func isMAC(s string) bool {
 	if len(s) != 14 || s[4] != '.' || s[9] != '.' {
 		return false
@@ -35,7 +36,7 @@ func isMAC(s string) bool {
 			continue
 		}
 		c := s[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 			return false
 		}
 	}
@@ -58,4 +59,11 @@ func isDigits(s string) bool {
 // combinations of * C G + R O ~.
 func isMACMarker(s string) bool {
 	return s != "" && strings.Trim(s, "*CG+RO~") == ""
+}
+
+// rowCapacity bounds the initial reservation for large forwarding tables.
+// Blank or malformed rows can greatly outnumber records; valid rows grow
+// the slice normally once this initial capacity is used.
+func rowCapacity(text string) int {
+	return min(strings.Count(text, "\n")+1, len(text)/24, 4096)
 }

@@ -43,6 +43,10 @@ func (p *configParser) management(n *node) bool {
 			switch {
 			case c.has("exec-timeout"):
 				m.VTYExecTimeout = atoi(c.arg(1))
+			case c.text == "no exec-timeout":
+				m.VTYExecTimeout = 0
+			case c.text == "no session-limit":
+				m.VTYSessionLimit = 0
 			case c.has("session-limit"):
 				m.VTYSessionLimit = atoi(c.arg(1))
 			}
@@ -51,6 +55,8 @@ func (p *configParser) management(n *node) bool {
 		for _, c := range n.children {
 			if c.has("exec-timeout") {
 				m.ConsoleExecTimeout = atoi(c.arg(1))
+			} else if c.text == "no exec-timeout" {
+				m.ConsoleExecTimeout = 0
 			}
 		}
 	case n.has("copp", "profile"):

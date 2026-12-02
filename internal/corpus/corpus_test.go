@@ -6,14 +6,19 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/evidence"
 
 	"github.com/gatework/fabric"
+	"github.com/gatework/fabric/adapter/snapshot"
+	"github.com/gatework/fabric/check"
+	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/governance"
 	"github.com/gatework/fabric/internal/workflow"
+	"github.com/gatework/fabric/maintenance"
 	"github.com/gatework/fabric/plan"
 	"github.com/gatework/fabric/provision"
 	"github.com/gatework/fabric/status"
@@ -33,16 +38,48 @@ func corpus(t *testing.T) *workflow.Fleet {
 	return f
 }
 
-// TestCorpusParse requires every dimension of every switch to parse
-// completely.
+// blankBundleTables identifies command receipts which contain only the echo or
+// prompt. A successful capture of an empty body is not proof of an empty table.
+func blankBundleTables(t *testing.T) map[string]bool {
+	t.Helper()
+	dirs, read, err := snapshot.OpenSource(t.Context(), os.Getenv("FABRIC_CORPUS"))
+	if err != nil {
+		t.Fatal("cannot open corpus receipts")
+	}
+	command, err := (nxos.Profile{}).Command(device.DimPortChannels)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blank := make(map[string]bool)
+	for _, dir := range dirs {
+		raw, err := read(t.Context(), dir, func(s string) bool { return s == command })
+		if err != nil {
+			t.Fatal("cannot read bundle receipt")
+		}
+		if o, ok := raw.Output(command); ok && o.OK() && strings.TrimSpace(nxos.Text(t.Context(), o)) == "" {
+			blank[raw.Host.String()] = true
+		}
+	}
+	return blank
+}
+
+// TestCorpusParse checks coverage against the actual receipts.
 func TestCorpusParse(t *testing.T) {
 	f := corpus(t)
+	blank := blankBundleTables(t)
 	status := map[evidence.Status]int{}
 	unparsed := 0
 	for _, sw := range f.Switches {
 		for _, d := range sw.Coverage.Dimensions() {
 			s := sw.Coverage.Status(d)
 			status[s]++
+			if d == device.DimPortChannels && blank[sw.Key()] {
+				issues := sw.Issues[d]
+				if s != evidence.StatusPartial || len(issues) != 1 || issues[0].Code != nxos.IssueHeaderMissing {
+					t.Error("blank port-channel receipt must be partial with a missing header")
+				}
+				continue
+			}
 			if !s.Complete() && s != evidence.StatusNotRequested {
 				t.Errorf("a switch has %s %s", d, s)
 			}
@@ -113,8 +150,8 @@ func TestCorpusAdoptPlanLoop(t *testing.T) {
 		if err := plan.Safe(sw.Config, ops); err != nil {
 			t.Errorf("a plan is unsafe: %v", err)
 		}
-		if _, err := (nxos.Renderer{}).Render(ops); err != nil {
-			t.Errorf("a plan does not render: %v", err)
+		if err := nxos.VerifyCommands(t.Context(), sw.Config, ops); err != nil {
+			t.Error("rendered plan did not reproduce the expected objects")
 		}
 		for _, op := range ops {
 			kinds[op.Action().String()+" "+string(op.Ref().Kind)]++
@@ -165,8 +202,7 @@ func checkRollout(b *workflow.Bundle) error {
 	return nil
 }
 
-// TestCorpusCheck runs every rule; none may be skipped for lack of
-// evidence or fail.
+// TestCorpusCheck requires each rule to run or explain its exact missing receipt.
 func TestCorpusCheck(t *testing.T) {
 	f := corpus(t)
 	in, _ := workflow.Adopt(f)
@@ -175,9 +211,29 @@ func TestCorpusCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.Incomplete() {
-		t.Error("some rules were skipped or failed")
+	for _, a := range rep.Fabrics {
+		if a.Incomplete() {
+			t.Error("regional rules incomplete")
+		}
 	}
+	blank := blankBundleTables(t)
+	skipped := 0
+	for key, a := range rep.Switches {
+		for _, run := range a.Rules {
+			if blank[key] && run.Rule == check.RulePortChannelDown {
+				if run.State != assess.RuleSkipped || run.Reason != assess.ReasonInsufficientEvidence || !slices.Equal(run.Missing, []evidence.Dimension{device.DimPortChannels}) {
+					t.Error("bundle rule did not skip a verified blank receipt")
+				}
+				skipped++
+			} else if run.State != assess.RuleRan {
+				t.Errorf("unexpected %s for %s", run.State, run.Rule)
+			}
+		}
+	}
+	if skipped != len(blank) {
+		t.Error("missing assessments for blank bundle receipts")
+	}
+	t.Logf("skipped bundle checks for %d verified empty receipts", skipped)
 	counts := map[assess.RuleID]int{}
 	for _, fd := range rep.Findings() {
 		counts[fd.Rule]++
@@ -320,7 +376,36 @@ func TestCorpusAssurance(t *testing.T) {
 		t.Logf("region %d: %s worst %d mean %d levels %v", i, r.Level, r.Worst, r.Mean, r.Levels)
 	}
 	states := map[string]int{}
+	verdicts := map[maintenance.Verdict]int{}
+	templates, samples, review := 0, 0, 0
 	for _, a := range workflow.Topology(f, "") {
+		region, _ := in.Region(a.Region)
+		switches := f.Members(a.Region)
+		catalog, discoveryErr := provision.DiscoverPortStyles(in, switches)
+		if discoveryErr != nil {
+			t.Fatal("regional template discovery failed")
+		}
+		for _, style := range catalog.Styles() {
+			templates++
+			samples += style.Samples
+			if len(style.Settings.Issues) != 0 {
+				review++
+			}
+			sheet, err := catalog.Select([]string{style.Example}, nil)
+			if err != nil || len(sheet.Links) != 1 {
+				t.Fatal("template example does not select its style")
+			}
+		}
+		for _, sw := range switches {
+			rep, err := maintenance.Assess(region, a, switches, sw.Name)
+			if err != nil {
+				t.Fatal("regional maintenance assessment failed")
+			}
+			verdicts[rep.Verdict]++
+			if rep.Verdict == maintenance.VerdictReady && (len(rep.Missing) != 0 || !sw.Has(device.DimConfig)) {
+				t.Fatal("maintenance authorized without evidence")
+			}
+		}
 		for _, c := range a.Links {
 			states[c.State.String()]++
 			if len(c.Mismatch) > 0 {
@@ -329,6 +414,10 @@ func TestCorpusAssurance(t *testing.T) {
 		}
 		states["无互联"] += len(a.Unmeshed)
 	}
+	if len(verdicts) == 0 || samples == 0 {
+		t.Fatal("expected maintenance assessments and access samples")
+	}
+	t.Logf("maintenance %v; regional styles %d, samples %d, styles requiring review %d", verdicts, templates, samples, review)
 	t.Logf("cabling %v", states)
 	macs, ips := workflow.Endpoints(f).Count()
 	t.Logf("endpoints indexed: %d MACs, %d IPs", macs, ips)
