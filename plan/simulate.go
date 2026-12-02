@@ -95,9 +95,20 @@ func mask(cfg *device.Config, ops []Op) *device.Config {
 			delete(m.Interfaces, ref.Key)
 		case KindOSPF:
 			delete(m.OSPF, ref.Key)
-		case KindBGP, KindNVE, KindBGPTemplate, KindBGPNeighbor, KindVPCDomain:
-			maskUnderlay(m, op)
+		case KindBGPTemplate, KindBGPNeighbor:
+			if m.BGP != nil {
+				if ref.Kind == KindBGPTemplate {
+					delete(m.BGP.Templates, ref.Key)
+				} else {
+					delete(m.BGP.Neighbors, ref.Key)
+				}
+			}
+		case KindBGP, KindNVE, KindVPCDomain:
+			// Mask parent processes after all of their planned children.
 		}
+	}
+	for _, op := range ops {
+		maskProcess(m, op)
 	}
 	return m
 }
@@ -114,42 +125,44 @@ func firstDifference(a, b *device.Config) string {
 	return "unknown"
 }
 
-// maskUnderlay removes singleton objects an operation creates, or the
-// fields it manages on them.
-func maskUnderlay(m *device.Config, op Op) {
+// maskProcess preserves settings and children outside a base operation, even
+// when that operation creates or deletes the owning process.
+func maskProcess(m *device.Config, op Op) {
 	switch o := op.(type) {
 	case BGPOp:
-		if o.Have == nil {
-			m.BGP = nil
-		} else if m.BGP != nil {
-			b := *m.BGP
-			b.RouterID = ""
-			m.BGP = &b
+		b := m.BGP
+		if b == nil {
+			return
 		}
-	case BGPPeerOp:
-		if m.BGP != nil {
-			if o.Template {
-				delete(m.BGP.Templates, o.Key)
-			} else {
-				delete(m.BGP.Neighbors, o.Key)
+		b.RouterID = ""
+		if o.Have == nil || o.Want == nil {
+			// Map allocation does not represent any configured children.
+			if !b.LogNeighborChanges && !b.RetainRouteTargetAll && !b.AdvertisePIP && b.MaximumPathsIBGP == 0 &&
+				len(b.Templates)+len(b.Neighbors)+len(b.VRFs) == 0 {
+				m.BGP = nil
 			}
 		}
 	case NVEOp:
-		if o.Have == nil {
-			m.NVE = nil
-		} else if m.NVE != nil {
-			n := *m.NVE
-			n.Name, n.Shutdown, n.SourceInterface, n.HostReachabilityBGP = "", false, "", false
-			m.NVE = &n
+		n := m.NVE
+		if n == nil {
+			return
+		}
+		n.Name, n.Shutdown, n.SourceInterface, n.HostReachabilityBGP = "", false, "", false
+		if o.Have == nil || o.Want == nil {
+			if n.Description == "" && !n.AdvertiseVirtualRMAC && !n.GlobalSuppressARP &&
+				!n.GlobalIngressBGP && n.GlobalMcastGroup == "" && len(n.Members) == 0 {
+				m.NVE = nil
+			}
 		}
 	case VPCDomainOp:
-		if o.Have == nil {
+		d := m.VPC
+		if d == nil {
+			return
+		}
+		d.ID, d.KeepaliveDest, d.KeepaliveSource, d.KeepaliveVRF = 0, "", "", ""
+		d.VirtualPeerLink, d.VirtualPeerLinkSource, d.VirtualPeerLinkDSCP = "", "", 0
+		if (o.Have == nil || o.Want == nil) && *d == (device.VPCDomain{}) {
 			m.VPC = nil
-		} else if m.VPC != nil {
-			d := *m.VPC
-			d.ID, d.KeepaliveDest, d.KeepaliveSource = 0, "", ""
-			d.VirtualPeerLink, d.VirtualPeerLinkSource, d.VirtualPeerLinkDSCP = "", "", 0
-			m.VPC = &d
 		}
 	}
 }

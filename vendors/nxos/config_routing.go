@@ -28,11 +28,25 @@ func (p *configParser) bgp(n *node) {
 		switch {
 		case c.has("router-id"):
 			b.RouterID = c.arg(1)
+		case c.text == "no router-id":
+			b.RouterID = ""
+		case c.text == "no log-neighbor-changes":
+			b.LogNeighborChanges = false
+		case c.has("no", "template", "peer"):
+			delete(b.Templates, c.arg(3))
+		case c.has("no", "neighbor"):
+			delete(b.Neighbors, c.arg(2))
+		case c.has("no", "vrf"):
+			delete(b.VRFs, c.arg(2))
 		case c.has("log-neighbor-changes"):
 			b.LogNeighborChanges = true
 		case c.has("address-family", "l2vpn", "evpn"):
 			for _, o := range c.children {
 				switch {
+				case o.text == "no retain route-target all":
+					b.RetainRouteTargetAll = false
+				case o.text == "no advertise-pip":
+					b.AdvertisePIP = false
 				case o.has("retain", "route-target", "all"):
 					b.RetainRouteTargetAll = true
 				case o.has("advertise-pip"):
@@ -62,6 +76,17 @@ func bgpPeer(peer device.BGPPeer, n *node) device.BGPPeer {
 	}
 	for _, c := range n.children {
 		switch {
+		case c.text == "no remote-as":
+			peer.RemoteAS = 0
+		case c.has("no", "inherit", "peer") && c.arg(3) == peer.Inherit:
+			peer.Inherit = ""
+		case c.text == "no update-source":
+			peer.UpdateSource = ""
+		case c.has("no", "address-family"):
+			peer.Families = without(peer.Families, c.rest(2))
+			if c.rest(2) == "l2vpn evpn" {
+				peer.RouteReflectorClient, peer.SendCommunityExtended = false, false
+			}
 		case c.has("remote-as"):
 			peer.RemoteAS, _ = fabric.ParseASN(c.arg(1))
 		case c.has("inherit", "peer"):
@@ -82,6 +107,10 @@ func bgpPeer(peer device.BGPPeer, n *node) device.BGPPeer {
 			}
 			for _, o := range c.children {
 				switch {
+				case o.text == "no route-reflector-client":
+					peer.RouteReflectorClient = false
+				case o.text == "no send-community extended":
+					peer.SendCommunityExtended = false
 				case o.has("route-reflector-client"):
 					peer.RouteReflectorClient = true
 				case o.has("send-community", "extended"):
@@ -104,6 +133,8 @@ func bgpVRF(v device.BGPVRF, n *node) device.BGPVRF {
 		case c.has("address-family", "ipv4", "unicast"):
 			for _, o := range c.children {
 				switch {
+				case o.text == "no advertise l2vpn evpn":
+					v.AdvertiseL2VPN = false
 				case o.has("advertise", "l2vpn", "evpn"):
 					v.AdvertiseL2VPN = true
 				case o.has("redistribute"):
@@ -130,6 +161,8 @@ func (p *configParser) ospf(n *node) {
 		switch {
 		case c.has("router-id"):
 			o.RouterID = c.arg(1)
+		case c.text == "no router-id":
+			o.RouterID = ""
 		case c.has("log-adjacency-changes"):
 			o.LogAdjacency = true
 		case c.has("auto-cost", "reference-bandwidth"):

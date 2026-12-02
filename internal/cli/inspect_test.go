@@ -64,6 +64,19 @@ func TestTopologyAndStatusGuideTheOperator(t *testing.T) {
 	}
 }
 
+func TestStatusReportsMissingInventoryWithinSelector(t *testing.T) {
+	t.Parallel()
+	snap := snapshotDir(t)
+	code, out, errb := runCLI(t, "status", "<capture>", snap, "--intent", testIntent, "--region", "dc1", "-v")
+	if code != ExitOK || !strings.Contains(out, "DC1-BDR01") {
+		t.Fatalf("missing inventory entry: %d %s %s", code, out, errb)
+	}
+	code, out, errb = runCLI(t, "status", "<capture>", snap, "--intent", testIntent, "--select", "role=leaf", "-v")
+	if code != ExitOK || strings.Contains(out, "DC1-BDR01") || !strings.Contains(out, "DC1-LEF01") {
+		t.Fatalf("role scope: %d %s %s", code, out, errb)
+	}
+}
+
 func TestCompletionOffersSwitchesAndRegions(t *testing.T) {
 	t.Parallel()
 	_, out, _ := runCLI(t, "__complete", "topology", "--intent", testIntent, "--switch", "DC1-L")
@@ -105,11 +118,11 @@ func TestImpactJudgesMaintenance(t *testing.T) {
 	}
 }
 
-func TestPathReportsUnlearnedEndpoints(t *testing.T) {
+func TestPathReportsMissingEndpointEvidence(t *testing.T) {
 	t.Parallel()
 	snap := snapshotDir(t)
 	code, _, errb := runCLI(t, "path", "5254.dead.beef", "10.0.0.1", "<capture>", snap, "--intent", testIntent)
-	if code != ExitFindings || !strings.Contains(errb, "fabric locate") {
+	if code != ExitIncomplete || !strings.Contains(errb, "fabric locate") {
 		t.Errorf("unlearned endpoint: code %d %s", code, errb)
 	}
 }

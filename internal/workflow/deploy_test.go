@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"github.com/gatework/fabric/governance"
 	"github.com/gatework/fabric/internal/workflow"
 	"github.com/gatework/fabric/plan"
+	"github.com/gatework/fabric/provision"
 	"github.com/gatework/fabric/rollout"
 	"github.com/gatework/fabric/vendors/nxos"
 )
@@ -50,7 +52,7 @@ func fleet(tb testing.TB) *workflow.Fleet {
 	for _, name := range []string{"DC1-LEF01", "DC1-LEF02"} {
 		s, _ := r.Switch(name)
 		sw := nxos.Assemble(tb.Context(), device.Identity{Name: s.Name, Mgmt: s.Mgmt.Addr, Region: r.Name, Role: s.Role},
-			map[string]string{"show running-config": cfgText})
+			map[string]string{"show mac address-table": "VLAN MAC Address Type age Secure NTFY Ports\n", "show running-config": strings.Replace(cfgText, "hostname DC1-LEF01", "hostname "+s.Name, 1)})
 		f.Switches = append(f.Switches, sw)
 	}
 	return f
@@ -75,6 +77,7 @@ type fakeSwitch struct {
 	cfg               *device.Config
 	ops               []plan.Op
 	written           []string
+	queries           []string
 	failAt            int
 	drift             bool
 	losePeer          bool
@@ -90,6 +93,7 @@ type fakeSwitch struct {
 func (f *fakeSwitch) Run(_ context.Context, cmds []string) (map[string]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.queries = append(f.queries, cmds...)
 	out := map[string]string{}
 	for _, c := range cmds {
 		if body, ok := f.health[c]; ok {
@@ -182,6 +186,7 @@ func switches(tb testing.TB, b *workflow.Bundle) map[netip.Addr]*fakeSwitch {
 			tb.Fatal(err)
 		}
 		out[sw.Mgmt] = &fakeSwitch{cfg: sw.Config, ops: it.Ops, health: map[string]string{
+			"show mac address-table":      "VLAN MAC Address Type age Secure NTFY Ports\n",
 			"show bgp l2vpn evpn summary": read(tb, "../../vendors/nxos/testdata/bgp.txt"), "show ip ospf neighbors": read(tb, "../../vendors/nxos/testdata/ospf.txt"), "show vpc brief": read(tb, "../../vendors/nxos/testdata/vpc.txt"),
 		}}
 	}
@@ -524,5 +529,130 @@ func TestReviewedCheckpointAndExecution(t *testing.T) {
 				t.Fatal(bad)
 			}
 		})
+	}
+}
+
+func TestBundleBindsObservedHostname(t *testing.T) {
+	t.Parallel()
+	f := fleet(t)
+	sw := f.Switches[0]
+	_, target, _ := f.Intent.Locate(sw.Name)
+	sw.Config.Hostname = "declared-alias"
+	req := workflow.PlanRequest{Fleet: f, Switches: []string{sw.Name}}
+	b, err := workflow.PlanContext(t.Context(), req)
+	if err != nil || len(b.Refused) != 1 || len(b.Items) != 0 {
+		t.Fatalf("unexpected accepted hostname mismatch: %v %v", b, err)
+	}
+	target.Aliases = []string{"DECLARED-ALIAS"}
+	b, err = workflow.PlanContext(t.Context(), req)
+	if err != nil || len(b.Items) != 1 {
+		t.Fatalf("declared alias refused: %v %v", b, err)
+	}
+	b, err = workflow.ReadBundle(t.Context(), writeBundle(t, b))
+	if err != nil || b.Items[0].Hostname != "declared-alias" {
+		t.Fatalf("lost reviewed hostname: %v %v", b, err)
+	}
+	fakes := switches(t, b)
+	switched := fakes[sw.Mgmt]
+	switched.cfg.Hostname = "moved"
+	rep := deploy(t, b, fakes)
+	if rep.OK() || len(switched.written) > 0 || len(switched.checkpts) > 0 {
+		t.Fatalf("wrong hostname reached checkpoint: %+v", rep)
+	}
+	switched.cfg.Hostname = "declared-alias"
+	if rep := deploy(t, b, fakes); !rep.OK() {
+		t.Fatalf("declared alias failed deployment: %+v", rep)
+	}
+}
+
+func TestPlanCountsUniqueDisruptedEndpoints(t *testing.T) {
+	t.Parallel()
+	f := fleet(t)
+	sw := f.Switches[0]
+	vlan := sw.Config.VLANs[100]
+	vlan.Name = "old-web"
+	sw.Config.VLANs[100] = vlan
+	req := workflow.PlanRequest{Fleet: f, Switches: []string{sw.Name}, Reset: map[string][]string{sw.Name: {"Ethernet1/2"}}}
+	sw.State.MACs = []device.MACEntry{
+		{VLAN: 100, Port: "Ethernet1/2", MAC: "5254.0000.abcd"},
+		{VLAN: 100, Port: "Ethernet1/9", MAC: "5254.0000.abcd"},
+		{VLAN: 100, Port: "Ethernet1/9", MAC: "5254.0000.abce"},
+		{VLAN: 100, RemoteVTEP: "192.0.2.1", MAC: "5254.0000.abcf"},
+		{VLAN: 100, PeerLearned: true, Port: "port-channel100", MAC: "5254.0000.abd0"},
+	}
+	b, err := workflow.PlanContext(t.Context(), req)
+	if err != nil || len(b.Items) != 1 {
+		t.Fatalf("planning affected objects: %v, %v", b, err)
+	}
+	it := b.Items[0]
+	if !slices.Contains(it.Impact.Disruptive, "vlan:100") || !slices.Contains(it.Impact.Disruptive, "port:Ethernet1/2") || it.Impact.Endpoints != 2 || b.Risk.Endpoints != 2 {
+		t.Fatalf("overlapping footprint: %+v, risk %+v", it.Impact, b.Risk)
+	}
+	fakes := switches(t, b)
+	target := fakes[sw.Mgmt]
+	target.health["show mac address-table"] += "* 100 5254.0000.abcd dynamic 0 F F Eth1/2\n* 100 5254.0000.abce dynamic 0 F F Eth1/9\n* 100 5254.0000.abcf dynamic 0 F F Eth1/10\n"
+	rep := deploy(t, b, fakes)
+	if rep.OK() || rep.Results[0].Outcome != workflow.OutcomeDrifted || len(target.written) != 0 {
+		t.Fatalf("increased live impact: %+v", rep)
+	}
+	sw.Coverage = sw.Coverage.With(device.DimMACs, evidence.StatusPartial)
+	b, err = workflow.PlanContext(t.Context(), req)
+	if err != nil || len(b.Items) != 0 || len(b.Refused) != 1 || !strings.Contains(b.Refused[0].Reason, "MAC") {
+		t.Fatalf("unknown impact: %+v, %v", b, err)
+	}
+}
+
+func TestPlanRequiresExplicitTargets(t *testing.T) {
+	t.Parallel()
+	f := fleet(t)
+	for _, req := range []workflow.PlanRequest{
+		{Region: "missing"}, {Switches: []string{"missing"}}, {Region: "dc1", Switches: []string{f.Switches[0].Name, "missing"}},
+	} {
+		req.Fleet = f
+		if b, err := workflow.PlanContext(t.Context(), req); err == nil || b != nil {
+			t.Fatalf("accepted missing target: %+v, %v", b, err)
+		}
+	}
+}
+
+func TestProvisionDistinguishesMissingAndIncompleteTargets(t *testing.T) {
+	t.Parallel()
+	f := fleet(t)
+	f.Switches[1].Coverage = f.Switches[1].Coverage.With(device.DimConfig, evidence.StatusPartial)
+	f.Switches[0].Coverage = f.Switches[0].Coverage.With(device.DimMACs, evidence.StatusPartial)
+	out, err := workflow.ProvisionContext(t.Context(), workflow.ProvisionRequest{
+		Fleet: f, Intent: f.Intent, Request: provision.AddNetwork{Region: "dc1", VLAN: 400, Name: "new"},
+	})
+	if err != nil || out.Bundle == nil {
+		t.Fatalf("provision: %v, %v", out, err)
+	}
+	b := out.Bundle
+	if len(b.Items) != 1 || len(b.Items[0].Impact.Disruptive) != 0 || len(b.Refused) != 1 || b.Refused[0].Switch != f.Switches[1].Name || !slices.Equal(out.Unobserved, []string{"DC1-BDR01"}) {
+		t.Fatalf("incorrect partial creation plan: %+v, unobserved: %v", b, out.Unobserved)
+	}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := workflow.WriteBundle(t.Context(), st, b); err == nil || !strings.Contains(err.Error(), f.Switches[1].Name) {
+		t.Fatalf("published partially refused plan: %v", err)
+	}
+	report := workflow.Deploy(t.Context(), workflow.DeployRequest{Bundle: b})
+	if len(report.Denied) == 0 {
+		t.Fatalf("did not refuse at deployment: %+v", report)
+	}
+	// A genuinely scoped creation has all its prerequisites even when the
+	// forwarding table was not collected, in preview and at execution.
+	out, err = workflow.ProvisionContext(t.Context(), workflow.ProvisionRequest{
+		Fleet: f, Intent: f.Intent, Request: provision.AddNetwork{Region: "dc1", VLAN: 401, Name: "new", Switches: []string{f.Switches[0].Name}},
+	})
+	if err != nil || out.Bundle == nil || len(out.Bundle.Items) != 1 {
+		t.Fatalf("creation plan: %+v, %v", out, err)
+	}
+	fakes := switches(t, out.Bundle)
+	fake := fakes[f.Switches[0].Mgmt]
+	delete(fake.health, "show mac address-table")
+	if rep := deploy(t, out.Bundle, fakes); !rep.OK() || slices.Contains(fake.queries, "show mac address-table") {
+		t.Fatalf("creation queried unnecessary forwarding evidence: %+v, %v", rep, fake.queries)
 	}
 }

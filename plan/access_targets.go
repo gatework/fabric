@@ -85,7 +85,11 @@ func (c accessChanges) targets(sw string, a *fabric.Attachment, cfg *device.Conf
 				return nil, fmt.Errorf("%w: %s %s is a server port", ErrUnsafe, sw, port)
 			}
 		}
-		targets = append(targets, AccessTarget{Port: port, ExpectedMAC: a.Access.ExpectedMACs[sw][name], ExpectedNeighbor: a.Access.ExpectedNeighbors[sw][name]})
+		mac, neighbor := a.Access.ExpectedEndpoint(sw, name)
+		targets = append(targets, AccessTarget{Port: port, ExpectedMAC: mac, ExpectedNeighbor: neighbor})
+	}
+	if a.Kind != fabric.AttachPort && requiresLACP(a) && !c.lacp {
+		return nil, fmt.Errorf("%w: %s requires LACP", ErrPrerequisite, sw)
 	}
 	if len(targets) > 0 && a.Kind != fabric.AttachPort {
 		if err := c.checkBundle(sw, a, cfg); err != nil {
@@ -95,10 +99,34 @@ func (c accessChanges) targets(sw string, a *fabric.Attachment, cfg *device.Conf
 	return targets, nil
 }
 
-func (c accessChanges) checkBundle(sw string, a *fabric.Attachment, cfg *device.Config) error {
-	if a.Access.ChannelMode != "static" && a.Access.ChannelMode != "on" && !c.lacp {
-		return fmt.Errorf("%w: %s requires LACP", ErrPrerequisite, sw)
+// CheckAccessBundle validates the final configuration of the designated bundle, including
+// foreign members and the LACP dependency on either peer of a repaired vPC.
+func CheckAccessBundle(r *fabric.Region, sw *fabric.Switch, a *fabric.Attachment, cfg *device.Config) error {
+	if cfg == nil || a.Access == nil || a.Kind == fabric.AttachPort {
+		return fmt.Errorf("%w: missing server bundle on %s", ErrPrerequisite, sw.Name)
 	}
+	if requiresLACP(a) && !cfg.Features["lacp"] {
+		return fmt.Errorf("%w: %s requires LACP", ErrPrerequisite, sw.Name)
+	}
+	c := accessChanges{region: r}
+	if err := c.checkBundle(sw.Name, a, cfg); err != nil {
+		return err
+	}
+	_, mode := accessPortIntent(r, a)
+	for _, port := range a.Members[sw.Name] {
+		name, _ := device.CanonicalInterface(port)
+		if i := cfg.Interfaces[name]; i.ChannelGroup != a.PortChannel || i.ChannelMode != mode {
+			return fmt.Errorf("%w: %s %s lacks the declared membership or mode for %s", ErrUnsafe, sw.Name, name, fabric.PortChannelName(a.PortChannel))
+		}
+	}
+	return nil
+}
+
+func requiresLACP(a *fabric.Attachment) bool {
+	return a.Access.ChannelMode != "static" && a.Access.ChannelMode != "on"
+}
+
+func (c accessChanges) checkBundle(sw string, a *fabric.Attachment, cfg *device.Config) error {
 	po := fabric.PortChannelName(a.PortChannel)
 	if op := c.ports[po]; op != nil {
 		p, ok := op.(PortOp)

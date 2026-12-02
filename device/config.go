@@ -89,10 +89,18 @@ func (c *Config) Clone() *Config {
 		out.NVE = &n
 	}
 	out.EVPN = maps.Clone(c.EVPN)
+	for k, v := range out.EVPN {
+		v.RouteTargets = slices.Clone(v.RouteTargets)
+		out.EVPN[k] = v
+	}
 	if c.BGP != nil {
 		out.BGP = c.BGP.clone()
 	}
 	out.OSPF = maps.Clone(c.OSPF)
+	for k, v := range out.OSPF {
+		v.Redistribute = maps.Clone(v.Redistribute)
+		out.OSPF[k] = v
+	}
 	if c.VPC != nil {
 		v := *c.VPC
 		out.VPC = &v
@@ -115,6 +123,29 @@ type VLAN struct {
 
 // Unavailable reports a VLAN that cannot forward traffic on the switch.
 func (v VLAN) Unavailable() bool { return v.Suspended || v.Shutdown }
+
+// HostVLAN reports whether a VLAN can be assigned to a server port on this switch.
+// Core routing and fabric infrastructure VLANs are reserved for the fabric.
+func (c *Config) HostVLAN(id fabric.VLAN) bool {
+	if c == nil {
+		return false
+	}
+	v, ok := c.VLANs[id]
+	if !ok || v.Unavailable() || c.NVEInfraVLANs != nil && c.NVEInfraVLANs.Contains(uint16(id)) || c.Interfaces[id.SVI()].IPForward {
+		return false
+	}
+	if v.VNI != 0 {
+		if c.NVE != nil && c.NVE.Members[v.VNI].AssociateVRF {
+			return false
+		}
+		for _, vrf := range c.VRFs {
+			if vrf.VNI == v.VNI {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 // VRF is one "vrf context" block.
 type VRF struct {
@@ -188,6 +219,17 @@ type Interface struct {
 	VPC          int              `json:"vpc,omitempty"`
 	PeerLink     bool             `json:"peer_link,omitempty"`
 	STPPortType  string           `json:"stp_port_type,omitempty"`
+}
+
+// Infrastructure reports configuration that precludes using this interface for a server assignment.
+func (i Interface) Infrastructure() bool {
+	return i.Routed || len(i.Unsupported) > 0 || i.ChannelGroup != 0 || i.PeerLink || i.VPC != 0 || i.VRF != "" ||
+		len(i.Addresses)+len(i.Secondary) != 0 || i.OSPF != nil || i.Anycast || i.IPForward || i.NoRedirects || len(i.DHCPRelays) != 0 || i.ACLIn != "" || i.ACLOut != ""
+}
+
+// Reserved reports whether the interface is infrastructure or has a configured host policy.
+func (i Interface) Reserved() bool {
+	return i.Infrastructure() || i.Description != "" || i.ModeSet || i.Mode != fabric.PortAccess || i.AccessVLAN != 0 || i.AllowedSet || i.TrunkAllowed != nil || i.NativeVLAN != 0 || i.MTU != 0 || i.STPPortType != ""
 }
 
 // Primary returns the first IPv4 address, if any.

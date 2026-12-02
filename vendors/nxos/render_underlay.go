@@ -164,13 +164,17 @@ func renderFamilies(s *script, have, w device.BGPPeer) {
 		ext := evpn && w.SendCommunityExtended && (fresh || !have.SendCommunityExtended)
 		rr := evpn && w.RouteReflectorClient && (fresh || !have.RouteReflectorClient)
 		lostRR := evpn && !fresh && have.RouteReflectorClient && !w.RouteReflectorClient
-		if !fresh && !ext && !rr && !lostRR {
+		lostExt := evpn && !fresh && have.SendCommunityExtended && !w.SendCommunityExtended
+		if !fresh && !ext && !rr && !lostRR && !lostExt {
 			continue
 		}
 		s.add(2, "address-family %s", f)
 		if ext {
 			s.add(3, "send-community")
 			s.add(3, "send-community extended")
+		}
+		if lostExt {
+			s.add(3, "no send-community extended")
 		}
 		if rr {
 			s.add(3, "route-reflector-client")
@@ -229,11 +233,18 @@ func renderVPCDomain(s *script, o plan.VPCDomainOp) {
 	}
 	w := *o.Want
 	s.add(0, "vpc domain %d", w.ID)
-	if w.KeepaliveDest != have.KeepaliveDest || w.KeepaliveSource != have.KeepaliveSource {
+	if w.KeepaliveDest != have.KeepaliveDest || w.KeepaliveSource != have.KeepaliveSource || w.KeepaliveVRF != have.KeepaliveVRF {
 		if w.KeepaliveDest == "" {
 			s.add(1, "no peer-keepalive")
 		} else {
-			s.add(1, "peer-keepalive destination %s source %s", w.KeepaliveDest, w.KeepaliveSource)
+			line := "peer-keepalive destination " + w.KeepaliveDest
+			if w.KeepaliveSource != "" {
+				line += " source " + w.KeepaliveSource
+			}
+			if w.KeepaliveVRF != "" {
+				line += " vrf " + w.KeepaliveVRF
+			}
+			s.add(1, "%s", line)
 		}
 	}
 	if w.VirtualPeerLink != have.VirtualPeerLink || w.VirtualPeerLinkSource != have.VirtualPeerLinkSource || w.VirtualPeerLinkDSCP != have.VirtualPeerLinkDSCP {

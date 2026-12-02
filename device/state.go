@@ -1,6 +1,9 @@
 package device
 
 import (
+	"net/netip"
+	"strings"
+
 	"github.com/gatework/fabric"
 )
 
@@ -146,6 +149,8 @@ type MACEntry struct {
 	Type   string      `json:"type"`
 	Marker string      `json:"marker,omitempty"`
 	Port   string      `json:"port"`
+	// PeerLearned is set when the local table obtained this entry over a peer link.
+	PeerLearned bool `json:"peer_learned,omitempty"`
 	// RemoteVTEP is set for entries learned through nve1(peer).
 	RemoteVTEP string `json:"remote_vtep,omitempty"`
 }
@@ -207,4 +212,103 @@ func (s State) LearnedOn(name string) int {
 		}
 	}
 	return n
+}
+
+// PortIndex snapshots interface status and local forwarding-table counts for repeated lookups.
+type PortIndex struct {
+	status    map[string]InterfaceStatus
+	learned   map[string]int
+	neighbors map[string]bool
+	members   map[string]bool
+}
+
+// PortIndex builds a read-only lookup from the current observation.
+func (s State) PortIndex() *PortIndex {
+	idx := &PortIndex{
+		status: make(map[string]InterfaceStatus, len(s.Interfaces)), learned: map[string]int{},
+		neighbors: map[string]bool{}, members: map[string]bool{},
+	}
+	for _, p := range s.Interfaces {
+		name, _ := CanonicalInterface(p.Name)
+		if _, ok := idx.status[name]; !ok {
+			idx.status[name] = p
+		}
+	}
+	for _, m := range s.MACs {
+		if m.RemoteVTEP == "" {
+			name, _ := CanonicalInterface(m.Port)
+			idx.learned[name]++
+		}
+	}
+	for _, n := range s.Neighbors {
+		p, _ := CanonicalInterface(n.LocalPort)
+		idx.neighbors[p] = true
+	}
+	for _, pc := range s.PortChannels {
+		for _, m := range pc.Members {
+			p, _ := CanonicalInterface(m.Port)
+			idx.members[p] = true
+		}
+	}
+	return idx
+}
+
+// Port returns the first status row for the physical or logical interface.
+func (idx *PortIndex) Port(port string) (InterfaceStatus, bool) {
+	name, _ := CanonicalInterface(port)
+	v, ok := idx.status[name]
+	return v, ok
+}
+
+// LearnedOn returns the count of local MAC table rows for the interface.
+func (idx *PortIndex) LearnedOn(port string) int {
+	name, _ := CanonicalInterface(port)
+	return idx.learned[name]
+}
+
+// KeepaliveEndpoints returns the configured vPC endpoints. A missing source
+// can be inferred from the management address only for the management VRF.
+func (s *Switch) KeepaliveEndpoints() (source, destination string) {
+	if s == nil || s.Config == nil || s.Config.VPC == nil {
+		return "", ""
+	}
+	v := s.Config.VPC
+	source = v.KeepaliveSource
+	if source == "" && (v.KeepaliveVRF == "" || v.KeepaliveVRF == "management") && s.Mgmt.IsValid() {
+		source = s.Mgmt.String()
+	}
+	return endpointAddress(source), endpointAddress(v.KeepaliveDest)
+}
+
+func endpointAddress(text string) string {
+	addr, err := netip.ParseAddr(text)
+	if err != nil || addr.IsUnspecified() || addr.IsMulticast() {
+		return ""
+	}
+	return addr.Unmap().String()
+}
+
+// HasNeighbor reports whether a neighbor was observed on the local port.
+func (idx *PortIndex) HasNeighbor(port string) bool {
+	name, _ := CanonicalInterface(port)
+	return idx.neighbors[name]
+}
+
+// Member reports whether the port belongs to a bundle in either observed table.
+func (idx *PortIndex) Member(port string) bool {
+	name, _ := CanonicalInterface(port)
+	return idx.members[name] || idx.status[name].PortChannel != 0
+}
+
+// Disconnected reports a known physical absence of carrier, excluding administrative and fault conditions.
+func (s InterfaceStatus) Disconnected() bool {
+	if s.Up || !strings.EqualFold(s.Status, "down") {
+		return false
+	}
+	switch strings.ToLower(s.Reason) {
+	case "link not connected", "notconnect", "xcvr not inserted", "sfp not inserted":
+		return true
+	default:
+		return false
+	}
 }

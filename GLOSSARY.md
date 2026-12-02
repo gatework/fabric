@@ -27,7 +27,7 @@
 | **Bundle** | A reviewed multi-switch plan: per-switch netops plan envelopes, review scripts and waves; identified by a digest. |
 | **Wave** | Switches changed concurrently. Canary first, leaves (vPC peers apart), then borders and spines one at a time. |
 | **Gate** | The post-change comparison of NVE peers, EVPN sessions, OSPF adjacencies and vPC peer health. |
-| **Checkpoint** | An NX-OS configuration checkpoint taken before writing; the target selected by `fabric change plan rollback`. |
+| **Checkpoint** | An NX-OS configuration checkpoint taken before writing; the target selected by `fabric change --plan --rollback-from`. |
 | **Underlay** | A region's routed fabric: OSPF between loopbacks over point-to-point links, iBGP EVPN with spines as route reflectors, and the pools new switches draw from. Managed only when declared. |
 | **Link** | One routed point-to-point fabric link between a VTEP and a spine, with both ends' ports and addresses. |
 | **Port profile** | A reusable host-port definition (mode, networks, MTU, edge), like an SSID profile on a wireless controller. |

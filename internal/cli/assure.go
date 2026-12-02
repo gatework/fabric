@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 
@@ -93,8 +94,9 @@ func topIssues(rep check.Report) map[string]string {
 func printStatus(e env, rep status.Report, issues map[string]string, verbose bool) {
 	w := e.stdout
 	worst, worstScore := "", 101
+	unknown := ""
 	for _, r := range rep.Regions {
-		_ = term.Printf(w, "区域 %s：%s（最低 %d，平均 %d）  正常 %d / 降级 %d / 故障 %d / 未知 %d\n", r.Name, r.Level, r.Worst, r.Mean,
+		_ = term.Printf(w, "区域 %s：%s（已知评分最低 %d，平均 %d）  正常 %d / 降级 %d / 故障 %d / 未知 %d\n", r.Name, r.Level, r.Worst, r.Mean,
 			r.Levels["正常"], r.Levels["降级"], r.Levels["故障"], r.Levels["未知"])
 		if len(r.Switches) == 0 {
 			continue
@@ -117,12 +119,20 @@ func printStatus(e env, rep status.Report, issues map[string]string, verbose boo
 		if omitted > 0 {
 			_ = term.Printf(w, "  … 另有 %d 台，使用 -v 查看全部（按评分从低到高）\n", omitted)
 		}
-		if s := r.Switches[0]; s.Level != status.LevelUnknown && s.Score < worstScore {
-			worst, worstScore = s.Name, s.Score
+		for _, s := range r.Switches {
+			if s.Level == status.LevelUnknown {
+				if unknown == "" {
+					unknown = s.Name
+				}
+			} else if s.Score < worstScore {
+				worst, worstScore = s.Name, s.Score
+			}
 		}
 	}
 	if worst != "" {
 		_ = term.Printf(w, "\n下一步：fabric switch show %s（最低分）· fabric topology · fabric check --severity high\n", worst)
+	} else if unknown != "" {
+		_ = term.Printf(w, "\n下一步：fabric switch show %s（核对缺失观测）\n", unknown)
 	}
 }
 
@@ -143,6 +153,9 @@ func newLocate(e env) *cobra.Command {
 				printLocate(e, res)
 			}
 			if len(res.Attached)+len(res.Remote) == 0 {
+				if len(res.Missing) > 0 {
+					return exit(ExitIncomplete, "")
+				}
 				return exit(ExitFindings, "")
 			}
 			return nil
@@ -155,6 +168,9 @@ func newLocate(e env) *cobra.Command {
 
 func printLocate(e env, res endpoint.Result) {
 	w := e.stdout
+	if len(res.Missing) > 0 {
+		_, _ = fmt.Fprintf(w, "终端观测不完整：%s\n", strings.Join(res.Missing, "、"))
+	}
 	if len(res.Attached)+len(res.Remote) == 0 {
 		_, _ = fmt.Fprintf(w, "未找到 %s\n", res.Query)
 		return
@@ -163,11 +179,19 @@ func printLocate(e env, res endpoint.Result) {
 	for _, l := range res.Attached {
 		_, _ = fmt.Fprintf(w, "  接入  %s %s 端口 %s  VLAN %s / VNI %s  MAC %s %s（%s seq %d）\n", l.Region, l.Switch, orDashCLI(l.Port), l.VLAN, l.VNI, l.MAC, l.IP, l.Producer, l.Sequence)
 	}
-	remote := map[string]int{}
+	remote := map[string]map[string]bool{}
 	for _, l := range res.Remote {
-		remote[l.Region]++
+		if l.PeerLearned {
+			_, _ = fmt.Fprintf(w, "  对端学习  %s %s 经 vPC peer-link 学到 VLAN %s 的 MAC %s\n", l.Region, l.Switch, l.VLAN, l.MAC)
+			continue
+		}
+		if remote[l.Region] == nil {
+			remote[l.Region] = map[string]bool{}
+		}
+		remote[l.Region][l.Switch] = true
 	}
-	for region, n := range remote {
+	for _, region := range slices.Sorted(maps.Keys(remote)) {
+		n := len(remote[region])
 		_, _ = fmt.Fprintf(w, "  远端  区域 %s 有 %d 台交换机经 EVPN 学到\n", region, n)
 	}
 	for _, a := range res.Anomalies {
@@ -227,13 +251,15 @@ func peak(s capacity.Switch) float64 {
 func printCapacity(e env, regions []capacity.Region, top int) {
 	w := e.stdout
 	for _, r := range regions {
-		var eth, up, reserved int
+		var eth, up, reserved, idle, unknown int
 		for _, s := range r.Switches {
 			eth += s.Ports.Total
 			up += s.PortsUp
 			reserved += s.PortsReserved
+			idle += s.PortsIdle
+			unknown += s.PortsUnknown
 		}
-		_ = term.Printf(w, "区域 %s：以太网端口 %d 个，up %d，down 但已预留（有描述/路由/聚合）%d，空闲 %d\n", r.Name, eth, up, reserved, eth-up-reserved)
+		_ = term.Printf(w, "区域 %s：以太网端口 %d 个，up %d，已预留 %d，确认空闲 %d，未知 %d\n", r.Name, eth, up, reserved, idle, unknown)
 		pools := term.NewTable("资源池", "已用/总量")
 		for _, u := range r.Pools {
 			pools.Add(u.Name, pct(u))

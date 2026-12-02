@@ -30,14 +30,21 @@ func newPath(e env) *cobra.Command {
 		RunE: ff.query(e, nil, func(cmd *cobra.Command, args []string, fleet *workflow.Fleet) error {
 			t, err := workflow.Trace(fleet, args[0], args[1])
 			switch {
-			case errors.Is(err, reach.ErrNotFound):
+			case errors.Is(err, reach.ErrIncomplete), errors.Is(err, reach.ErrAmbiguous), errors.Is(err, reach.ErrNotFound):
+				reason, code := "endpoint_incomplete", ExitIncomplete
+				if errors.Is(err, reach.ErrAmbiguous) {
+					reason = "endpoint_ambiguous"
+				}
+				if errors.Is(err, reach.ErrNotFound) {
+					reason, code = "endpoint_not_found", ExitFindings
+				}
 				if asJSON {
-					if err := ncli.WriteCommandResult(cmd, map[string]string{"code": "endpoint_not_found", "source": args[0], "destination": args[1], "detail": err.Error()}, fleet.Freshness); err != nil {
+					if err := ncli.WriteCommandResult(cmd, map[string]string{"code": reason, "source": args[0], "destination": args[1], "detail": err.Error()}, fleet.Freshness); err != nil {
 						return err
 					}
-					return exit(ExitFindings, "")
+					return exit(code, "")
 				}
-				return exit(ExitFindings, "%v：没有任何 VTEP 本地学到它（终端离线、静默，或不在 fabric 内）；可用 fabric locate 查看", err)
+				return exit(code, "%v；可用 fabric locate 查看", err)
 			case err != nil:
 				return err
 			}
@@ -47,6 +54,9 @@ func newPath(e env) *cobra.Command {
 				}
 			} else {
 				printTrace(e.stdout, t)
+			}
+			if t.Verdict == topology.VerdictUnknown {
+				return exit(ExitIncomplete, "")
 			}
 			if t.Verdict != topology.VerdictOK {
 				return exit(ExitFindings, "")

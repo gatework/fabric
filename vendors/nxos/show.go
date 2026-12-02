@@ -89,8 +89,7 @@ func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, tex
 		}
 		return evidence.StatusComplete, nil
 	}
-	if blank(text) && (dim == device.DimVPC && !Absent(sw.Config, dim) ||
-		dim == device.DimPortChannels && expectsBundle(sw.Config)) {
+	if blank(text) && dim == device.DimVPC && !Absent(sw.Config, dim) {
 		return evidence.StatusPartial, []evidence.Issue{{Code: IssueHeaderMissing}}
 	}
 	parse, ok := showParser(dim)
@@ -99,18 +98,6 @@ func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, tex
 	}
 	r := parse(&sw.State, text)
 	return r.status(), r.scan.Issues()
-}
-
-func expectsBundle(cfg *device.Config) bool {
-	if cfg == nil {
-		return true
-	}
-	for _, i := range cfg.Interfaces {
-		if i.Kind == device.KindPortChannel || i.ChannelGroup != 0 {
-			return true
-		}
-	}
-	return false
 }
 
 func showParser(dim evidence.Dimension) (func(*device.State, string) *result, bool) {

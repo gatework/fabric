@@ -185,25 +185,25 @@ var poRow = regexp.MustCompile(`^(\d+)\s+(Po\d+)\(([A-Za-z]+)\)\s+(\S+)\s+(\S+)\
 var poMember = regexp.MustCompile(`^(\S+)\(([A-Za-z]+)\)$`)
 
 func parsePortChannels(st *device.State, text string) *result {
-	r := &result{empty: blank(text)}
+	r := &result{}
 	st.PortChannels = []device.PortChannel{}
 	legend := true
 	for line := range parse.Lines(text) {
 		t := strings.TrimSpace(line.Text)
 		switch {
 		case t == "" || dashes(t):
-		case strings.HasPrefix(t, "Group"):
+		case strings.HasPrefix(t, "Group") && strings.Contains(t, "Protocol") && strings.Contains(t, "Member") && strings.Contains(t, "Ports"):
 			r.header, legend = true, false
 		case legend || t == "Channel":
 		case poRow.MatchString(t):
 			m := poRow.FindStringSubmatch(t)
 			pc := device.PortChannel{Group: atoi(m[1]), Flags: m[3], Up: strings.Contains(m[3], "U"), Protocol: m[5]}
 			pc.Name, _ = device.CanonicalInterface(m[2])
-			pc.Members = addMembers(nil, m[6])
+			pc.Members = addMembers(nil, m[6], &r.scan, line.Number)
 			st.PortChannels = append(st.PortChannels, pc)
 		case len(st.PortChannels) > 0 && poMember.MatchString(strings.Fields(t)[0]):
 			last := &st.PortChannels[len(st.PortChannels)-1]
-			last.Members = addMembers(last.Members, t)
+			last.Members = addMembers(last.Members, t, &r.scan, line.Number)
 		default:
 			r.scan.Issue(parse.IssueUnparsed, line.Number)
 		}
@@ -211,13 +211,17 @@ func parsePortChannels(st *device.State, text string) *result {
 	return r
 }
 
-func addMembers(ms []device.PortChannelMember, text string) []device.PortChannelMember {
+func addMembers(ms []device.PortChannelMember, text string, scan *parse.Scanner, line int) []device.PortChannelMember {
 	if ms == nil {
 		ms = []device.PortChannelMember{}
+	}
+	if text == "--" {
+		return ms
 	}
 	for tok := range strings.FieldsSeq(text) {
 		m := poMember.FindStringSubmatch(tok)
 		if m == nil {
+			scan.Issue(parse.IssueUnparsed, line)
 			continue
 		}
 		port, _ := device.CanonicalInterface(m[1])
@@ -262,11 +266,13 @@ func macRow(f []string) (device.MACEntry, bool) {
 	var e device.MACEntry
 	if len(f) > 0 && isMACMarker(f[0]) {
 		e.Marker, f = f[0], f[1:]
+		e.PeerLearned = strings.Contains(e.Marker, "+")
 	}
 	if len(f) < 7 || (!isDigits(f[0]) && f[0] != "-") || !isMAC(f[1]) {
 		return e, false
 	}
-	e.MAC, e.Type = fabric.MAC(f[1]), f[2]
+	e.MAC = fabric.MAC(strings.ToLower(f[1]))
+	e.Type = f[2]
 	if v, err := fabric.ParseVLAN(f[0]); err == nil {
 		e.VLAN = v
 	} else if f[0] != "-" {
@@ -289,6 +295,7 @@ func macRow(f []string) (device.MACEntry, bool) {
 	case macPort.MatchString(port):
 		port, _ = device.CanonicalInterface(strings.TrimSuffix(port, "(R)"))
 	case strings.EqualFold(strings.TrimSuffix(port, "(R)"), "vPC Peer-Link"):
+		e.PeerLearned = true
 	case len(f) == 8 && strings.HasPrefix(port, "Lo") && macPort.MatchString(f[6]) &&
 		macPort.MatchString(strings.Trim(f[7], "()")):
 	default:

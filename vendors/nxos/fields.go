@@ -26,7 +26,7 @@ func (t *tokens) split(s string) []string {
 	}
 }
 
-// isMAC reports Cisco dotted notation, "xxxx.xxxx.xxxx", lower case.
+// isMAC reports Cisco dotted notation, "xxxx.xxxx.xxxx".
 func isMAC(s string) bool {
 	if len(s) != 14 || s[4] != '.' || s[9] != '.' {
 		return false
@@ -36,7 +36,7 @@ func isMAC(s string) bool {
 			continue
 		}
 		c := s[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 			return false
 		}
 	}

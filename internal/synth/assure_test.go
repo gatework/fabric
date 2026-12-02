@@ -7,6 +7,7 @@ import (
 
 	"github.com/gatework/netops/assess"
 
+	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/check"
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/endpoint"
@@ -71,6 +72,25 @@ func TestStatusScores(t *testing.T) {
 	}
 }
 
+func TestStatusIncludesMissingSelectedSwitches(t *testing.T) {
+	t.Parallel()
+	f := small()
+	ir := f.Intent.Regions[0]
+	all := assemble(f)
+	observed := all[:len(all)-1]
+	input := status.Input{Name: ir.Name, Intent: ir, Switches: observed}
+	r := status.Build([]status.Input{input}).Regions[0]
+	if r.Level != status.LevelUnknown || r.Levels[status.LevelUnknown.String()] != 1 || r.Switches[0].Name != all[len(all)-1].Name || r.Mean != 100 {
+		t.Fatalf("missing switch suppressed: %+v", r)
+	}
+	input.Expected = ir.Switches[:1]
+	input.Switches = all[:1]
+	r = status.Build([]status.Input{input}).Regions[0]
+	if len(r.Switches) != 1 || r.Level != status.LevelHealthy || r.Switches[0].Sessions.Total != len(ir.VTEPs()) {
+		t.Fatalf("filtered scope lost expected peers: %+v", r)
+	}
+}
+
 func TestLocate(t *testing.T) {
 	t.Parallel()
 	f := small()
@@ -123,5 +143,72 @@ func TestTopologyAudit(t *testing.T) {
 	}
 	if got := states["R00-LEF001 Ethernet1/50 ↔ R00-SPN002 Ethernet1/1"]; !strings.Contains(got, "MTU 1500/9216") {
 		t.Errorf("mtu mismatch = %q", got)
+	}
+}
+
+func TestOOBHealthUsesStandaloneEvidence(t *testing.T) {
+	t.Parallel()
+	switches := assemble(small())
+	sw := nxos.Assemble(t.Context(), device.Identity{Name: "OOB", Role: fabric.RoleOOB},
+		map[string]string{"show running-config": "hostname OOB\ninterface Ethernet1/1\n  switchport\n"})
+	switches = append(switches, sw)
+	health := func() status.Switch {
+		r := status.Build([]status.Input{{Name: "r", Switches: switches}}).Regions[0]
+		for _, s := range r.Switches {
+			if s.Name == sw.Name {
+				return s
+			}
+		}
+		t.Fatal("OOB missing")
+		return status.Switch{}
+	}
+	if s := health(); s.Level != status.LevelUnknown || s.Sessions.Total != 0 {
+		t.Fatalf("config-only OOB: %+v", s)
+	}
+	nxos.Observe(t.Context(), sw, device.DimInterfaces, "Ethernet VLAN Type Mode Status Reason Speed Port\nEth1/1 1 eth access down Link not connected auto --\n")
+	if s := health(); s.Level != status.LevelHealthy || s.Sessions.Total != 0 {
+		t.Fatalf("standalone OOB: %+v", s)
+	}
+}
+
+func TestLocateAndImpactPreserveVLAN(t *testing.T) {
+	t.Parallel()
+	sw := &device.Switch{Identity: device.Identity{Name: "L"}, Config: device.NewConfig()}
+	const mac = "0000.1111.2222"
+	sw.State.MACs = []device.MACEntry{{VLAN: 100, MAC: mac, Port: "Eth1/1"}, {VLAN: 200, MAC: mac, Port: "Eth1/2"}, {VLAN: 300, MAC: mac, Port: "Eth1/3", PeerLearned: true}}
+	sw.State.MACIPs = []device.MACIPRoute{{Topology: "100", MAC: mac, Producer: "HMM", IP: "192.0.2.100", NextHops: []string{"Local"}}}
+	idx := endpoint.Build([]endpoint.Region{{Name: "r", Switches: []*device.Switch{sw}}})
+	got := idx.Lookup("192.0.2.100").Attached
+	if len(got) != 1 || got[0].Port != "Ethernet1/1" || got[0].VLAN != 100 {
+		t.Fatalf("IP evidence resolved to %+v", got)
+	}
+	if len(idx.Lookup(mac).Attached) != 2 || idx.AttachedOn("L", 200, "Eth1/2") != 1 {
+		t.Fatal("lost VLAN 200 attachment")
+	}
+	if peer := idx.Lookup(mac).Remote; len(peer) != 1 || !peer[0].PeerLearned || idx.AttachedOn("L", 300, "Eth1/3") != 0 {
+		t.Fatalf("peer-link observation %+v", peer)
+	}
+}
+
+func TestDuplicateIPStaysWithinRoutingDomain(t *testing.T) {
+	t.Parallel()
+	sw := &device.Switch{Identity: device.Identity{Name: "L", Region: "r"}, Config: device.NewConfig()}
+	sw.Config.Interfaces["Vlan100"] = device.Interface{VRF: "red"}
+	sw.Config.Interfaces["Vlan200"] = device.Interface{VRF: "blue"}
+	const ip = "192.0.2.1"
+	sw.State.MACIPs = []device.MACIPRoute{
+		{Topology: "100", IP: ip, MAC: "0000.1111.0001", Producer: "HMM"},
+		{Topology: "200", IP: ip, MAC: "0000.1111.0002", Producer: "HMM"},
+	}
+	sws := []*device.Switch{sw}
+	if d := endpoint.DuplicateIPs(sws); len(d) != 0 {
+		t.Fatalf("cross-VRF conflict: %v", d)
+	}
+	if res := endpoint.Build([]endpoint.Region{{Name: "r", Switches: sws}}).Lookup(ip); len(res.Anomalies) != 0 {
+		t.Fatalf("cross-VRF lookup: %+v", res)
+	}
+	sw.Config.Interfaces["Vlan200"] = device.Interface{VRF: "red"}
+	if d := endpoint.Build([]endpoint.Region{{Name: "r", Switches: sws}}).DuplicateIPs(); len(d[ip]) != 2 {
+		t.Fatalf("same-VRF conflict missing: %v", d)
 	}
 }

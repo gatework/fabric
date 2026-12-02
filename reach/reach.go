@@ -127,6 +127,9 @@ func (f Fabric) Trace(from, to string) (Trace, error) {
 	h := &hops{}
 	h.access("去程", sa, a)
 	h.segment("去程", sa, a, t)
+	if t.Mode == ModeUnknown {
+		h.add("去程", "转发模式", topology.VerdictUnknown, "无法确定两端是否共享二层网络或路由域", "核对两端的 VLAN、VNI 和网关 VRF")
+	}
 	if t.Mode == ModeSeparated {
 		h.add("去程", "VRF", topology.VerdictFail, fmt.Sprintf("源在 VRF %s，目的在 VRF %s，fabric 内不互通", dash(t.From.VRF), dash(t.To.VRF)),
 			"跨 VRF 流量须经 border 的 VRF 间路由泄露或防火墙；核对策略是否允许")
@@ -159,16 +162,36 @@ func (f Fabric) Trace(from, to string) (Trace, error) {
 // ErrNotFound reports an endpoint no switch has learned.
 var ErrNotFound = fmt.Errorf("reach: endpoint not learned")
 
+// ErrIncomplete reports insufficient evidence to identify an attachment.
+var ErrIncomplete = fmt.Errorf("reach: incomplete endpoint evidence")
+
+// ErrAmbiguous reports multiple possible endpoint attachments.
+var ErrAmbiguous = fmt.Errorf("reach: ambiguous endpoint")
+
 func (f Fabric) end(query string) (End, error) {
 	res := f.Index.Lookup(query)
 	if len(res.Attached) == 0 {
+		if len(res.Remote) > 0 {
+			return End{}, fmt.Errorf("%w: %s observed remotely, attachment unknown", ErrIncomplete, query)
+		}
+		if len(res.Missing) != 0 {
+			return End{}, fmt.Errorf("%w: %s (%s)", ErrIncomplete, query, strings.Join(res.Missing, ", "))
+		}
 		return End{}, fmt.Errorf("%w: %s", ErrNotFound, query)
 	}
 	l := res.Attached[0]
+	for _, other := range res.Attached[1:] {
+		sameSegment := l.Region == other.Region && (l.VNI != 0 && l.VNI == other.VNI || l.VNI == 0 && other.VNI == 0 && l.VLAN == other.VLAN)
+		sameSite := other.Switch == l.Switch && other.Port == l.Port || other.Switch != l.Switch && peerOwns(f, []string{other.Switch}, l.Switch)
+		if other.MAC != l.MAC || !sameSegment || !sameSite {
+			return End{}, fmt.Errorf("%w: %s (%s/%s, %s/%s)", ErrAmbiguous, query, l.Switch, l.Port, other.Switch, other.Port)
+		}
+	}
 	e := End{Query: query, Switch: l.Switch, Port: l.Port, VLAN: l.VLAN, VNI: l.VNI, MAC: l.MAC, IP: l.IP}
 	if e.IP == "" {
 		for _, x := range append(slices.Clone(res.Attached), res.Remote...) {
-			if x.MAC == l.MAC && x.IP != "" {
+			sameSegment := x.Region == l.Region && (l.VNI != 0 && x.VNI == l.VNI || l.VNI == 0 && x.VNI == 0 && x.VLAN == l.VLAN)
+			if x.MAC == l.MAC && x.IP != "" && sameSegment {
 				e.IP = x.IP
 				break
 			}
@@ -198,7 +221,7 @@ func vrfOf(sw *device.Switch, vlan fabric.VLAN) string {
 
 func mode(a, b End) Mode {
 	switch {
-	case a.Switch == b.Switch && a.VLAN == b.VLAN:
+	case a.Switch == b.Switch && a.VLAN != 0 && a.VLAN == b.VLAN:
 		return ModeLocal
 	case a.VNI != 0 && a.VNI == b.VNI:
 		return ModeBridged
@@ -235,12 +258,19 @@ func (h *hops) access(dir string, sw *device.Switch, e End) {
 	case !st.Up:
 		h.add(dir, step, topology.VerdictFail, "端口 "+st.Status+" "+st.Reason, "检查终端网卡、线缆与端口状态")
 	default:
-		if sw.Config != nil {
-			name, _ := device.CanonicalInterface(e.Port)
-			if i, ok := sw.Config.Interfaces[name]; ok && i.Layer2 && !i.Carries(e.VLAN) {
-				h.add(dir, step, topology.VerdictFail, fmt.Sprintf("端口 up，但未放行 VLAN %d", e.VLAN), "在端口的 allowed vlan 中加入该 VLAN（fabric port assign / plan）")
-				return
-			}
+		if !sw.Configured() {
+			h.add(dir, step, topology.VerdictUnknown, "缺少接口配置", "")
+			return
+		}
+		name, _ := device.CanonicalInterface(e.Port)
+		i, ok := sw.Config.Interfaces[name]
+		if !ok || !i.Layer2 || e.VLAN == 0 {
+			h.add(dir, step, topology.VerdictUnknown, "缺少二层端口或 VLAN 证据", "")
+			return
+		}
+		if !i.Carries(e.VLAN) {
+			h.add(dir, step, topology.VerdictFail, fmt.Sprintf("端口 up，但未放行 VLAN %d", e.VLAN), "在端口的 allowed vlan 中加入该 VLAN（fabric port assign / plan）")
+			return
 		}
 		speed, _, _ := strings.Cut(st.Speed, "(")
 		h.add(dir, step, topology.VerdictOK, fmt.Sprintf("端口 up %s，VLAN %d", speed, e.VLAN), "")
@@ -250,7 +280,7 @@ func (h *hops) access(dir string, sw *device.Switch, e End) {
 // segment verifies the endpoint's L2VNI and, when routed, its gateway SVI
 // and the VRF's L3VNI on its VTEP.
 func (h *hops) segment(dir string, sw *device.Switch, e End, t Trace) {
-	if t.Mode == ModeLocal || sw == nil {
+	if t.Mode == ModeLocal || t.Mode == ModeUnknown || sw == nil {
 		return
 	}
 	h.vni(dir, sw, e.VNI, "L2VNI")
@@ -320,7 +350,7 @@ func (h *hops) overlay(dir string, f Fabric, sw *device.Switch, src, dst End, m 
 	}
 	var route *endpoint.Location
 	for _, l := range f.Index.Lookup(string(dst.MAC)).Remote {
-		if l.Switch == src.Switch && (m != ModeRouted || dst.IP == "" || l.IP == dst.IP || l.IP == "") {
+		if l.Switch == src.Switch && l.VNI == dst.VNI && (m != ModeRouted || dst.IP == "" || l.IP == dst.IP) {
 			route = &l
 			if l.IP == dst.IP {
 				break
@@ -328,6 +358,10 @@ func (h *hops) overlay(dir string, f Fabric, sw *device.Switch, src, dst End, m 
 		}
 	}
 	if route == nil {
+		if (m == ModeRouted && dst.IP != "" && !sw.Has(device.DimMACIPs)) || (!sw.Has(device.DimL2Routes) && !sw.Has(device.DimMACIPs)) {
+			h.add(dir, step, topology.VerdictUnknown, "目的路由表不完整", "")
+			return
+		}
 		h.add(dir, step, topology.VerdictFail, src.Switch+" 没有到 "+what+" 的 EVPN 路由",
 			"检查 "+dst.Switch+" 是否通告（本地是否学到）、两端到 spine 的 BGP EVPN 会话与 route-target")
 		return

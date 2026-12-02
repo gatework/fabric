@@ -413,6 +413,7 @@ type VPCBase struct {
 	ID                    int    `json:"id"`
 	KeepaliveDest         string `json:"keepalive_destination,omitempty"`
 	KeepaliveSource       string `json:"keepalive_source,omitempty"`
+	KeepaliveVRF          string `json:"keepalive_vrf,omitempty"`
 	VirtualPeerLink       string `json:"virtual_peer_link_destination,omitempty"`
 	VirtualPeerLinkSource string `json:"virtual_peer_link_source,omitempty"`
 	VirtualPeerLinkDSCP   int    `json:"virtual_peer_link_dscp,omitempty"`
@@ -423,7 +424,7 @@ func vpcOf(cfg *device.Config) (VPCBase, bool) {
 	if d == nil {
 		return VPCBase{}, false
 	}
-	return VPCBase{ID: d.ID, KeepaliveDest: d.KeepaliveDest, KeepaliveSource: d.KeepaliveSource,
+	return VPCBase{ID: d.ID, KeepaliveDest: d.KeepaliveDest, KeepaliveSource: d.KeepaliveSource, KeepaliveVRF: d.KeepaliveVRF,
 		VirtualPeerLink: d.VirtualPeerLink, VirtualPeerLinkSource: d.VirtualPeerLinkSource, VirtualPeerLinkDSCP: d.VirtualPeerLinkDSCP}, true
 }
 
@@ -464,7 +465,7 @@ func (o VPCDomainOp) Apply(cfg *device.Config) error {
 		d = *cfg.VPC
 	}
 	w := *o.Want
-	d.ID, d.KeepaliveDest, d.KeepaliveSource = w.ID, w.KeepaliveDest, w.KeepaliveSource
+	d.ID, d.KeepaliveDest, d.KeepaliveSource, d.KeepaliveVRF = w.ID, w.KeepaliveDest, w.KeepaliveSource, w.KeepaliveVRF
 	d.VirtualPeerLink, d.VirtualPeerLinkSource, d.VirtualPeerLinkDSCP = w.VirtualPeerLink, w.VirtualPeerLinkSource, w.VirtualPeerLinkDSCP
 	cfg.VPC = &d
 	return nil

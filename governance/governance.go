@@ -96,9 +96,7 @@ func Assess(items []Item, p Policy) Risk {
 	raise := func(c Class, format string, args ...any) {
 		r.Class = max(r.Class, c)
 		reason := fmt.Sprintf(format, args...)
-		if !slices.Contains(r.Reasons, reason) {
-			r.Reasons = append(r.Reasons, reason)
-		}
+		r.Reasons = append(r.Reasons, reason)
 	}
 	for _, it := range items {
 		regions[it.Region] = true
@@ -126,6 +124,7 @@ func Assess(items []Item, p Policy) Risk {
 		raise(ClassMajor, "影响终端 %d 个，超过 %d", r.Endpoints, p.MajorEndpoints)
 	}
 	slices.Sort(r.Reasons)
+	r.Reasons = slices.Compact(r.Reasons)
 	return r
 }
 
@@ -171,11 +170,20 @@ func (w *Window) Contains(t time.Time) bool {
 	if err != nil {
 		return false
 	}
-	now := t.In(loc).Format("15:04")
-	if w.Start <= w.End {
-		return now >= w.Start && now < w.End
+	start, err := time.Parse("15:04", w.Start)
+	if err != nil {
+		return false
 	}
-	return now >= w.Start || now < w.End
+	end, err := time.Parse("15:04", w.End)
+	if err != nil {
+		return false
+	}
+	minutes := func(t time.Time) int { return t.Hour()*60 + t.Minute() }
+	now, from, to := minutes(t.In(loc)), minutes(start), minutes(end)
+	if from <= to {
+		return now >= from && now < to
+	}
+	return now >= from || now < to
 }
 
 // String formats the window.

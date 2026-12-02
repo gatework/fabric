@@ -72,6 +72,17 @@ type Item struct {
 	Impact  plan.Impact    `json:"impact"`
 	// AccessTargets are the live prerequisites of a saved server attachment.
 	AccessTargets []plan.AccessTarget `json:"access_targets,omitempty"`
+	// Hostname binds a declared alias observed at planning. Older plans use Member.Name.
+	Hostname string        `json:"hostname,omitempty"`
+	Peer     *PeerBaseline `json:"unchanged_peer,omitempty"`
+}
+
+// PeerBaseline binds the unchanged vPC peer required by a one-sided access repair.
+type PeerBaseline struct {
+	Device      ndevice.Device  `json:"device"`
+	Hostname    string          `json:"hostname"`
+	Fingerprint evidence.Digest `json:"fingerprint"`
+	Domain      int             `json:"domain"`
 }
 
 // Refusal is a switch that could not be planned.
@@ -112,15 +123,28 @@ func (b *Bundle) Item(name string) (*Item, bool) {
 	return nil, false
 }
 
+// refused reports every switch that prevented the whole batch from being accepted.
+func (b *Bundle) refused() error {
+	var refusals []error
+	for _, ref := range b.Refused {
+		refusals = append(refusals, fmt.Errorf("workflow: %s: %s", ref.Switch, ref.Reason))
+	}
+	return errors.Join(refusals...)
+}
+
 // Plan compiles intent (and baseline) into verified per-switch plans and
 // schedules them into waves. Switches whose evidence is incomplete, whose
 // plan does not converge or whose result would be unsafe are refused.
 func Plan(req PlanRequest) (*Bundle, error) {
-	return planFleet(context.Background(), req)
+	return PlanContext(context.Background(), req)
 }
 
-func planFleet(ctx context.Context, req PlanRequest) (*Bundle, error) {
-	if req.Fleet.Intent == nil {
+// PlanContext checks cancellation while verifying switches and assembling the schedule.
+func PlanContext(ctx context.Context, req PlanRequest) (*Bundle, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if req.Fleet == nil || req.Fleet.Intent == nil {
 		return nil, ErrNoIntent
 	}
 	if req.Now.IsZero() {
@@ -139,11 +163,9 @@ func planFleet(ctx context.Context, req PlanRequest) (*Bundle, error) {
 		}
 		b.Baseline = evidence.DigestOf(body)
 	}
-	var chosen []*device.Switch
-	for _, sw := range req.Fleet.Switches {
-		if selected(req, sw) {
-			chosen = append(chosen, sw)
-		}
+	chosen, err := selectSwitches(req)
+	if err != nil {
+		return nil, err
 	}
 	// Switches plan independently; results keep fleet order.
 	items, errs := parallel.Map(ctx, 0, chosen, func(ctx context.Context, sw *device.Switch) (*Item, error) {
@@ -166,7 +188,6 @@ func planFleet(ctx context.Context, req PlanRequest) (*Bundle, error) {
 	if err := checkAssignmentPeers(req.Fleet, b, chosen); err != nil {
 		return nil, err
 	}
-	countEndpoints(req.Fleet, b.Items)
 	members := make([]rollout.Member, 0, len(b.Items))
 	for _, it := range b.Items {
 		members = append(members, it.Member)
@@ -191,6 +212,31 @@ func planFleet(ctx context.Context, req PlanRequest) (*Bundle, error) {
 	return b, nil
 }
 
+// Explicit targets must resolve uniquely within the selected region and observation.
+func selectSwitches(req PlanRequest) ([]*device.Switch, error) {
+	var chosen []*device.Switch
+	selectedNames := map[string]bool{}
+	for _, sw := range req.Fleet.Switches {
+		if !selected(req, sw) {
+			continue
+		}
+		if selectedNames[sw.Name] {
+			return nil, fmt.Errorf("workflow: switch %q is ambiguous", sw.Name)
+		}
+		chosen = append(chosen, sw)
+		selectedNames[sw.Name] = true
+	}
+	for _, name := range req.Switches {
+		if !selectedNames[name] {
+			return nil, fmt.Errorf("workflow: switch %q is absent from the selected region or snapshot", name)
+		}
+	}
+	if req.Region != "" && len(chosen) == 0 {
+		return nil, fmt.Errorf("workflow: region %q contains no observed switches", req.Region)
+	}
+	return chosen, nil
+}
+
 func selected(req PlanRequest, sw *device.Switch) bool {
 	if sw.Region == Unassigned {
 		return false
@@ -209,6 +255,9 @@ func planSwitch(ctx context.Context, req PlanRequest, sw *device.Switch) (*Item,
 	r, s, ok := req.Fleet.Intent.Locate(sw.Name)
 	if !ok {
 		return nil, fmt.Errorf("switch is not in the intent")
+	}
+	if s.Mgmt.Addr != sw.Mgmt || !s.MatchesHostname(sw.Config.Hostname) {
+		return nil, fmt.Errorf("workflow: %s does not match the observed management address and hostname", s.Name)
 	}
 	if err := plan.CheckAccessVLANs(r, s, sw.Config); err != nil {
 		return nil, err
@@ -235,19 +284,32 @@ func planSwitch(ctx context.Context, req PlanRequest, sw *device.Switch) (*Item,
 	if err != nil {
 		return nil, err
 	}
-	for _, t := range targets {
-		if err := provision.CheckAccessPort(sw, t.Port, t.ExpectedMAC, t.ExpectedNeighbor); err != nil {
-			return nil, err
+	if len(targets) > 0 {
+		ports := provision.ObserveAccessPorts(sw)
+		for _, t := range targets {
+			if err := ports.Check(t.Port, t.ExpectedMAC, t.ExpectedNeighbor); err != nil {
+				return nil, err
+			}
 		}
 	}
-	if err := verifyAccessChanges(ctx, sw.Config, d, targets, ops); err != nil {
+	if err := nxos.VerifyCommands(ctx, sw.Config, ops); err != nil {
 		return nil, err
 	}
 	it, err := newItem(r, s, sw, ops, req.Now)
 	if err != nil {
 		return nil, err
 	}
+	it.Impact.Endpoints, err = countEndpoints(sw, it.Impact)
+	if err != nil {
+		return nil, err
+	}
 	it.AccessTargets = targets
+	if err := checkAccessNumbers(sw, it); err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(sw.Config.Hostname, s.Name) {
+		it.Hostname = sw.Config.Hostname
+	}
 	return it, nil
 }
 
@@ -339,27 +401,37 @@ func riskItems(items []*Item) []governance.Item {
 	return out
 }
 
-// countEndpoints fills each item's endpoint count: hosts learned locally
-// on the VLANs and ports whose existing state the item changes. It needs
-// MAC evidence; without it the count stays zero.
-func countEndpoints(f *Fleet, items []*Item) {
-	if len(items) == 0 {
-		return
+// countEndpoints counts each locally learned MAC once across the union of
+// disrupted VLANs and ports. Pure creations do not need a forwarding table.
+func countEndpoints(sw *device.Switch, impact plan.Impact) (int, error) {
+	if len(impact.Disruptive) == 0 {
+		return 0, nil
 	}
-	idx := Endpoints(f)
-	for _, it := range items {
-		n := 0
-		for _, d := range it.Impact.Disruptive {
-			kind, key, _ := strings.Cut(d, ":")
-			switch kind {
-			case "vlan":
-				if v, err := fabric.ParseVLAN(key); err == nil {
-					n += idx.AttachedOn(it.Member.Name, v, "")
-				}
-			case "port":
-				n += idx.AttachedOn(it.Member.Name, 0, key)
+	if !sw.Has(device.DimMACs) {
+		return 0, fmt.Errorf("workflow: %s needs complete MAC evidence to assess the affected VLANs and ports", sw.Name)
+	}
+	vlans := map[fabric.VLAN]bool{}
+	ports := map[string]bool{}
+	for _, ref := range impact.Disruptive {
+		kind, key, _ := strings.Cut(ref, ":")
+		switch kind {
+		case "vlan":
+			v, err := fabric.ParseVLAN(key)
+			if err != nil {
+				return 0, err
 			}
+			vlans[v] = true
+		case "port":
+			ports[fabric.CanonicalPort(key)] = true
+		default:
+			return 0, fmt.Errorf("workflow: unrecognized endpoint impact %q", ref)
 		}
-		it.Impact.Endpoints = n
 	}
+	seen := map[fabric.MAC]bool{}
+	for _, e := range sw.State.MACs {
+		if !e.PeerLearned && e.RemoteVTEP == "" && e.VLAN.Valid() && (vlans[e.VLAN] || ports[fabric.CanonicalPort(e.Port)]) {
+			seen[e.MAC] = true
+		}
+	}
+	return len(seen), nil
 }

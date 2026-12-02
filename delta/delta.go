@@ -231,7 +231,7 @@ func state(a, b *device.Switch) ([]StateChange, bool) {
 		}
 		// A dimension the configuration proves absent (NVE on a spine) is
 		// complete but says nothing about state having been collected.
-		known = known || d.dim != device.DimNVEPeers
+		known = known || collectedState(a, d.dim) && collectedState(b, d.dim)
 		out = append(out, compareSets(d.area, d.set(a), d.set(b))...)
 	}
 	if a.Has(device.DimMACs) && b.Has(device.DimMACs) {
@@ -239,6 +239,23 @@ func state(a, b *device.Switch) ([]StateChange, bool) {
 		out = append(out, moved(a, b)...)
 	}
 	return out, known
+}
+
+// A feature proven absent from configuration contributes no runtime observation.
+func collectedState(sw *device.Switch, dim evidence.Dimension) bool {
+	if sw.Config == nil {
+		return true
+	}
+	switch dim {
+	case device.DimNVEPeers:
+		return sw.Config.NVE != nil || len(sw.State.NVEPeers) > 0
+	case device.DimOSPF:
+		return len(sw.Config.OSPF) > 0 || len(sw.State.OSPF) > 0
+	case device.DimBGP:
+		return sw.Config.BGP != nil || len(sw.State.BGP.Neighbors) > 0
+	default:
+		return true
+	}
 }
 
 // compareSets reports keys whose value changed, appeared or vanished. An
@@ -325,12 +342,16 @@ func moved(a, b *device.Switch) []StateChange {
 	local := func(sw *device.Switch) map[string]string {
 		out := map[string]string{}
 		for _, m := range sw.State.MACs {
-			if m.RemoteVTEP != "" {
+			if m.PeerLearned || m.RemoteVTEP != "" {
 				continue
 			}
 			port, kind := device.CanonicalInterface(m.Port)
 			if kind == device.KindEthernet || kind == device.KindPortChannel {
-				out[string(m.MAC)] = port
+				key := string(m.MAC)
+				if m.VLAN != 0 {
+					key += " VLAN " + m.VLAN.String()
+				}
+				out[key] = port
 			}
 		}
 		return out

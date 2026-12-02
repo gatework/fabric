@@ -24,6 +24,9 @@ func (p *configParser) iface(n *node) {
 		if len(c.children) != 0 {
 			unsupported(&i, c.arg(0))
 		}
+		if p.replay && replayInterface(&i, c) {
+			continue
+		}
 		if !p.ifaceL3(&i, c) && !p.ifaceL2(&i, c) {
 			p.ifaceMisc(&i, c)
 		}

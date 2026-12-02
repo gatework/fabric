@@ -3,11 +3,13 @@ package workflow
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -128,6 +130,8 @@ type DeployRequest struct {
 	// Authorize, when set, must allow every switch of the bundle before
 	// any device is contacted; one refusal refuses the bundle.
 	Authorize func(ndevice.Device) error
+	// AuthorizePeer checks permission to observe an unchanged vPC peer.
+	AuthorizePeer func(ndevice.Device) error
 	// Leases, when set, leases each wave's switches by management address
 	// before the wave and releases them after it, so that no other gatework
 	// tool changes them meanwhile. A conflict fails the wave.
@@ -155,7 +159,7 @@ func Deploy(ctx context.Context, req DeployRequest) (rep DeployReport) {
 	if !rep.Decision.Allowed {
 		return rep
 	}
-	if err := req.Bundle.validate(); err != nil {
+	if err := errors.Join(req.Bundle.refused(), req.Bundle.validate()); err != nil {
 		rep.Denied = []string{err.Error()}
 		return rep
 	}
@@ -165,22 +169,25 @@ func Deploy(ctx context.Context, req DeployRequest) (rep DeployReport) {
 	if rep.Denied = denials(req); len(rep.Denied) > 0 {
 		return rep
 	}
-	if req.Holder.Purpose == "" {
-		req.Holder.Purpose = req.Bundle.ID
+	if req.Leases != nil {
+		if req.LeaseTTL <= 0 {
+			req.LeaseTTL = time.Hour
+		}
+		// A plan may be applied concurrently by the same actor. The lease
+		// manager renews equal holders; give each execution its own identity.
+		if req.Attempt != "" {
+			req.Holder.Purpose = req.Attempt
+		} else {
+			req.Holder.Purpose = cmp.Or(req.Holder.Purpose, req.Bundle.ID) + "/" + rand.Text()
+		}
 	}
 	pending, _, err := ops.RunWaves(ctx, req.Bundle.Waves, nrollout.Strategy{}, func(ctx context.Context, w rollout.Wave) (int, error) {
-		set, results := leaseWave(ctx, req, w)
-		if results == nil {
-			results = runWave(ctx, req, w)
-			if req.Leases != nil {
-				if err := req.Leases.Release(ctx, set); err != nil {
-					rep.Results = append(rep.Results, results...)
-					rep.StoppedAt = w.Index
-					return 0, fmt.Errorf("release wave %d leases: %w", w.Index, err)
-				}
-			}
-		}
+		results, leaseErr := runLeasedWave(ctx, req, w)
 		rep.Results = append(rep.Results, results...)
+		if leaseErr != nil {
+			rep.StoppedAt = w.Index
+			return 0, fmt.Errorf("wave %d leases: %w", w.Index, leaseErr)
+		}
 		failed := 0
 		for _, r := range results {
 			if r.Outcome != OutcomeVerified {
@@ -233,6 +240,9 @@ func health(ctx context.Context, sw Switch, cfg *device.Config, it *Item, b *Bun
 			return rollout.Health{}, errors.New("health: no configuration")
 		}
 	}
+	if !it.matchesHostname(cfg.Hostname) {
+		return rollout.Health{}, errors.New("health: observed hostname differs from the reviewed switch")
+	}
 	dims := adjacencyDimensions
 	// Standalone L2 access switches have carrier and local bundles to protect.
 	// A recovery plan also compares the original checkpoint's link evidence.
@@ -253,6 +263,12 @@ func health(ctx context.Context, sw Switch, cfg *device.Config, it *Item, b *Bun
 	return rollout.HealthOf(s.State), nil
 }
 
+func (it *Item) matchesHostname(name string) bool {
+	// A reviewed hostname operation may move a switch from its observed alias
+	// to its canonical name. Both identify the same reviewed device.
+	return name != "" && (strings.EqualFold(name, it.Member.Name) || strings.EqualFold(name, it.Hostname))
+}
+
 // CheckpointName names the checkpoint taken before a bundle is applied.
 func CheckpointName(bundle string, at time.Time) string {
 	return "fabric-" + bundle[:min(12, len(bundle))] + "-" + at.UTC().Format("20060102T150405")
@@ -261,6 +277,18 @@ func CheckpointName(bundle string, at time.Time) string {
 func deploySwitch(ctx context.Context, req DeployRequest, it *Item) (res SwitchResult) {
 	res = SwitchResult{Switch: it.Member.Name, Mgmt: it.Mgmt, Started: req.Now()}
 	defer func() { res.Ended = req.Now() }()
+	if err := ctx.Err(); err != nil {
+		res.Outcome, res.Detail = OutcomeFailed, code(err)
+		return res
+	}
+	if err := checkUnchangedPeer(ctx, req, it); err != nil {
+		res.Outcome, res.Detail = preconditionOutcome(err), err.Error()
+		return res
+	}
+	return deployMember(ctx, req, it, res)
+}
+
+func deployMember(ctx context.Context, req DeployRequest, it *Item, res SwitchResult) SwitchResult {
 	addr, err := netip.ParseAddr(it.Mgmt)
 	if err != nil {
 		res.Outcome, res.Detail = OutcomeFailed, "invalid management address"
@@ -279,7 +307,7 @@ func deploySwitch(ctx context.Context, req DeployRequest, it *Item) (res SwitchR
 		res.Outcome, res.Detail = OutcomeFailed, "checkpoint: "+code(err)
 		return res
 	}
-	if cfg == nil || !evidence.Digest(cfg.Fingerprint).Valid() || cfg.Fingerprint != string(it.Plan.Baseline()) {
+	if cfg == nil || !it.matchesHostname(cfg.Hostname) || !evidence.Digest(cfg.Fingerprint).Valid() || cfg.Fingerprint != string(it.Plan.Baseline()) {
 		res.Outcome, res.Detail = OutcomeDrifted, "configuration differs from the reviewed baseline"
 		return res
 	}
@@ -290,8 +318,8 @@ func deploySwitch(ctx context.Context, req DeployRequest, it *Item) (res SwitchR
 			return res
 		}
 	}
-	if err := verifyAccessPorts(ctx, sw, cfg, it.Member.Name, it.AccessTargets); err != nil {
-		res.Outcome, res.Detail = OutcomeFailed, err.Error()
+	if err := deploymentPreconditions(ctx, req, it, sw, cfg); err != nil {
+		res.Outcome, res.Detail = preconditionOutcome(err), err.Error()
 		return res
 	}
 	rec, outcome := execute(ctx, req, it, sw)
@@ -321,6 +349,23 @@ func deploySwitch(ctx context.Context, req DeployRequest, it *Item) (res SwitchR
 		res.Saved = true
 	}
 	return res
+}
+
+func deploymentPreconditions(ctx context.Context, req DeployRequest, it *Item, sw Switch, cfg *device.Config) error {
+	if it.Peer == nil {
+		_, peerPlanned := req.Bundle.Item(it.Member.VPCPeer)
+		if !peerPlanned && accessVPC(cfg, it) {
+			return errors.New("workflow: replan the vPC repair with both peers to identify the unchanged peer")
+		}
+	}
+	return verifyAccessPorts(ctx, sw, cfg, it)
+}
+
+func preconditionOutcome(err error) Outcome {
+	if errors.Is(err, errImpactIncreased) || errors.Is(err, errPeerDrift) {
+		return OutcomeDrifted
+	}
+	return OutcomeFailed
 }
 
 // execute runs the plan through netops apply in one session: precheck,
@@ -400,50 +445,23 @@ func ItemDevice(it *Item) ndevice.Device {
 	}
 }
 
-// leaseWave leases the wave's switches. On a conflict it returns the
-// wave's results, every switch failed, and nothing is contacted.
-func leaseWave(ctx context.Context, req DeployRequest, w rollout.Wave) (lease.Set, []SwitchResult) {
-	if req.Leases == nil {
-		return lease.Set{}, nil
-	}
-	var keys []string
-	for _, m := range w.Switches {
-		if it, ok := req.Bundle.Item(m.Name); ok {
-			keys = append(keys, lease.Key(ItemDevice(it)))
-		}
-	}
-	ttl := req.LeaseTTL
-	if ttl <= 0 {
-		ttl = time.Hour
-	}
-	set, err := req.Leases.Acquire(ctx, keys, req.Holder, ttl)
-	if err == nil {
-		return set, nil
-	}
-	detail := "lease: " + failure.Primary(err).String()
-	if held, ok := errors.AsType[*lease.HeldError](err); ok {
-		detail = "租约冲突：" + held.Lease.Device + " 被 " + held.Lease.Holder.String() + " 占用至 " + held.Lease.Expires.Local().Format(time.DateTime)
-	}
-	out := make([]SwitchResult, 0, len(w.Switches))
-	for _, m := range w.Switches {
-		r := SwitchResult{Switch: m.Name, Wave: w.Index, Outcome: OutcomeFailed, Detail: detail}
-		if it, ok := req.Bundle.Item(m.Name); ok {
-			r.Mgmt = it.Mgmt
-		}
-		out = append(out, r)
-	}
-	return lease.Set{}, out
-}
-
 // denials returns the authorization refusals of the bundle's switches.
 func denials(req DeployRequest) []string {
-	if req.Authorize == nil {
-		return nil
+	peerAuth := req.AuthorizePeer
+	if peerAuth == nil {
+		peerAuth = req.Authorize
 	}
 	var out []string
 	for _, it := range req.Bundle.Items {
-		if err := req.Authorize(ItemDevice(it)); err != nil {
-			out = append(out, err.Error())
+		if req.Authorize != nil {
+			if err := req.Authorize(ItemDevice(it)); err != nil {
+				out = append(out, err.Error())
+			}
+		}
+		if peerAuth != nil && it.Peer != nil {
+			if err := peerAuth(it.Peer.Device); err != nil {
+				out = append(out, err.Error())
+			}
 		}
 	}
 	return out

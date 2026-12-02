@@ -109,6 +109,17 @@ func TestCapacityUsesConfiguredSnapshotInEnvironment(t *testing.T) {
 			t.Fatalf("configured snapshot with %v: exit %d, stderr %q", args, code, errb.String())
 		}
 	}
+	profile := filepath.Join(e.home, ".gatework", "environments", "other.yml")
+	if err := os.WriteFile(profile, []byte("inventory: fixture-devices.yml\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errb.Reset()
+	code := run(t.Context(), []string{"capacity", "--environment", "other", "--settings", settings, "--offline", "--json"}, e)
+	if code == ExitOK || strings.Contains(out.String(), "DC1-LEF01") {
+		t.Fatalf("foreign snapshot returned by other environment: exit %d", code)
+	}
+
 }
 
 func TestEnvironmentQueryUsesSelectedDimensionsAndSource(t *testing.T) {

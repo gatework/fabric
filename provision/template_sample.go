@@ -11,19 +11,47 @@ import (
 )
 
 type templateInventory struct {
-	switches map[string]*device.Switch
-	peers    map[string]string
-	uplinks  map[string]bool
+	switches        map[string]*device.Switch
+	peers           map[string]string
+	uplinks         map[string]bool
+	ports           map[*device.Switch][]string
+	members         map[*device.Switch]map[int][]device.Interface
+	bundles         map[*device.Switch]map[int][]device.Interface
+	peersByEndpoint map[peerIdentity][]*device.Switch
+	identity        map[*device.Switch]peerIdentity
+}
+
+type peerIdentity struct {
+	region              string
+	domain              int
+	source, destination string
 }
 
 func newTemplateInventory(in *fabric.Intent, switches []*device.Switch) (*templateInventory, error) {
-	x := &templateInventory{switches: map[string]*device.Switch{}, peers: map[string]string{}, uplinks: map[string]bool{}}
+	x := &templateInventory{
+		switches: map[string]*device.Switch{}, peers: map[string]string{}, uplinks: map[string]bool{},
+		ports: map[*device.Switch][]string{}, members: map[*device.Switch]map[int][]device.Interface{},
+		bundles: map[*device.Switch]map[int][]device.Interface{}, peersByEndpoint: map[peerIdentity][]*device.Switch{}, identity: map[*device.Switch]peerIdentity{},
+	}
+	regions := map[string]string{}
+	if in != nil {
+		for _, region := range in.Regions {
+			for _, sw := range region.Switches {
+				regions[sw.Name] = region.Name
+			}
+		}
+	}
 	for _, sw := range switches {
 		if sw != nil && sw.Configured() {
 			if _, found := x.switches[sw.Name]; found {
 				return nil, fmt.Errorf("%w: ambiguous backup hostname %q", ErrConflict, sw.Name)
 			}
 			x.switches[sw.Name] = sw
+			x.index(sw)
+			region := cmp.Or(regions[sw.Name], sw.Region)
+			if in == nil || len(in.Regions) <= 1 || regions[sw.Name] != "" {
+				x.indexPeer(sw, region)
+			}
 		}
 	}
 	if in == nil {
@@ -34,16 +62,46 @@ func newTemplateInventory(in *fabric.Intent, switches []*device.Switch) (*templa
 			for _, m := range pair.Members {
 				x.peers[m.Switch] = pair.Other(m.Switch)
 				for _, port := range m.PeerLinkPorts {
-					x.uplinks[m.Switch+":"+port] = true
+					x.reserve(m.Switch, port)
 				}
 			}
 		}
 		for _, link := range region.Links {
-			x.uplinks[link.A.Switch+":"+link.A.Interface] = true
-			x.uplinks[link.B.Switch+":"+link.B.Interface] = true
+			x.reserve(link.A.Switch, link.A.Interface)
+			x.reserve(link.B.Switch, link.B.Interface)
 		}
 	}
 	return x, nil
+}
+
+func (x *templateInventory) reserve(sw, port string) {
+	name, _ := device.CanonicalInterface(port)
+	x.uplinks[sw+":"+name] = true
+}
+
+func (x *templateInventory) index(sw *device.Switch) {
+	x.ports[sw] = slices.SortedFunc(maps.Keys(sw.Config.Interfaces), device.ComparePorts)
+	members := map[int][]device.Interface{}
+	bundles := map[int][]device.Interface{}
+	for _, name := range x.ports[sw] {
+		i := sw.Config.Interfaces[name]
+		if i.Kind == device.KindEthernet && i.ChannelGroup > 0 {
+			members[i.ChannelGroup] = append(members[i.ChannelGroup], i)
+		}
+		if i.Kind == device.KindPortChannel && i.VPC > 0 {
+			bundles[i.VPC] = append(bundles[i.VPC], i)
+		}
+	}
+	x.members[sw], x.bundles[sw] = members, bundles
+}
+
+func (x *templateInventory) indexPeer(sw *device.Switch, region string) {
+	src, dst := sw.KeepaliveEndpoints()
+	if src != "" && dst != "" && src != dst {
+		id := peerIdentity{region, sw.Config.VPC.ID, src, dst}
+		x.identity[sw] = id
+		x.peersByEndpoint[id] = append(x.peersByEndpoint[id], sw)
+	}
 }
 
 func (x *templateInventory) hostPort(s *device.Switch, i device.Interface) bool {
@@ -52,36 +110,23 @@ func (x *templateInventory) hostPort(s *device.Switch, i device.Interface) bool 
 }
 
 func (x *templateInventory) peer(s *device.Switch) *device.Switch {
-	d := s.Config.VPC
-	if d == nil {
+	id, ok := x.identity[s]
+	if !ok || len(x.peersByEndpoint[id]) != 1 {
 		return nil
 	}
-	if name := x.peers[s.Name]; name != "" {
-		p := x.switches[name]
-		if p != nil && p.Config.VPC != nil && p.Config.VPC.ID == d.ID {
-			o := p.Config.VPC
-			if (o.KeepaliveSource == "" || d.KeepaliveDest == "" || o.KeepaliveSource == d.KeepaliveDest) &&
-				(o.KeepaliveDest == "" || d.KeepaliveSource == "" || o.KeepaliveDest == d.KeepaliveSource) {
-				return p
-			}
-		}
+	id.source, id.destination = id.destination, id.source
+	peers := x.peersByEndpoint[id]
+	if len(peers) != 1 {
 		return nil
 	}
-	var peer *device.Switch
-	if d.KeepaliveSource == "" || d.KeepaliveDest == "" || d.KeepaliveSource == d.KeepaliveDest {
+	p := peers[0]
+	if name := x.peers[s.Name]; name != "" && name != p.Name {
 		return nil
 	}
-	for _, p := range x.switches {
-		o := p.Config.VPC
-		if p == s || o == nil || d.ID != o.ID || o.KeepaliveSource != d.KeepaliveDest || o.KeepaliveDest != d.KeepaliveSource {
-			continue
-		}
-		if peer != nil {
-			return nil
-		}
-		peer = p
+	if name := x.peers[p.Name]; name != "" && name != s.Name {
+		return nil
 	}
-	return peer
+	return p
 }
 
 func templateL2(i device.Interface) AccessLink {
@@ -119,11 +164,12 @@ func (x *templateInventory) sample(sw *device.Switch, i device.Interface) (Acces
 		link.Issues = append(link.Issues, ref+" 缺少可核实的 vPC 对端配置")
 		return link, refs
 	}
-	po, ok := uniquePeerBundle(peer, i.VPC)
-	if !ok || !x.hostPort(peer, po) {
+	bundles := x.bundles[peer][i.VPC]
+	if len(bundles) != 1 || !x.hostPort(peer, bundles[0]) {
 		link.Issues = append(link.Issues, ref+" 在 "+peer.Name+" 上缺少唯一的业务聚合口")
 		return link, refs
 	}
+	po := bundles[0]
 	otherRef := peer.Name + ":" + po.Name
 	refs = append(refs, otherRef)
 	link.Issues = append(link.Issues, templateIssues(otherRef, po)...)
@@ -134,19 +180,6 @@ func (x *templateInventory) sample(sw *device.Switch, i device.Interface) (Acces
 		link.Issues = append(link.Issues, ref+" / "+otherRef+" 双方成员数量不一致")
 	}
 	return link, refs
-}
-
-func uniquePeerBundle(sw *device.Switch, vpc int) (device.Interface, bool) {
-	var match device.Interface
-	for _, i := range sw.Config.Interfaces {
-		if i.Kind == device.KindPortChannel && i.VPC == vpc {
-			if match.Name != "" {
-				return device.Interface{}, false
-			}
-			match = i
-		}
-	}
-	return match, match.Name != ""
 }
 
 func compareTemplateL2(link *AccessLink, other AccessLink, ref string) {
@@ -160,11 +193,7 @@ func compareTemplateL2(link *AccessLink, other AccessLink, ref string) {
 
 func (x *templateInventory) bundleMembers(sw *device.Switch, po device.Interface, link *AccessLink, refs *[]string, side string) int {
 	n := 0
-	for _, name := range slices.SortedFunc(maps.Keys(sw.Config.Interfaces), device.ComparePorts) {
-		m := sw.Config.Interfaces[name]
-		if m.Kind != device.KindEthernet || m.ChannelGroup == 0 || fabric.PortChannelName(m.ChannelGroup) != po.Name {
-			continue
-		}
+	for _, m := range x.members[sw][portNumber(po.Name)] {
 		ref := sw.Name + ":" + m.Name
 		mode := cmp.Or(m.ChannelMode, "static")
 		if len(link.Members) == 0 {

@@ -59,8 +59,9 @@ func BenchmarkCheck1000(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := workflow.Check(b.Context(), workflow.CheckRequest{Fleet: fleet}); err != nil {
-			b.Fatal(err)
+		rep, err := workflow.Check(b.Context(), workflow.CheckRequest{Fleet: fleet})
+		if err != nil || len(rep.Switches) != len(fleet.Switches) {
+			b.Fatalf("assessed %d of %d switches: %v", len(rep.Switches), len(fleet.Switches), err)
 		}
 	}
 }
@@ -73,8 +74,12 @@ func BenchmarkPlan1000(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := workflow.Plan(workflow.PlanRequest{Fleet: fleet}); err != nil {
+		bundle, err := workflow.PlanContext(b.Context(), workflow.PlanRequest{Fleet: fleet})
+		if err != nil {
 			b.Fatal(err)
+		}
+		if bundle.Unchanged != len(fleet.Switches) || len(bundle.Refused)+len(bundle.Items) != 0 {
+			b.Fatalf("unchanged=%d, refused=%d, planned=%d", bundle.Unchanged, len(bundle.Refused), len(bundle.Items))
 		}
 	}
 }

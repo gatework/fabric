@@ -82,6 +82,25 @@ func (v *validator) accessMembers(path string, a *Attachment) {
 		}
 	}
 	checkDescription(a.Description)
+	for _, bySwitch := range []map[string]map[string]string{p.ExpectedMACs, p.ExpectedNeighbors, p.MemberDescriptions, p.NICs} {
+		for sw, ports := range bySwitch {
+			members := a.Members[sw]
+			if a.Kind == AttachPort && a.Switch == sw {
+				members = []string{a.Interface}
+			}
+			known := map[string]bool{}
+			for _, m := range members {
+				known[CanonicalPort(m)] = true
+			}
+			for port := range ports {
+				k := CanonicalPort(port)
+				if !known[k] {
+					v.add(path, "unknown or duplicated member setting for %s %s", sw, port)
+				}
+				delete(known, k)
+			}
+		}
+	}
 	for _, sw := range a.Switches() {
 		members := a.Members[sw]
 		if a.Kind == AttachPort {
@@ -91,7 +110,7 @@ func (v *validator) accessMembers(path string, a *Attachment) {
 			if !accessPortName.MatchString(m) {
 				v.add(path, "expected a physical Ethernet interface")
 			}
-			checkDescription(p.MemberDescriptions[sw][m])
+			checkDescription(p.MemberDescription(sw, m))
 		}
 	}
 }
@@ -162,13 +181,15 @@ func (v *validator) region(path string, r *Region, mgmt map[netip.Addr]string, n
 func (v *validator) switches(path string, r *Region, mgmt map[netip.Addr]string, names map[string]string) {
 	for _, s := range r.Switches {
 		sp := path + ".switches[" + s.Name + "]"
-		switch {
-		case s.Name == "":
-			v.add(path+".switches", "switch without a name")
-		case names[s.Name] != "":
-			v.add(sp, "name already used in region %s", names[s.Name])
+		for _, name := range append([]string{s.Name}, s.Aliases...) {
+			key := strings.ToLower(name)
+			if strings.TrimSpace(name) == "" || name != strings.TrimSpace(name) {
+				v.add(sp, "empty or untrimmed switch name or alias")
+			} else if owner, ok := names[key]; ok {
+				v.add(sp, "name or alias %s already used by %s", name, owner)
+			}
+			names[key] = s.Name
 		}
-		names[s.Name] = r.Name
 		if !s.Mgmt.IsValid() {
 			v.add(sp, "mgmt address is required")
 		} else if other, dup := mgmt[s.Mgmt.Addr]; dup {
@@ -401,7 +422,7 @@ func (v *validator) profiles(path string, r *Region) {
 type occupancy map[string]string
 
 func (o occupancy) claim(v *validator, path, sw, port, by string) {
-	key := sw + " " + port
+	key := sw + " " + CanonicalPort(port)
 	if prev, ok := o[key]; ok {
 		v.add(path, "%s is already used by %s", key, prev)
 		return
@@ -496,6 +517,14 @@ func (v *validator) attachmentNetworks(ap string, r *Region, a *Attachment) {
 		v.add(ap, "invalid vlan")
 	}
 	if a.Access != nil {
+		for _, name := range a.Switches() {
+			sw, _ := r.Switch(name)
+			for _, id := range append(slices.Clone(a.Networks), a.Access.NativeVLAN) {
+				if id != 0 && r.CoreVLAN(sw, id) {
+					v.add(ap, "VLAN %s is reserved for tenant routing on %s", id, name)
+				}
+			}
+		}
 		v.accessPolicy(ap, a)
 		return
 	}

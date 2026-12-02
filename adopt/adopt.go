@@ -126,31 +126,38 @@ func reflectsRoutes(cfg *device.Config) bool {
 // pairVPC records switches whose vPC domains share an ID and point their
 // keepalives at each other as vPC pairs.
 func pairVPC(r *fabric.Region, switches []*device.Switch) {
-	byName := map[string]*device.Switch{}
-	for _, sw := range switches {
-		byName[sw.Name] = sw
+	type endpoints struct {
+		domain        int
+		role          fabric.Role
+		local, remote string
 	}
-	paired := map[string]bool{}
-	for i, s := range r.Switches {
-		mine := byName[s.Name].Config.VPC
-		if mine == nil || paired[s.Name] {
+	byEndpoints := make(map[endpoints][]*device.Switch, len(switches))
+	keys := make([]endpoints, len(switches))
+	// inventory builds r.Switches in the same deterministic order as switches.
+	for i, sw := range switches {
+		local, remote := sw.KeepaliveEndpoints()
+		if local == "" || remote == "" || local == remote {
 			continue
 		}
-		for _, t := range r.Switches[i+1:] {
-			theirs := byName[t.Name].Config.VPC
-			if theirs == nil || paired[t.Name] || theirs.ID != mine.ID || s.Role != t.Role {
-				continue
-			}
-			if mine.KeepaliveDest == theirs.KeepaliveSource && theirs.KeepaliveDest == mine.KeepaliveSource {
-				paired[s.Name], paired[t.Name] = true, true
-				r.VPCPairs = append(r.VPCPairs, newPair(byName[s.Name].Config, byName[t.Name].Config, s.Name, t.Name))
-				break
-			}
+		key := endpoints{sw.Config.VPC.ID, r.Switches[i].Role, local, remote}
+		keys[i] = key
+		byEndpoints[key] = append(byEndpoints[key], sw)
+	}
+	for i, key := range keys {
+		if len(byEndpoints[key]) != 1 {
+			continue
+		}
+		reverse := endpoints{key.domain, key.role, key.remote, key.local}
+		peers := byEndpoints[reverse]
+		sw := switches[i]
+		if len(peers) == 1 && sw.Name < peers[0].Name {
+			r.VPCPairs = append(r.VPCPairs, newPair(sw, peers[0]))
 		}
 	}
 }
 
-func newPair(a, b *device.Config, nameA, nameB string) *fabric.VPCPair {
+func newPair(left, right *device.Switch) *fabric.VPCPair {
+	a := left.Config
 	p := &fabric.VPCPair{Domain: a.VPC.ID}
 	if a.PeerLink() == device.PeerLinkPhysical {
 		p.PeerLink = fabric.PeerLinkPhysical
@@ -158,19 +165,17 @@ func newPair(a, b *device.Config, nameA, nameB string) *fabric.VPCPair {
 	if lo, ok := a.Interfaces[nveSource(a)]; ok && len(lo.Secondary) > 0 {
 		p.AnycastVTEP = fabric.AddrOf(lo.Secondary[0].Addr())
 	}
-	for i, side := range []struct {
-		name string
-		cfg  *device.Config
-	}{{nameA, a}, {nameB, b}} {
-		m := fabric.VPCMember{Switch: side.name}
-		m.Keepalive = parseAddr(side.cfg.VPC.KeepaliveSource)
-		m.PeerLinkSource = parseAddr(side.cfg.VPC.VirtualPeerLinkSource)
-		for _, name := range slices.Sorted(maps.Keys(side.cfg.Interfaces)) {
-			iface := side.cfg.Interfaces[name]
+	for i, side := range []*device.Switch{left, right} {
+		m := fabric.VPCMember{Switch: side.Name}
+		source, _ := side.KeepaliveEndpoints()
+		m.Keepalive = parseAddr(source)
+		m.PeerLinkSource = parseAddr(side.Config.VPC.VirtualPeerLinkSource)
+		for _, name := range slices.Sorted(maps.Keys(side.Config.Interfaces)) {
+			iface := side.Config.Interfaces[name]
 			switch {
 			case iface.PeerLink && iface.Kind == device.KindPortChannel:
 				p.PortChannel = portChannelNumber(name)
-			case iface.ChannelGroup != 0 && p.PeerLink == fabric.PeerLinkPhysical && isPeerLinkMember(side.cfg, iface.ChannelGroup):
+			case iface.ChannelGroup != 0 && p.PeerLink == fabric.PeerLinkPhysical && isPeerLinkMember(side.Config, iface.ChannelGroup):
 				m.PeerLinkPorts = append(m.PeerLinkPorts, name)
 			}
 		}
@@ -225,16 +230,14 @@ func (v *vote[V]) add(value V, who string) {
 
 func (v *vote[V]) winner() (V, []string, bool) {
 	var best V
-	var bestN, ties int
+	var bestN, total int
 	for val, who := range v.by {
-		switch {
-		case len(who) > bestN:
-			best, bestN, ties = val, len(who), 0
-		case len(who) == bestN:
-			ties++
+		total += len(who)
+		if len(who) > bestN {
+			best, bestN = val, len(who)
 		}
 	}
-	if bestN == 0 || ties > 0 {
+	if bestN <= total/2 {
 		var zero V
 		return zero, v.all(), false
 	}

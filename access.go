@@ -104,6 +104,48 @@ type AccessPolicy struct {
 	ExpectedNeighbors  map[string]map[string]string `yaml:"expected_neighbors,omitempty" json:"expected_neighbors,omitempty"`
 }
 
+// CanonicalPort returns the common interface name for Ethernet and port-channel
+// attachments. Other interface names are returned unchanged.
+func CanonicalPort(name string) string {
+	name = strings.TrimSpace(name)
+	for _, p := range [...]struct{ prefix, full string }{{"Ethernet", "Ethernet"}, {"Eth", "Ethernet"}, {"port-channel", "port-channel"}, {"Po", "port-channel"}} {
+		if len(name) <= len(p.prefix) || !strings.EqualFold(name[:len(p.prefix)], p.prefix) {
+			continue
+		}
+		suffix := strings.TrimSpace(name[len(p.prefix):])
+		if suffix != "" && suffix[0] >= '0' && suffix[0] <= '9' {
+			if strings.HasPrefix(name, p.full) && len(name) == len(p.full)+len(suffix) {
+				return name
+			}
+			return p.full + suffix
+		}
+	}
+	return name
+}
+
+// ExpectedEndpoint returns the expected MAC and neighbor for the member under any accepted interface spelling.
+func (p AccessPolicy) ExpectedEndpoint(sw, port string) (mac, neighbor string) {
+	return portSetting(p.ExpectedMACs[sw], port), portSetting(p.ExpectedNeighbors[sw], port)
+}
+
+// MemberDescription returns the member's description under any accepted interface spelling.
+func (p AccessPolicy) MemberDescription(sw, port string) string {
+	return portSetting(p.MemberDescriptions[sw], port)
+}
+
+func portSetting(values map[string]string, port string) string {
+	if value, ok := values[port]; ok {
+		return value
+	}
+	want := CanonicalPort(port)
+	for name, value := range values {
+		if CanonicalPort(name) == want {
+			return value
+		}
+	}
+	return ""
+}
+
 // PortSpec is the effective configuration of an attachment.
 type PortSpec struct {
 	Mode        PortMode

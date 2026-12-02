@@ -2,9 +2,7 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net/netip"
 	"path/filepath"
 	"strings"
 	"time"
@@ -13,27 +11,14 @@ import (
 
 	"github.com/gatework/netops/apply"
 	"github.com/gatework/netops/authz"
-	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store"
 	njournal "github.com/gatework/netops/store/journal"
 	"github.com/gatework/netops/term"
 
-	"github.com/gatework/fabric/internal/bootstrap"
 	"github.com/gatework/fabric/internal/workflow"
 	"github.com/gatework/fabric/vendors/nxos"
 )
-
-func newChange(e env) *cobra.Command {
-	var plans, ledger string
-	parent := &cobra.Command{Use: "change", Short: "规划、审阅、执行及复核设备变更"}
-	parent.PersistentFlags().StringVar(&plans, "plans", "plans", "已审计划根目录")
-	parent.PersistentFlags().StringVar(&ledger, "journal", "executions", "执行记录根目录")
-	plan := newPlan(e, &plans)
-	plan.AddCommand(newRollbackPlan(e, &plans, &ledger))
-	parent.AddCommand(plan, newChangeShow(e, &plans, &ledger), newChangeApply(e, &plans, &ledger), newChangeVerify(e, &plans, &ledger))
-	return parent
-}
 
 func reviewed(ctx context.Context, root, id string) (*workflow.Bundle, error) {
 	if !evidence.Digest(id).Valid() {
@@ -46,46 +31,35 @@ func reviewed(ctx context.Context, root, id string) (*workflow.Bundle, error) {
 	return b, err
 }
 
-func newChangeShow(e env, plans, ledger *string) *cobra.Command {
-	var format string
-	c := &cobra.Command{Use: "show PLAN_ID|EXECUTION_ID", Short: "读取计划或历史执行记录", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		if format != "text" && format != "markdown" && format != "json" {
-			return exit(ExitError, "无效格式 %s", format)
-		}
-		if evidence.Digest(args[0]).Valid() {
-			if format == "markdown" {
-				return exit(ExitError, "Markdown 复盘需要执行 ID")
-			}
-			b, err := reviewed(cmd.Context(), *plans, args[0])
-			if err != nil {
-				return err
-			}
-			if jsonRequested(cmd) {
-				return writeJSON(cmd, reviewBundle(b))
-			}
-			printBundle(e, b)
-			return showScripts(e, b)
-		}
-		a, err := njournal.OpenAttempt(cmd.Context(), *ledger, args[0])
-		if err != nil {
-			return err
-		}
-		b, err := reviewed(cmd.Context(), *plans, a.Plan)
-		if err != nil {
-			return err
-		}
-		rep, err := workflow.ReadReport(cmd.Context(), *ledger, a, b)
+func (f *changeOptions) show(cmd *cobra.Command, e env) error {
+	if evidence.Digest(f.showID).Valid() {
+		b, err := reviewed(cmd.Context(), f.plans, f.showID)
 		if err != nil {
 			return err
 		}
 		if jsonRequested(cmd) {
-			return writeJSON(cmd, rep)
+			return writeChange(cmd, "show", reviewBundle(b))
 		}
-		_, err = fmt.Fprint(e.stdout, renderPIR(rep, format == "markdown"))
+		printBundle(e, b)
+		return showScripts(e, b)
+	}
+	a, err := njournal.OpenAttempt(cmd.Context(), f.ledger, f.showID)
+	if err != nil {
 		return err
-	}}
-	c.Flags().StringVar(&format, "format", "text", "text、json 或执行复盘 markdown")
-	return c
+	}
+	b, err := reviewed(cmd.Context(), f.plans, a.Plan)
+	if err != nil {
+		return err
+	}
+	rep, err := workflow.ReadReport(cmd.Context(), f.ledger, a, b)
+	if err != nil {
+		return err
+	}
+	if jsonRequested(cmd) {
+		return writeChange(cmd, "show", rep)
+	}
+	_, err = fmt.Fprint(e.stdout, renderPIR(rep, f.format == "markdown"))
+	return err
 }
 
 func showScripts(e env, b *workflow.Bundle) error {
@@ -113,68 +87,50 @@ func showScripts(e env, b *workflow.Bundle) error {
 	return nil
 }
 
-func newChangeApply(e env, plans, ledger *string) *cobra.Command {
-	var confirm, authzPath string
-	var leaseTTL time.Duration
-	var ssh bootstrap.SSH
-	var gf gateFlags
-	c := &cobra.Command{Use: "apply PLAN_ID", Short: "确认计划 ID 后按批次写入并复核", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		ctx := cmd.Context()
-		if err := ncli.ConfirmDigest(evidence.Digest(args[0]), confirm); err != nil {
-			if errors.Is(err, evidence.ErrInvalid) {
-				return fmt.Errorf("%w: PLAN_ID 和 --confirm 需要完整摘要", ncli.ErrUsage)
-			}
+func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
+	ctx := cmd.Context()
+	b, err := reviewed(ctx, f.plans, f.applyID)
+	if err != nil {
+		return err
+	}
+	creds, err := e.credentials(ctx)
+	if err != nil {
+		return err
+	}
+	dial, err := f.ssh.Dialer(creds)
+	if err != nil {
+		return err
+	}
+	guard, err := newGuard(e, f.authzPath)
+	if err != nil {
+		return err
+	}
+	perm, err := permissionForPlan(ctx, f.plans, f.ledger, b)
+	if err != nil {
+		return err
+	}
+	a, err := njournal.StartAttempt(ctx, f.ledger, b.ID)
+	if err != nil {
+		return err
+	}
+	if _, err = fmt.Fprintln(e.stderr, "执行 ID", a.ID); err != nil {
+		return err
+	}
+	st, err := store.Open(f.ledger)
+	if err != nil {
+		return err
+	}
+	rep := workflow.Deploy(ctx, workflow.DeployRequest{Attempt: a.ID, Bundle: b, Dial: dial, Journal: a,
+		Checkpointed: func(ctx context.Context, r workflow.CheckpointReceipt) error {
+			_, err := st.WriteJSON(ctx, workflow.CheckpointPath(a.ID, r.Mgmt), r)
 			return err
-		}
-		b, err := reviewed(ctx, *plans, args[0])
-		if err != nil {
-			return err
-		}
-		creds, err := e.credentials(ctx)
-		if err != nil {
-			return err
-		}
-		dial, err := ssh.Dialer(creds)
-		if err != nil {
-			return err
-		}
-		guard, err := newGuard(e, authzPath)
-		if err != nil {
-			return err
-		}
-		perm, err := permissionForPlan(ctx, *plans, *ledger, b)
-		if err != nil {
-			return err
-		}
-		a, err := njournal.StartAttempt(ctx, *ledger, b.ID)
-		if err != nil {
-			return err
-		}
-		if _, err = fmt.Fprintln(e.stderr, "执行 ID", a.ID); err != nil {
-			return err
-		}
-		st, err := store.Open(*ledger)
-		if err != nil {
-			return err
-		}
-		rep := workflow.Deploy(ctx, workflow.DeployRequest{Attempt: a.ID, Bundle: b, Dial: dial, Journal: a,
-			Checkpointed: func(ctx context.Context, r workflow.CheckpointReceipt) error {
-				_, err := st.WriteJSON(ctx, workflow.CheckpointPath(a.ID, r.Mgmt), r)
-				return err
-			}, Gate: gf.options(), Authorize: guard.authorize(perm), Leases: guard.leases, Holder: guard.holder(b.ID), LeaseTTL: leaseTTL})
-		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
-		defer cancel()
-		if _, err := st.WriteJSON(persist, workflow.ReportPath(a.ID), rep); err != nil {
-			return exit(term.ExitUndecided, "执行 %s 的汇总未能保存：%v", a.ID, err)
-		}
-		return reportDeploy(cmd, e, a.ID, rep)
-	}}
-	c.Flags().StringVar(&confirm, "confirm", "", "必填，须与所审计划的完整 ID 一致")
-	c.Flags().StringVar(&authzPath, "authz", "", "设备权限策略")
-	c.Flags().DurationVar(&leaseTTL, "lease-ttl", time.Hour, "设备租约时长")
-	sshFlags(c, &ssh)
-	gf.bind(c)
-	return c
+		}, Gate: f.gate.options(), Authorize: guard.authorize(perm), AuthorizePeer: guard.authorize(authz.PermView), Leases: guard.leases, Holder: guard.holder(a.ID), LeaseTTL: f.leaseTTL})
+	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
+	defer cancel()
+	if _, err := st.WriteJSON(persist, workflow.ReportPath(a.ID), rep); err != nil {
+		return exit(term.ExitUndecided, "执行 %s 的汇总未能保存：%v", a.ID, err)
+	}
+	return reportDeploy(cmd, e, a.ID, rep)
 }
 
 // permissionForPlan binds a native rollback to the original ledger before authorizing it.
@@ -198,49 +154,44 @@ func permissionForPlan(ctx context.Context, plans, ledger string, b *workflow.Bu
 	return authz.PermRollback, workflow.CheckRestore(ctx, ledger, original, source, it, b.RestoreHealth)
 }
 
-func newChangeVerify(e env, plans, ledger *string) *cobra.Command {
-	var ssh bootstrap.SSH
-	c := &cobra.Command{Use: "verify EXECUTION_ID", Short: "按执行记录只读复核交换机配置与健康", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		ctx := cmd.Context()
-		a, err := njournal.OpenAttempt(ctx, *ledger, args[0])
-		if err != nil {
+func (f *changeOptions) verify(cmd *cobra.Command, e env) error {
+	ctx := cmd.Context()
+	a, err := njournal.OpenAttempt(ctx, f.ledger, f.verifyID)
+	if err != nil {
+		return err
+	}
+	b, err := reviewed(ctx, f.plans, a.Plan)
+	if err != nil {
+		return err
+	}
+	rep, err := workflow.ReadReport(ctx, f.ledger, a, b)
+	if err != nil {
+		return err
+	}
+	creds, err := e.credentials(ctx)
+	if err != nil {
+		return err
+	}
+	dial, err := f.ssh.Dialer(creds)
+	if err != nil {
+		return err
+	}
+	result, ok := workflow.Verify(ctx, f.ledger, b, rep, a, dial)
+	if jsonRequested(cmd) {
+		if err := writeChange(cmd, "verify", map[string]any{"execution_id": a.ID, "plan_id": a.Plan, "switches": result}); err != nil {
 			return err
 		}
-		b, err := reviewed(ctx, *plans, a.Plan)
-		if err != nil {
-			return err
-		}
-		rep, err := workflow.ReadReport(ctx, *ledger, a, b)
-		if err != nil {
-			return err
-		}
-		creds, err := e.credentials(ctx)
-		if err != nil {
-			return err
-		}
-		dial, err := ssh.Dialer(creds)
-		if err != nil {
-			return err
-		}
-		result, ok := workflow.Verify(ctx, *ledger, b, rep, a, dial)
-		if jsonRequested(cmd) {
-			if err := writeJSON(cmd, map[string]any{"execution_id": a.ID, "plan_id": a.Plan, "switches": result}); err != nil {
+	} else {
+		for _, r := range result {
+			if _, err := fmt.Fprintln(e.stdout, r.Switch, r.Status, r.Detail); err != nil {
 				return err
 			}
-		} else {
-			for _, r := range result {
-				if _, err := fmt.Fprintln(e.stdout, r.Switch, r.Status, r.Detail); err != nil {
-					return err
-				}
-			}
 		}
-		if !ok {
-			return exit(term.ExitUndecided, "执行结果尚未全部核实")
-		}
-		return nil
-	}}
-	sshFlags(c, &ssh)
-	return c
+	}
+	if !ok {
+		return exit(term.ExitUndecided, "执行结果尚未全部核实")
+	}
+	return nil
 }
 
 func outcomeText(o workflow.Outcome) string {
@@ -266,7 +217,7 @@ func outcomeText(o workflow.Outcome) string {
 
 func reportDeploy(cmd *cobra.Command, e env, journal string, rep workflow.DeployReport) error {
 	if jsonRequested(cmd) {
-		if err := writeJSON(cmd, map[string]any{"execution_id": journal, "report": rep}); err != nil {
+		if err := writeChange(cmd, "apply", map[string]any{"execution_id": journal, "report": rep}); err != nil {
 			return err
 		}
 	} else {
@@ -306,7 +257,7 @@ func printDeploy(e env, rep workflow.DeployReport) {
 			line += " 丢失：" + strings.Join(r.Lost, "、")
 		}
 		if r.Checkpoint != "" && r.Outcome != workflow.OutcomeVerified {
-			line += " 回滚：fabric change plan rollback " + rep.Attempt + " --switch " + r.Mgmt
+			line += " 生成恢复计划：fabric change --plan --rollback-from " + rep.Attempt + " --switch " + r.Mgmt
 		}
 		_, _ = fmt.Fprintln(w, line)
 	}
@@ -315,59 +266,43 @@ func printDeploy(e env, rep workflow.DeployReport) {
 	}
 }
 
-func newRollbackPlan(e env, plans, ledger *string) *cobra.Command {
-	var mgmt string
-	var ssh bootstrap.SSH
-	var rec recordFlags
-	var save bool
-	c := &cobra.Command{Use: "rollback EXECUTION_ID", Short: "审阅并保存一次原生 checkpoint 恢复计划", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		ctx := cmd.Context()
-		addr, err := netip.ParseAddr(mgmt)
-		if err != nil {
-			return err
-		}
-		source, err := njournal.OpenAttempt(ctx, *ledger, args[0])
-		if err != nil {
-			return err
-		}
-		b, err := reviewed(ctx, *plans, source.Plan)
-		if err != nil {
-			return err
-		}
-		creds, err := e.credentials(ctx)
-		if err != nil {
-			return err
-		}
-		dial, err := ssh.Dialer(creds)
-		if err != nil {
-			return err
-		}
-		now := time.Now()
-		record, err := rec.record(e, now)
-		if err != nil {
-			return err
-		}
-		restore, err := workflow.PlanRestore(ctx, *ledger, source, b, addr, dial(addr), save, record, now)
-		if err != nil {
-			return err
-		}
-		st, err := store.Open(filepath.Join(*plans, restore.ID))
-		if err != nil {
-			return err
-		}
-		if err := workflow.WriteBundle(ctx, st, restore); err != nil {
-			return err
-		}
-		if jsonRequested(cmd) {
-			return writeJSON(cmd, reviewBundle(restore))
-		}
-		_, err = fmt.Fprintln(e.stdout, restore.ID, restore.Items[0].Review)
+func (f *changeOptions) planRollback(cmd *cobra.Command, e env) error {
+	ctx := cmd.Context()
+	source, err := njournal.OpenAttempt(ctx, f.ledger, f.rollbackFrom)
+	if err != nil {
 		return err
-	}}
-	c.Flags().StringVar(&mgmt, "switch", "", "原执行中的交换机管理地址")
-	_ = c.MarkFlagRequired("switch")
-	c.Flags().BoolVar(&save, "save", false, "复核后保存恢复的配置")
-	rec.bind(c)
-	sshFlags(c, &ssh)
-	return c
+	}
+	b, err := reviewed(ctx, f.plans, source.Plan)
+	if err != nil {
+		return err
+	}
+	creds, err := e.credentials(ctx)
+	if err != nil {
+		return err
+	}
+	dial, err := f.ssh.Dialer(creds)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	record, err := f.record.record(e, now)
+	if err != nil {
+		return err
+	}
+	restore, err := workflow.PlanRestore(ctx, f.ledger, source, b, f.rollbackSwitch, dial(f.rollbackSwitch), f.save, record, now)
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(filepath.Join(f.plans, restore.ID))
+	if err != nil {
+		return err
+	}
+	if err := workflow.WriteBundle(ctx, st, restore); err != nil {
+		return err
+	}
+	if jsonRequested(cmd) {
+		return writeChange(cmd, "plan.rollback", reviewBundle(restore))
+	}
+	_, err = fmt.Fprintln(e.stdout, restore.ID, restore.Items[0].Review)
+	return err
 }

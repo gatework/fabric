@@ -1,0 +1,160 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/evidence"
+
+	"github.com/gatework/fabric/internal/bootstrap"
+	"github.com/gatework/fabric/rollout"
+)
+
+// changeOptions binds each operation once. The selected action determines which
+// options and configuration defaults have meaning for this invocation.
+type changeOptions struct {
+	planRequested             bool
+	showID, applyID, verifyID string
+	rollbackFrom, confirm     string
+	rollbackSwitch            netip.Addr
+	plans, ledger, format     string
+	fleet                     fleetFlags
+	baseline, region          string
+	switches                  []string
+	prune, save               bool
+	strategy                  rollout.Strategy
+	record                    recordFlags
+	ssh                       bootstrap.SSH
+	gate                      gateFlags
+	authzPath                 string
+	leaseTTL                  time.Duration
+}
+
+func newChange(e env) *cobra.Command {
+	var f changeOptions
+	c := &cobra.Command{
+		Use: "change", Short: "规划、审阅、执行及复核设备变更",
+		Long: "用 --plan 生成计划，--show 审阅计划或执行记录，--apply 下发已确认的计划，--verify 只读复核一次执行。恢复原生 checkpoint 时，用 --plan --rollback-from 生成独立的恢复计划。",
+		Example: "  fabric change --plan --snapshot SNAPSHOT_ID --intent intent.yaml\n" +
+			"  fabric change --show PLAN_ID\n  fabric change --apply PLAN_ID --confirm PLAN_ID\n" +
+			"  fabric change --verify EXECUTION_ID\n  fabric change --plan --rollback-from EXECUTION_ID --switch 192.0.2.1",
+		Args: f.validate,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			switch {
+			case f.rollbackFrom != "":
+				return f.planRollback(cmd, e)
+			case f.planRequested:
+				return f.plan(cmd, e)
+			case f.showID != "":
+				return f.show(cmd, e)
+			case f.applyID != "":
+				return f.apply(cmd, e)
+			default:
+				return f.verify(cmd, e)
+			}
+		},
+	}
+	flags := c.Flags()
+	flags.BoolVar(&f.planRequested, "plan", false, "生成并保存已验证的变更计划")
+	flags.StringVar(&f.showID, "show", "", "离线审阅计划或执行记录 `REF`")
+	flags.StringVar(&f.applyID, "apply", "", "执行 `PLAN_ID`，须用 --confirm 确认完整摘要")
+	flags.StringVar(&f.verifyID, "verify", "", "按 `EXECUTION_ID` 只读复核设备状态")
+	flags.StringVar(&f.rollbackFrom, "rollback-from", "", "用 --plan 和 --switch IP 为 `EXECUTION_ID` 生成恢复计划")
+	flags.StringVar(&f.plans, "plans", "plans", "已审计划根目录")
+	flags.StringVar(&f.ledger, "journal", "executions", "执行记录根目录")
+	flags.StringVar(&f.format, "format", "text", "text、json 或执行复盘 markdown")
+	flags.StringVar(&f.confirm, "confirm", "", "执行时须提供已审计划的完整 `DIGEST`")
+	flags.StringVar(&f.authzPath, "authz", "", "执行时使用的设备权限策略")
+	flags.DurationVar(&f.leaseTTL, "lease-ttl", time.Hour, "执行时的设备租约时长")
+	f.bindPlan(c)
+	sshFlags(c, &f.ssh)
+	f.gate.bind(c)
+	c.MarkFlagsMutuallyExclusive("plan", "show", "apply", "verify")
+	return c
+}
+
+func (f *changeOptions) bindPlan(c *cobra.Command) {
+	f.fleet.bindInputs(c)
+	flags := c.Flags()
+	flags.StringVar(&f.baseline, "baseline", "", "规划时同时纠正的基线文件")
+	flags.StringVar(&f.region, "region", "", "只规划一个区域")
+	flags.StringSliceVar(&f.switches, "switch", nil, "只规划指定的交换机；恢复计划须指定一个原执行中的管理地址")
+	flags.BoolVar(&f.save, "save", false, "计划成功执行并验证后保存启动配置")
+	flags.BoolVar(&f.prune, "prune", false, "规划删除意图中未声明的 fabric 对象")
+	flags.IntVar(&f.strategy.WaveSize, "wave-size", 4, "每批 leaf 数量上限")
+	flags.BoolVar(&f.strategy.NoCanary, "no-canary", false, "不单独先变更一台金丝雀 leaf")
+	f.record.bind(c)
+}
+
+func (f *changeOptions) validate(cmd *cobra.Command, args []string) error {
+	if err := cobra.NoArgs(cmd, args); err != nil {
+		return err
+	}
+	if err := cmd.ValidateFlagGroups(); err != nil {
+		return err
+	}
+	if !f.planRequested && f.showID == "" && f.applyID == "" && f.verifyID == "" {
+		return fmt.Errorf("%w: 请选择 --plan、--show、--apply 或 --verify", ncli.ErrUsage)
+	}
+	if err := f.validateOptions(cmd); err != nil {
+		return err
+	}
+	if cmd.Flags().Changed("rollback-from") {
+		if f.rollbackFrom == "" || len(f.switches) != 1 {
+			return fmt.Errorf("%w: --rollback-from 需要执行 ID 和一个 --switch 管理地址", ncli.ErrUsage)
+		}
+		addr, err := netip.ParseAddr(f.switches[0])
+		if err != nil {
+			return fmt.Errorf("%w: --switch 需要有效的管理地址", ncli.ErrUsage)
+		}
+		f.rollbackSwitch = addr
+	}
+	if f.format != "text" && f.format != "json" && !(f.format == "markdown" && f.showID != "" && !evidence.Digest(f.showID).Valid()) {
+		return fmt.Errorf("%w: 输出格式 %q 不适用于所选操作", ncli.ErrUsage, f.format)
+	}
+	if f.applyID != "" {
+		if err := ncli.ConfirmDigest(evidence.Digest(f.applyID), f.confirm); err != nil {
+			if errors.Is(err, evidence.ErrInvalid) {
+				return fmt.Errorf("%w: --apply 和 --confirm 需要完整摘要", ncli.ErrUsage)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func (f *changeOptions) validateOptions(cmd *cobra.Command) error {
+	groups := []struct {
+		allowed bool
+		flags   string
+	}{
+		{f.planRequested, "rollback-from switch save ticket requester reason window tz ttl"},
+		{f.planRequested && f.rollbackFrom == "", "snapshot intent subnet-bits baseline region prune wave-size no-canary"},
+		{f.applyID != "", "confirm authz lease-ttl ack-risk emergency emergency-reason require-ticket"},
+		{f.applyID != "" || f.verifyID != "" || f.rollbackFrom != "", "port known-hosts host-key-policy login-timeout command-timeout env-file"},
+	}
+	for _, group := range groups {
+		if group.allowed {
+			continue
+		}
+		for name := range strings.FieldsSeq(group.flags) {
+			if cmd.Flags().Changed(name) {
+				return fmt.Errorf("%w: --%s 不适用于所选变更操作", ncli.ErrUsage, name)
+			}
+		}
+	}
+	if f.gate.emergency != (strings.TrimSpace(f.gate.reason) != "") {
+		return fmt.Errorf("%w: --emergency 与非空 --emergency-reason 需同时使用", ncli.ErrUsage)
+	}
+	return nil
+}
+
+func writeChange(cmd *cobra.Command, action string, result any) error {
+	return ncli.WriteResult(cmd.OutOrStdout(), "fabric.change."+action+".v1", result, nil)
+}

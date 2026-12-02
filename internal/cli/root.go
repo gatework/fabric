@@ -140,7 +140,7 @@ func newRoot(e env) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.Example = "  fabric status --environment lab --offline\n  fabric cache import ./vxlan --environment lab\n  fabric change show EXECUTION_ID --format markdown"
+	root.Example = "  fabric status --environment lab --offline\n  fabric cache import ./vxlan --environment lab\n  fabric change --show EXECUTION_ID --format markdown"
 	root.Version = ncli.Version()
 	root.PersistentFlags().String("environment", "", "设备清单与缓存所属环境")
 	root.SetVersionTemplate("fabric {{.Version}}\n")
@@ -167,8 +167,6 @@ func newRoot(e env) *cobra.Command {
 	return root
 }
 
-// Retired spellings must diagnose the migration even when the old flags
-// or local settings cannot be parsed.
 // Fabric operations select targets with flags unless they declare positional arguments.
 func setDefaultArgs(cmd *cobra.Command) {
 	if cmd.Runnable() && cmd.Args == nil {

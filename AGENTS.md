@@ -20,7 +20,7 @@ Not in production: no compatibility promise (GEN-1). fabric replaces go-vxlan ([
 - Unknown evidence never authorizes a change: rules whose dimensions are incomplete are skipped, and planning refuses a switch whose configuration was not observed completely.
 - The intent manages only what it declares. Objects the intent does not mention are reported, never removed, unless the operator asks for pruning.
 - A plan is accepted only if simulating its operations on the observed configuration yields the desired state, and only if the rendered commands parse back to the same objects.
-- Only `change apply` executes a reviewed digest. It refuses a switch whose configuration fingerprint differs from the plan's, takes an NX-OS checkpoint before writing, never retries or rolls back automatically, and stops every later wave after the first failed or uncertain switch.
+- Only `change --apply` executes a reviewed digest. It refuses a switch whose configuration fingerprint differs from the plan's, takes an NX-OS checkpoint before writing, never retries or rolls back automatically, and stops every later wave after the first failed or uncertain switch.
 - A vPC pair is never changed in the same wave; spines change one at a time, last.
 
 ## Data

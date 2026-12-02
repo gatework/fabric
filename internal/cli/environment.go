@@ -158,6 +158,17 @@ func nxosTargets(inv *device.Inventory, sel device.Selector) []device.Device {
 }
 
 func resolveSnapshots(ctx context.Context, cmd *cobra.Command, env nboot.Env, configured string) error {
+	if cmd.Name() == "change" {
+		planning, _ := cmd.Flags().GetBool("plan")
+		if !planning || cmd.Flags().Changed("rollback-from") {
+			return nil
+		}
+		for _, key := range []string{"snapshot", "intent"} {
+			if value, _ := cmd.Flags().GetString(key); value == "" {
+				return fmt.Errorf("%w: --plan 需要 --%s 或对应设置", ncli.ErrUsage, key)
+			}
+		}
+	}
 	name, _ := cmd.Flags().GetString("environment")
 	for _, key := range []string{"snapshot", "previous", "from"} {
 		f := cmd.Flags().Lookup(key)

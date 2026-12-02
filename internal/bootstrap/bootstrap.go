@@ -181,10 +181,10 @@ func EnvironmentReader(ctx context.Context, layout nbootstrap.Env, profile nboot
 	return func(ctx context.Context, d ndevice.Device) (workflow.Observation, error) {
 		q := &netconnector.Query{Dialer: open, CacheDir: profile.CacheDir, ConfigTTL: profile.ConfigTTL}
 		obs, err := workflow.ReadObservation(ctx, d, dims, raw, q, policy)
-		if err == nil && len(extra) != 0 && mode == cache.ModeLive {
+		if len(extra) != 0 && mode == cache.ModeLive && q.CanContinue(ctx, err) {
 			raw, readErr := q.CollectRaw(ctx, extra)
 			obs.Capture.Outputs = append(obs.Capture.Outputs, raw.Outputs...)
-			err = readErr
+			err = errors.Join(err, readErr)
 		}
 		closeErr := q.Close(ctx)
 		if closeErr != nil {

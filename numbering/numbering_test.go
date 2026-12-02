@@ -69,3 +69,34 @@ func FuzzSubnet(f *testing.F) {
 		}
 	})
 }
+
+func TestLargeSubnetsAndAddressBoundaries(t *testing.T) {
+	t.Parallel()
+	p, err := numbering.NewAddresses(netip.MustParsePrefix("::/0"), []netip.Addr{netip.MustParseAddr("::2")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := p.Subnet(1)
+	if err != nil || got != netip.MustParsePrefix("8000::/1") {
+		t.Fatalf("aligned half of IPv6: %v, %v", got, err)
+	}
+	if a, err := p.Host(); err != nil || a.String() != "::1" {
+		t.Fatalf("first host: %s, %v", a, err)
+	}
+	if sub, err := p.Subnet(128); err != nil || sub.String() != "::/128" {
+		t.Fatalf("network address remains usable as a subnet: %v, %v", sub, err)
+	}
+	p, err = numbering.NewAddresses(netip.MustParsePrefix("255.255.255.254/31"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, err := p.Host(); err != nil || a.String() != "255.255.255.255" {
+		t.Fatalf("last host: %s, %v", a, err)
+	}
+	if _, err := p.Host(); !errors.Is(err, numbering.ErrExhausted) {
+		t.Fatalf("expected exhausted hosts: %v", err)
+	}
+	if _, err := p.Subnet(31); !errors.Is(err, numbering.ErrExhausted) {
+		t.Fatalf("overlapping subnet: %v", err)
+	}
+}

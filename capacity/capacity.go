@@ -3,6 +3,7 @@ package capacity
 import (
 	"math"
 	"net/netip"
+	"strings"
 
 	"github.com/gatework/netops/set"
 
@@ -10,7 +11,7 @@ import (
 	"github.com/gatework/fabric/device"
 )
 
-// Usage is used out of total; Total zero means unbounded or unknown.
+// Usage is used out of total. A negative Used or a zero Total denotes unknown utilization.
 type Usage struct {
 	Name  string `json:"name"`
 	Used  int    `json:"used"`
@@ -19,7 +20,7 @@ type Usage struct {
 
 // Percent returns the utilization, or -1 when Total is unknown.
 func (u Usage) Percent() float64 {
-	if u.Total <= 0 {
+	if u.Total <= 0 || u.Used < 0 {
 		return -1
 	}
 	return math.Round(1000*float64(u.Used)/float64(u.Total)) / 10
@@ -46,11 +47,11 @@ type Switch struct {
 	MACs         Usage  `json:"macs"`
 	NVEPeers     Usage  `json:"nve_peers"`
 	PortChannels Usage  `json:"port_channels"`
-	// PortsUp and PortsReserved split the used Ethernet ports: up, or
-	// down but described, routed or bundled. Reserved ports are the
-	// first to reclaim when the switch runs out.
+	// Ethernet ports are classified by observed carrier, reservations and positive idle evidence.
 	PortsUp       int `json:"ports_up"`
 	PortsReserved int `json:"ports_reserved"`
+	PortsIdle     int `json:"ports_idle"`
+	PortsUnknown  int `json:"ports_unknown"`
 }
 
 // All returns the switch's measures.
@@ -81,28 +82,37 @@ func scale(sw *device.Switch, lim Limits) Switch {
 	s := Switch{Name: sw.Name}
 	cfg := sw.Config
 	s.VLANs = Usage{Name: "VLAN", Used: len(cfg.VLANs), Total: lim.VLANs}
-	eth, used, pcs := 0, 0, 0
+	eth, pcs := 0, 0
+	ports := sw.State.PortIndex()
+	interfacesKnown := sw.Has(device.DimInterfaces)
+	macsKnown := sw.Has(device.DimMACs)
 	for name, i := range cfg.Interfaces {
 		switch i.Kind {
 		case device.KindEthernet:
+			if strings.Contains(name, ".") {
+				continue
+			}
 			eth++
-			// A port is taken when it is up, described, bundled or routed:
-			// the same test as assigning a free port.
-			st, _ := sw.State.Port(name)
+			st, observed := ports.Port(name)
 			switch {
-			case st.Up:
-				used++
+			case interfacesKnown && observed && st.Up:
 				s.PortsUp++
-			case i.Description != "" || len(i.Addresses) > 0 || i.ChannelGroup != 0:
-				used++
+			case i.Reserved() || st.PortChannel != 0 || ports.Member(name) || ports.HasNeighbor(name) || ports.LearnedOn(name) > 0:
 				s.PortsReserved++
+			case interfacesKnown && observed && st.Disconnected() && macsKnown:
+				s.PortsIdle++
+			default:
+				s.PortsUnknown++
 			}
 		case device.KindPortChannel:
 			pcs++
 		case device.KindOther, device.KindSVI, device.KindLoopback, device.KindNVE, device.KindMgmt:
 		}
 	}
-	s.Ports = Usage{Name: "以太网端口", Used: used, Total: eth}
+	s.Ports = Usage{Name: "以太网端口", Used: s.PortsUp + s.PortsReserved, Total: eth}
+	if s.PortsUnknown > 0 {
+		s.Ports.Used = -1
+	}
 	s.PortChannels = Usage{Name: "port-channel", Used: pcs, Total: lim.PortChannels}
 	s.MACs = Usage{Name: "MAC 表", Total: lim.MACs, Used: -1}
 	if sw.Has(device.DimMACs) {

@@ -24,6 +24,10 @@ func Map[T, R any](ctx context.Context, workers int, items []T, fn func(context.
 	for range workers {
 		wg.Go(func() {
 			for i := range next {
+				if err := ctx.Err(); err != nil {
+					errs[i] = err
+					continue
+				}
 				out[i], errs[i] = fn(ctx, items[i])
 			}
 		})

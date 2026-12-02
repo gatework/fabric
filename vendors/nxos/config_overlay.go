@@ -65,6 +65,10 @@ func (p *configParser) vlan(n *node) {
 func readVLAN(v *device.VLAN, n *node) {
 	for _, c := range n.children {
 		switch {
+		case c.text == "no name":
+			v.Name = ""
+		case c.text == "no vn-segment":
+			v.VNI = 0
 		case c.has("name"):
 			v.Name = c.rest(1)
 		case c.has("vn-segment"):
@@ -90,6 +94,14 @@ func (p *configParser) vrf(n *node) {
 			if vni, err := fabric.ParseVNI(c.arg(1)); err == nil {
 				v.VNI = vni
 			}
+		case c.has("no", "vni") && c.arg(2) == v.VNI.String():
+			v.VNI = 0
+		case c.has("no", "rd") && c.arg(2) == v.RD:
+			v.RD = ""
+		case c.has("no", "ip", "route"):
+			if r, ok := parseStaticRoute(c.fields[3:]); ok {
+				v.Routes = without(v.Routes, r)
+			}
 		case c.has("rd"):
 			v.RD = c.arg(1)
 		case c.has("ip", "route"):
@@ -99,6 +111,8 @@ func (p *configParser) vrf(n *node) {
 		case c.has("address-family", "ipv4", "unicast"):
 			for _, af := range c.children {
 				switch {
+				case af.has("no", "route-target"):
+					v.RouteTargets = without(v.RouteTargets, af.rest(2))
 				case af.has("route-target"):
 					v.RouteTargets = append(v.RouteTargets, af.rest(1))
 				case af.has("export", "vrf"):
@@ -142,6 +156,10 @@ func parseStaticRoute(f []string) (device.StaticRoute, bool) {
 
 func (p *configParser) nve(n *node, name string) {
 	nve := p.cfg.NVE
+	if nve != nil && nve.Name != name {
+		p.unparsed(n)
+		return
+	}
 	if nve == nil {
 		nve = &device.NVE{Name: name, Members: map[fabric.VNI]device.NVEMember{}}
 		p.cfg.NVE = nve
@@ -166,6 +184,16 @@ func (p *configParser) nve(n *node, name string) {
 			nve.GlobalIngressBGP = true
 		case c.has("global", "mcast-group"):
 			nve.GlobalMcastGroup = c.arg(2)
+		case c.text == "no host-reachability protocol bgp":
+			nve.HostReachabilityBGP = false
+		case c.text == "no advertise virtual-rmac":
+			nve.AdvertiseVirtualRMAC = false
+		case c.text == "no source-interface":
+			nve.SourceInterface = ""
+		case c.has("no", "member", "vni"):
+			if id, err := fabric.ParseVNI(c.arg(3)); err == nil {
+				delete(nve.Members, id)
+			}
 		case c.has("member", "vni"):
 			p.nveMember(nve, c)
 		}
@@ -177,12 +205,19 @@ func (p *configParser) nveMember(nve *device.NVE, c *node) {
 	if err != nil {
 		return
 	}
-	m := device.NVEMember{AssociateVRF: contains(c.fields, "associate-vrf")}
+	m := nve.Members[vni]
+	m.AssociateVRF = contains(c.fields, "associate-vrf")
 	if g := after(c.fields, "mcast-group"); g != "" {
 		m.McastGroup = g
 	}
 	for _, o := range c.children {
 		switch {
+		case o.text == "no suppress-arp":
+			m.SuppressARP = false
+		case o.text == "no ingress-replication protocol bgp":
+			m.IngressBGP = false
+		case o.has("no", "mcast-group") && o.arg(2) == m.McastGroup:
+			m.McastGroup = ""
 		case o.has("suppress-arp"):
 			m.SuppressARP = true
 		case o.has("ingress-replication", "protocol", "bgp"):
@@ -196,6 +231,12 @@ func (p *configParser) nveMember(nve *device.NVE, c *node) {
 
 func (p *configParser) evpn(n *node) {
 	for _, c := range n.children {
+		if c.has("no", "vni") {
+			if id, err := fabric.ParseVNI(c.arg(2)); err == nil {
+				delete(p.cfg.EVPN, id)
+			}
+			continue
+		}
 		if !c.has("vni") {
 			continue
 		}
@@ -203,9 +244,13 @@ func (p *configParser) evpn(n *node) {
 		if err != nil {
 			continue
 		}
-		e := device.EVPNVNI{}
+		e := p.cfg.EVPN[vni]
 		for _, o := range c.children {
 			switch {
+			case o.has("no", "rd") && e.RD == o.arg(2):
+				e.RD = ""
+			case o.has("no", "route-target"):
+				e.RouteTargets = without(e.RouteTargets, o.rest(2))
 			case o.has("rd"):
 				e.RD = o.arg(1)
 			case o.has("route-target"):
@@ -223,6 +268,10 @@ func (p *configParser) vpc(n *node) {
 	}
 	for _, c := range n.children {
 		switch {
+		case c.text == "no peer-keepalive":
+			d.KeepaliveDest, d.KeepaliveSource, d.KeepaliveVRF = "", "", ""
+		case c.text == "no virtual peer-link":
+			d.VirtualPeerLink, d.VirtualPeerLinkSource, d.VirtualPeerLinkDSCP = "", "", 0
 		case c.has("role", "priority"):
 			d.RolePriority = atoi(c.arg(2))
 		case c.has("peer-keepalive"):
@@ -244,8 +293,8 @@ func (p *configParser) vpc(n *node) {
 
 func (p *configParser) vpcOption(d *device.VPCDomain, c *node) {
 	for _, o := range device.VPCOptions() {
-		if c.text == string(o) {
-			d.SetOption(o, true)
+		if c.text == string(o) || c.text == "no "+string(o) {
+			d.SetOption(o, !c.has("no"))
 			return
 		}
 	}
