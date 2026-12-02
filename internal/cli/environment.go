@@ -140,7 +140,7 @@ func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Enviro
 		return fmt.Errorf("所选环境没有匹配的 NX-OS 设备")
 	}
 	// Strict live returns this attempt's original receipts, including failed commands.
-	read := bootstrap.EnvironmentReader(cmd.Context(), env, p, inv, cache.ModeLive, nil)
+	read := bootstrap.EnvironmentReader(cmd.Context(), env, p, inv, cache.ModeLive, nil, nxos.RawCaptures()...)
 	return collectBatch(cmd, e, targets, output, workers, func(ctx context.Context, d device.Device) (capture.Capture, error) {
 		o, err := read(ctx, d)
 		return o.Capture, err

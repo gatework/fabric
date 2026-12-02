@@ -173,7 +173,7 @@ func (s SSH) Collector(c Credentials) (workflow.Collector, error) {
 
 // EnvironmentReader binds a query's scoped snapshot store and TTLs. Each
 // device opens at most one session, only if NetOps schedules an online read.
-func EnvironmentReader(ctx context.Context, layout nbootstrap.Env, profile nbootstrap.Environment, inv *ndevice.Inventory, mode cache.Mode, dims []evidence.Dimension) func(context.Context, ndevice.Device) (workflow.Observation, error) {
+func EnvironmentReader(ctx context.Context, layout nbootstrap.Env, profile nbootstrap.Environment, inv *ndevice.Inventory, mode cache.Mode, dims []evidence.Dimension, extra ...string) func(context.Context, ndevice.Device) (workflow.Observation, error) {
 	raw := snapshot.NewFleet(profile.CacheDir, inv)
 	open := sync.OnceValues(func() (*connector.Dialer, error) { return ncboot.FromEnvironment(ctx, layout, profile) })
 	policy := cache.Policy{Mode: mode, DefaultTTL: profile.RuntimeTTL,
@@ -181,6 +181,11 @@ func EnvironmentReader(ctx context.Context, layout nbootstrap.Env, profile nboot
 	return func(ctx context.Context, d ndevice.Device) (workflow.Observation, error) {
 		q := &netconnector.Query{Dialer: open, CacheDir: profile.CacheDir, ConfigTTL: profile.ConfigTTL}
 		obs, err := workflow.ReadObservation(ctx, d, dims, raw, q, policy)
+		if err == nil && len(extra) != 0 && mode == cache.ModeLive {
+			raw, readErr := q.CollectRaw(ctx, extra)
+			obs.Capture.Outputs = append(obs.Capture.Outputs, raw.Outputs...)
+			err = readErr
+		}
 		closeErr := q.Close(ctx)
 		if closeErr != nil {
 			for _, r := range []*cache.Receipt{obs.Freshness.Receipt, obs.Freshness.Attempt} {

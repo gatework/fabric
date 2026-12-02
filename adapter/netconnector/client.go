@@ -69,7 +69,9 @@ func (c *Client) CollectCapture(ctx context.Context) (capture.Capture, error) {
 				return err
 			}
 		}
-		return nil
+		raw, err := s.Collect(ctx, nxos.RawCaptures())
+		out.Outputs = append(out.Outputs, raw.Outputs...)
+		return err
 	})
 	return out, err
 }

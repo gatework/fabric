@@ -53,6 +53,11 @@ func EffectiveProbes(cfg *device.Config, dims []evidence.Dimension) []Probe {
 	})
 }
 
+// RawCaptures lists supplementary VRF observations kept for offline review.
+func RawCaptures() []string {
+	return []string{"show bgp ipv4 unicast summary vrf all", "show ip route summary vrf all"}
+}
+
 // Profile resolves NX-OS commands for dimensions. It satisfies
 // assess.VerifyCommands.
 type Profile struct{}

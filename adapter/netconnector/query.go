@@ -49,6 +49,15 @@ func (q *Query) Open(ctx context.Context, d device.Device, run func(context.Cont
 	return run(ctx, querySession{q.session, q.CacheDir, q.ConfigTTL}), nil
 }
 
+// CollectRaw reads supplementary commands on the same live session.
+// Rejected commands keep their individual receipts in the capture.
+func (q *Query) CollectRaw(ctx context.Context, commands []string) (capture.Capture, error) {
+	if q.session == nil {
+		return capture.Capture{}, failure.New(failure.CodeClosed, "fabric: collection session unavailable")
+	}
+	return q.session.Collect(ctx, commands)
+}
+
 // Close releases the session if this query needed a device read.
 func (q *Query) Close(ctx context.Context) error {
 	if q.session == nil {
