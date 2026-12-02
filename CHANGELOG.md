@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.15.0（2026-12-02）
+
+- 恢复 `port assign --dry-run`。普通端口、聚合与 vPC 分配均可先预览，意图文件和计划目录保持只读。顶层 `assign` 仍默认预览，显式 `--save` 保存本地接线方案。
+- 服务器接线和其他变更均通过 `change apply ID --confirm ID` 执行。以前传给 `deploy apply --plan PATH` 的目录拆为计划 ID 和 `--plans DIR`，确认摘要仍须与已审方案一致。
+
 ## v0.14.0（2026-12-02）
 
 - `fabric template` 从 NX-OS 配置备份提取普通接口、port-channel 和 vPC 样式，生成可填写的 YAML 或 Excel 服务器接线表。
