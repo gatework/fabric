@@ -170,7 +170,7 @@ func TestQueryRetainsSelectedAnswerAndFailedAttempt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			old := capture.Output{Command: macs, RecordedAt: time.Now().UTC().Add(-48 * time.Hour)}
+			old := capture.Output{Command: macs, Raw: "VLAN MAC Address Type age Secure NTFY Ports\n", RecordedAt: time.Now().UTC().Add(-48 * time.Hour)}
 			if err := raw.Save(t.Context(), capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{old}}); err != nil {
 				t.Fatal(err)
 			}

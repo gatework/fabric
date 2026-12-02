@@ -20,6 +20,7 @@ import (
 	"github.com/gatework/fabric/governance"
 	"github.com/gatework/fabric/internal/parallel"
 	"github.com/gatework/fabric/plan"
+	"github.com/gatework/fabric/provision"
 	"github.com/gatework/fabric/rollout"
 	"github.com/gatework/fabric/vendors/nxos"
 )
@@ -69,6 +70,8 @@ type Item struct {
 	// Summary counts operations by "action kind".
 	Summary map[string]int `json:"summary"`
 	Impact  plan.Impact    `json:"impact"`
+	// AccessTargets are the live prerequisites of a saved server attachment.
+	AccessTargets []plan.AccessTarget `json:"access_targets,omitempty"`
 }
 
 // Refusal is a switch that could not be planned.
@@ -95,7 +98,8 @@ type Bundle struct {
 	Change        governance.Record `json:"change"`
 	Risk          governance.Risk   `json:"risk"`
 	// Unchanged counts switches already in the desired state.
-	Unchanged int `json:"unchanged"`
+	Unchanged int                    `json:"unchanged"`
+	Wiring    []provision.AccessLink `json:"wiring,omitempty"`
 }
 
 // Item returns the plan of a switch.
@@ -112,6 +116,10 @@ func (b *Bundle) Item(name string) (*Item, bool) {
 // schedules them into waves. Switches whose evidence is incomplete, whose
 // plan does not converge or whose result would be unsafe are refused.
 func Plan(req PlanRequest) (*Bundle, error) {
+	return planFleet(context.Background(), req)
+}
+
+func planFleet(ctx context.Context, req PlanRequest) (*Bundle, error) {
 	if req.Fleet.Intent == nil {
 		return nil, ErrNoIntent
 	}
@@ -138,9 +146,12 @@ func Plan(req PlanRequest) (*Bundle, error) {
 		}
 	}
 	// Switches plan independently; results keep fleet order.
-	items, errs := parallel.Map(context.Background(), 0, chosen, func(_ context.Context, sw *device.Switch) (*Item, error) {
-		return planSwitch(req, sw)
+	items, errs := parallel.Map(ctx, 0, chosen, func(ctx context.Context, sw *device.Switch) (*Item, error) {
+		return planSwitch(ctx, req, sw)
 	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	for i, sw := range chosen {
 		it, err := items[i], errs[i]
 		switch {
@@ -151,6 +162,9 @@ func Plan(req PlanRequest) (*Bundle, error) {
 		default:
 			b.Items = append(b.Items, it)
 		}
+	}
+	if err := checkAssignmentPeers(req.Fleet, b, chosen); err != nil {
+		return nil, err
 	}
 	countEndpoints(req.Fleet, b.Items)
 	members := make([]rollout.Member, 0, len(b.Items))
@@ -188,13 +202,16 @@ func selected(req PlanRequest, sw *device.Switch) bool {
 }
 
 // planSwitch returns errUnchanged when the switch needs no change.
-func planSwitch(req PlanRequest, sw *device.Switch) (*Item, error) {
+func planSwitch(ctx context.Context, req PlanRequest, sw *device.Switch) (*Item, error) {
 	if !sw.Configured() {
 		return nil, fmt.Errorf("configuration evidence is %s", sw.Coverage.Status(device.DimConfig))
 	}
 	r, s, ok := req.Fleet.Intent.Locate(sw.Name)
 	if !ok {
 		return nil, fmt.Errorf("switch is not in the intent")
+	}
+	if err := plan.CheckAccessVLANs(r, s, sw.Config); err != nil {
+		return nil, err
 	}
 	d := plan.Compile(r, s)
 	d.Reset = append(d.Reset, req.Reset[s.Name]...)
@@ -214,7 +231,24 @@ func planSwitch(req PlanRequest, sw *device.Switch) (*Item, error) {
 	if err := plan.Safe(sw.Config, ops); err != nil {
 		return nil, err
 	}
-	return newItem(r, s, sw, ops, req.Now)
+	targets, err := plan.AccessTargets(r, s, sw.Config, ops)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range targets {
+		if err := provision.CheckAccessPort(sw, t.Port, t.ExpectedMAC, t.ExpectedNeighbor); err != nil {
+			return nil, err
+		}
+	}
+	if err := verifyAccessChanges(ctx, sw.Config, d, targets, ops); err != nil {
+		return nil, err
+	}
+	it, err := newItem(r, s, sw, ops, req.Now)
+	if err != nil {
+		return nil, err
+	}
+	it.AccessTargets = targets
+	return it, nil
 }
 
 // operations plans the full desired state, or only the change from

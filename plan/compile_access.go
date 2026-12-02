@@ -1,6 +1,9 @@
 package plan
 
 import (
+	"fmt"
+	"slices"
+
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
 )
@@ -29,11 +32,7 @@ func compileAccess(d *Desired, r *fabric.Region, sw *fabric.Switch) {
 		if a.Kind != fabric.AttachPort && !onSwitch {
 			continue
 		}
-		spec := r.Spec(a)
-		base := PortIntent{
-			Mode: spec.Mode, VLANs: spec.Networks, MTU: spec.MTU,
-			STPPortType: stpType(spec), Description: spec.Description,
-		}
+		base, mode := accessPortIntent(r, a)
 		if a.Kind == fabric.AttachPort {
 			name, kind := device.CanonicalInterface(a.Interface)
 			port := base
@@ -44,7 +43,9 @@ func compileAccess(d *Desired, r *fabric.Region, sw *fabric.Switch) {
 			d.Ports[name] = port
 			continue
 		}
-		d.Features["lacp"] = true
+		if mode == "active" || mode == "passive" {
+			d.Features["lacp"] = true
+		}
 		bundle := base
 		if a.Kind == fabric.AttachVPC {
 			bundle.VPC = a.PortChannel
@@ -54,8 +55,61 @@ func compileAccess(d *Desired, r *fabric.Region, sw *fabric.Switch) {
 			name, _ := device.CanonicalInterface(m)
 			member := base
 			member.Admin = device.AdminUp
-			member.ChannelGroup, member.ChannelMode = a.PortChannel, "active"
+			member.ChannelGroup, member.ChannelMode = a.PortChannel, mode
+			if a.Access != nil {
+				member.STPPortType = a.Access.MemberSTP
+				member.Description = a.Access.MemberDescriptions[sw.Name][m]
+			}
 			d.Ports[name] = member
 		}
 	}
+}
+
+func accessPortIntent(r *fabric.Region, a *fabric.Attachment) (PortIntent, string) {
+	spec := r.Spec(a)
+	base := PortIntent{
+		Mode: spec.Mode, VLANs: spec.Networks, MTU: spec.MTU,
+		STPPortType: stpType(spec), Description: spec.Description,
+	}
+	mode := "active"
+	if p := a.Access; p != nil {
+		base.Exact, base.AllVLANs, base.Native = true, p.AllVLANs, p.NativeVLAN
+		base.STPPortType = p.STP
+		if p.ChannelMode != "" {
+			mode = p.ChannelMode
+		}
+		if mode == "static" {
+			mode = ""
+		}
+	}
+	return base, mode
+}
+
+// CheckAccessVLANs verifies the existing-VLAN prerequisite of server wiring
+// assignments against a switch's observed configuration.
+func CheckAccessVLANs(r *fabric.Region, sw *fabric.Switch, cfg *device.Config) error {
+	for _, a := range r.Attachments {
+		if a.Access == nil || !slices.Contains(a.Switches(), sw.Name) {
+			continue
+		}
+		check := func(id fabric.VLAN) error {
+			if cfg != nil {
+				if v, ok := cfg.VLANs[id]; ok && !v.Unavailable() {
+					return nil
+				}
+			}
+			return fmt.Errorf("%w: %s requires available VLAN %s", ErrPrerequisite, sw.Name, id)
+		}
+		for _, id := range a.Networks {
+			if err := check(id); err != nil {
+				return err
+			}
+		}
+		if id := a.Access.NativeVLAN; id != 0 {
+			if err := check(id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

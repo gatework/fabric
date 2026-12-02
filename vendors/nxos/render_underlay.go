@@ -279,6 +279,9 @@ func renderSavedInterface(s *script, i device.Interface) {
 		case i.TrunkAllowed != nil:
 			s.add(1, "switchport trunk allowed vlan %s", allowedText(i.TrunkAllowed))
 		}
+		if i.NativeVLAN != 0 {
+			s.add(1, "switchport trunk native vlan %s", i.NativeVLAN)
+		}
 	} else if i.Kind == device.KindEthernet {
 		s.add(1, "no switchport")
 	}

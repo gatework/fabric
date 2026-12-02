@@ -161,7 +161,7 @@ func verifySwitch(ctx context.Context, root string, b *Bundle, it *Item, r Switc
 	if rec.Observed.Valid() && cfg.Fingerprint != string(rec.Observed) {
 		return fmt.Errorf("configuration changed since recorded readback")
 	}
-	after, err := health(ctx, sw, cfg)
+	after, err := health(ctx, sw, cfg, it, b)
 	if err != nil {
 		return err
 	}

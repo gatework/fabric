@@ -38,14 +38,11 @@ func ParseConfig(ctx context.Context, text string) (*device.Config, error) {
 	for _, n := range buildTree(content) {
 		p.top(n)
 	}
-	p.finish()
 	return cfg, nil
 }
 
 type configParser struct {
 	cfg *device.Config
-	// vlanList holds VLANs declared only by "vlan 1,10-20".
-	vlanList []string
 }
 
 func (p *configParser) unparsed(n *node) {
@@ -104,20 +101,6 @@ func (p *configParser) top(n *node) {
 	default:
 		if !p.management(n) {
 			p.unparsed(n)
-		}
-	}
-}
-
-func (p *configParser) finish() {
-	for _, list := range p.vlanList {
-		ids, err := parseVLANList(list)
-		if err != nil {
-			continue
-		}
-		for _, v := range ids {
-			if _, ok := p.cfg.VLANs[v]; !ok {
-				p.cfg.VLANs[v] = device.VLAN{}
-			}
 		}
 	}
 }

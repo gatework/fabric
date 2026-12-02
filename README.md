@@ -84,6 +84,40 @@ fabric change apply ROLLBACK_PLAN_ID --confirm ROLLBACK_PLAN_ID
 
 意图示例见 [testdata/intent.yaml](testdata/intent.yaml)，整体设计见 [docs/design.md](docs/design.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
 
+## 服务器端口快速分配
+
+`assign` 默认从运行快照预览布线和每台设备的配置差异。单口默认 access，聚合成员写成「交换机:物理口」。同一台交换机的成员组成 port-channel，跨两台交换机的成员须属于已登记的 vPC 对。
+
+```sh
+fabric assign --switch LEAF01 --port Eth1/10 --vlans 100
+fabric assign --switch LEAF01 --port auto --vlans 100 --server app01 --link mgmt
+fabric assign --member LEAF01:Eth1/10,LEAF01:Eth1/11 --mode trunk --vlans 100,200
+fabric assign --member LEAF01:Eth1/10,LEAF02:Eth1/10 --mode trunk --vlans 100,200
+```
+
+从已有配置取样时用 `template --list` 查看样式编号、样本数及限制。可重复指定参考物理口、聚合口或样式编号，每个选择在模板中生成一组待填接线。默认读取设置中的 `backup_snapshot`，未配置时使用 `snapshot`，显式 `--snapshot` 优先。
+
+```sh
+fabric template --list
+fabric template --reference LEAF01:Po20 --reference LEAF01:Po30 --reference OOB01:Eth1/5 -o servers.xlsx
+fabric template --style STYLE -o servers.yaml
+fabric assign --file servers.xlsx
+fabric assign --file servers.xlsx --save --json
+fabric change apply <计划ID> --confirm <计划ID>
+```
+
+例如，一台服务器可用三组接线覆盖四个平面。Excel 的“接入”表填写服务器、组名、平面、VLAN 和端口策略；“成员”表将组关联到网卡、交换机和端口。YAML 使用同一个模型。
+
+| 接线组 | 平面填写示例 | 接入方式 | 成员 |
+|---|---|---|---|
+| shared | 业务=100;管理=200 | vPC trunk，允许 100、200 | 两台 leaf 各一根 |
+| storage | 存储 | vPC access，VLAN 300 | 两台 leaf 各一根 |
+| bmc | 带外 | access，VLAN 400 | `oob` 角色的交换机一根 |
+
+每个目标交换机须已具备申请的 VLAN。端口可按布线单指定，或填 `auto` 根据完整接口和 MAC 证据推荐。已有连接须填写预期 MAC 或邻居并匹配当前证据。样板中的全 VLAN trunk 需要显式确认，未能表达的设置在模板中逐项列出。CLI 的 `--file` 与直接描述接线的参数互斥。
+
+`--save` 在整批通过配置模拟与命令回验后更新本地意图及其 `.bak`，将布线、逐设备脚本和波次固化到计划。脚本可从 JSON 的 `.result.plan_path` 和 `.result.plan_id` 读取下发参数。也可用 `fabric deploy apply --plan <计划目录> --confirm <计划ID>` 执行同一计划。写入前重新核对配置指纹和实际端口占用，部署结果记录在所选环境的执行回执中。
+
 ## 退出码
 
 `0` 成功；`1` 证据不完整（部分规则未运行或采集失败）；`2` 错误；`3` 存在发现或意图草稿未通过校验；`4` 变更执行结论待复核；`130` 中断。

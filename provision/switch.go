@@ -48,17 +48,26 @@ func (q AddSwitch) Apply(in *fabric.Intent, obs *Observation) (Result, error) {
 		return Result{}, err
 	}
 	res := Result{Region: r.Name}
-	if r.Underlay == nil {
-		return res, fmt.Errorf("%w: %s", ErrUnderlay, r.Name)
-	}
 	if _, _, taken := in.Locate(q.Name); taken || q.Name == "" {
 		return res, fmt.Errorf("%w: switch name %q is empty or taken", ErrConflict, q.Name)
 	}
 	if !q.Role.Valid() || !q.Mgmt.IsValid() {
 		return res, fmt.Errorf("%w: role and management address are required", ErrConflict)
 	}
-	used := underlayAddresses(r, obs)
 	sw := &fabric.Switch{Name: q.Name, Mgmt: fabric.AddrOf(q.Mgmt), Role: q.Role, Model: q.Model}
+	if sw.Role == fabric.RoleOOB {
+		if q.RouterID.IsValid() || q.VTEP.IsValid() || len(q.Uplinks)+len(q.PeerLinkPorts) > 0 || q.VPCPeer != "" || q.PeerLink == fabric.PeerLinkPhysical {
+			return res, fmt.Errorf("%w: an independent OOB switch accepts management inventory only", ErrConflict)
+		}
+		r.Switches = append(r.Switches, sw)
+		res.change("switches["+q.Name+"]", "新增带外交换机 %s，管理地址 %s", q.Name, q.Mgmt)
+		res.affect(q.Name)
+		return res, nil
+	}
+	if r.Underlay == nil {
+		return res, fmt.Errorf("%w: %s", ErrUnderlay, r.Name)
+	}
+	used := underlayAddresses(r, obs)
 	if sw.RouterID, err = host(r.Underlay.Pools.RouterID, q.RouterID, &used, "router-id", &res); err != nil {
 		return res, err
 	}
@@ -142,7 +151,7 @@ func (q AddSwitch) uplinks(r *fabric.Region, obs *Observation, used []netip.Addr
 		if !ok {
 			return fmt.Errorf("%w: uplink peer %s", ErrNotFound, u.Remote)
 		}
-		if remote.Role.VTEP() == q.Role.VTEP() {
+		if remote.Role == fabric.RoleOOB || remote.Role.VTEP() == q.Role.VTEP() {
 			return fmt.Errorf("%w: %s links to %s of the same tier", ErrConflict, q.Name, u.Remote)
 		}
 		local, _ := device.CanonicalInterface(u.Local)

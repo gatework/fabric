@@ -82,6 +82,26 @@ type Attachment struct {
 	Networks []VLAN   `yaml:"networks,omitempty" json:"networks,omitempty"`
 	MTU      int      `yaml:"mtu,omitempty" json:"mtu,omitempty"`
 	Edge     bool     `yaml:"edge,omitempty" json:"edge,omitempty"`
+	// Access records an explicit server wiring assignment on existing VLANs.
+	Access *AccessPolicy `yaml:"access,omitempty" json:"access,omitempty"`
+}
+
+// AccessPolicy describes the logical connection separately from its physical
+// members. VLANs referenced by this attachment must already exist on every
+// participating switch. A finite trunk list is authoritative.
+type AccessPolicy struct {
+	Server             string                       `yaml:"server,omitempty" json:"server,omitempty"`
+	Link               string                       `yaml:"link,omitempty" json:"link,omitempty"`
+	Plane              string                       `yaml:"plane,omitempty" json:"plane,omitempty"`
+	NICs               map[string]map[string]string `yaml:"nics,omitempty" json:"nics,omitempty"`
+	NativeVLAN         VLAN                         `yaml:"native_vlan,omitempty" json:"native_vlan,omitempty"`
+	AllVLANs           bool                         `yaml:"all_vlans,omitempty" json:"all_vlans,omitempty"`
+	STP                string                       `yaml:"stp,omitempty" json:"stp,omitempty"`
+	MemberSTP          string                       `yaml:"member_stp,omitempty" json:"member_stp,omitempty"`
+	ChannelMode        string                       `yaml:"channel_mode,omitempty" json:"channel_mode,omitempty"`
+	MemberDescriptions map[string]map[string]string `yaml:"member_descriptions,omitempty" json:"member_descriptions,omitempty"`
+	ExpectedMACs       map[string]map[string]string `yaml:"expected_macs,omitempty" json:"expected_macs,omitempty"`
+	ExpectedNeighbors  map[string]map[string]string `yaml:"expected_neighbors,omitempty" json:"expected_neighbors,omitempty"`
 }
 
 // PortSpec is the effective configuration of an attachment.

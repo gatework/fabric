@@ -48,7 +48,7 @@ func Schedule(members []Member, s Strategy) []Wave {
 	var leaves, borders, spines []Member
 	for _, m := range sorted {
 		switch m.Role {
-		case fabric.RoleLeaf:
+		case fabric.RoleLeaf, fabric.RoleOOB:
 			leaves = append(leaves, m)
 		case fabric.RoleBorder:
 			borders = append(borders, m)
@@ -142,6 +142,8 @@ func Validate(waves []Wave) error {
 
 // Health is the operational summary a gate compares.
 type Health struct {
+	Links       []string `json:"links,omitempty"`
+	Bundled     []string `json:"bundled,omitempty"`
 	NVEPeers    []string `json:"nve_peers"`
 	BGPSessions []string `json:"bgp_sessions"`
 	OSPF        []string `json:"ospf"`
@@ -152,6 +154,20 @@ type Health struct {
 // HealthOf summarizes a switch's operational state.
 func HealthOf(st device.State) Health {
 	h := Health{}
+	for _, p := range st.Interfaces {
+		if p.Up {
+			h.Links = append(h.Links, p.Name)
+		}
+	}
+	for _, p := range st.PortChannels {
+		for _, m := range p.Members {
+			if m.Bundled {
+				h.Bundled = append(h.Bundled, p.Name+"/"+m.Port)
+			}
+		}
+	}
+	slices.Sort(h.Links)
+	slices.Sort(h.Bundled)
 	for _, p := range st.NVEPeers {
 		if p.Up {
 			h.NVEPeers = append(h.NVEPeers, p.Peer)
@@ -183,7 +199,7 @@ func Gate(before, after Health) []string {
 	for _, l := range []struct {
 		what string
 		b, a []string
-	}{{"nve peer", before.NVEPeers, after.NVEPeers}, {"evpn session", before.BGPSessions, after.BGPSessions}, {"ospf neighbor", before.OSPF, after.OSPF}} {
+	}{{"link", before.Links, after.Links}, {"bundle member", before.Bundled, after.Bundled}, {"nve peer", before.NVEPeers, after.NVEPeers}, {"evpn session", before.BGPSessions, after.BGPSessions}, {"ospf neighbor", before.OSPF, after.OSPF}} {
 		for _, x := range l.b {
 			if !slices.Contains(l.a, x) {
 				out = append(out, l.what+" "+x+" lost")

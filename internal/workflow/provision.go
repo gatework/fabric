@@ -1,16 +1,22 @@
 package workflow
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/store/disk"
+
 	"github.com/gatework/fabric"
+	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/governance"
 	"github.com/gatework/fabric/provision"
-	"github.com/gatework/netops/evidence"
 )
 
 // ProvisionRequest applies one operator request to the intent.
@@ -39,6 +45,10 @@ type Provisioned struct {
 // Provision applies the request and, given a fleet, plans exactly the
 // switches it affects, including the targeted removals it asks for.
 func Provision(req ProvisionRequest) (*Provisioned, error) {
+	return provisionRequest(context.Background(), req)
+}
+
+func provisionRequest(ctx context.Context, req ProvisionRequest) (*Provisioned, error) {
 	var obs *provision.Observation
 	if req.Fleet != nil {
 		obs = provision.NewObservation(req.Fleet.Switches)
@@ -51,7 +61,12 @@ func Provision(req ProvisionRequest) (*Provisioned, error) {
 	if req.Fleet == nil {
 		return out, nil
 	}
-	fleet := &Fleet{Intent: in, Switches: req.Fleet.Switches}
+	// Re-identification sorts the local inventory and may update identities.
+	fleet := &Fleet{Intent: in, Switches: make([]*device.Switch, 0, len(req.Fleet.Switches))}
+	for _, sw := range req.Fleet.Switches {
+		copySwitch := *sw
+		fleet.Switches = append(fleet.Switches, &copySwitch)
+	}
 	fleet.identify(0)
 	var observed []string
 	for _, name := range res.Affected {
@@ -64,35 +79,90 @@ func Provision(req ProvisionRequest) (*Provisioned, error) {
 	if len(observed) == 0 {
 		return out, nil
 	}
-	out.Bundle, err = Plan(PlanRequest{
+	out.Bundle, err = planFleet(ctx, PlanRequest{
 		Fleet: fleet, Snapshot: req.Snapshot, Switches: observed, Reset: res.Reset, Networks: res.RemovedNetworks,
 		Removed: res.RemovedNeighbors, Now: req.Now, Before: req.Intent, Change: req.Change,
 	})
 	return out, err
 }
 
-// WriteIntent replaces the intent file, keeping the previous version as
-// path + ".bak".
-func WriteIntent(path string, in *fabric.Intent) error {
+// SaveProvision compares the original intent bytes under an exclusive lock,
+// backs them up and replaces the intent. A non-nil bundle stays unavailable
+// to deployment until its intent has been committed and directory-synced.
+func SaveProvision(ctx context.Context, intentPath, plans string, original []byte, in *fabric.Intent, b *Bundle) (path string, err error) {
+	intentPath, err = filepath.EvalSymlinks(intentPath)
+	if err != nil {
+		return "", fmt.Errorf("workflow: resolve intent: %w", err)
+	}
+	lock, err := disk.Lock(ctx, intentPath+".lock", 5*time.Second)
+	if err != nil {
+		return "", fmt.Errorf("workflow: lock intent: %w", err)
+	}
+	defer func() { err = errors.Join(err, lock.Close()) }()
+	current, _, err := disk.ReadFile(ctx, intentPath, 16<<20)
+	if err != nil {
+		return "", fmt.Errorf("workflow: read intent: %w", err)
+	}
+	if !bytes.Equal(current, original) {
+		return "", errors.New("workflow: intent changed during planning, preview again")
+	}
 	body, err := fabric.EncodeIntent(in)
 	if err != nil {
-		return err
+		return "", err
 	}
-	path = filepath.Clean(path)
-	if old, err := os.ReadFile(path); err == nil {
-		//nolint:gosec // G703: the operator names the intent file to update.
-		if err := os.WriteFile(path+".bak", old, 0o600); err != nil {
-			return fmt.Errorf("workflow: backup intent: %w", err)
+	committed := false
+	if b != nil && len(b.Items) > 0 {
+		if !evidence.Digest(b.ID).Valid() || b.Intent != evidence.DigestOf(body) {
+			return "", ErrTampered
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("workflow: %w", err)
+		parent, openErr := store.Open(plans)
+		if openErr != nil {
+			return "", fmt.Errorf("workflow: open plan directory: %w", openErr)
+		}
+		root := filepath.Join(parent.Root(), b.ID)
+		if err := os.Mkdir(root, 0o700); err != nil {
+			return "", fmt.Errorf("workflow: reserve plan directory: %w", err)
+		}
+		defer func() {
+			if !committed {
+				// This call exclusively reserved the new plan directory.
+				err = errors.Join(err, os.RemoveAll(root))
+			}
+		}()
+		if err := disk.SyncDir(parent.Root()); err != nil {
+			return "", fmt.Errorf("workflow: sync plan directory: %w", err)
+		}
+		st, openErr := store.OpenExisting(root)
+		if openErr != nil {
+			return "", fmt.Errorf("workflow: open staged plan: %w", openErr)
+		}
+		if err := writeBundleManifest(ctx, st, b, pendingManifest); err != nil {
+			return "", err
+		}
+		path = root
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, body, 0o600); err != nil {
-		return fmt.Errorf("workflow: %w", err)
+	if _, err := disk.WriteFile(ctx, intentPath+".bak", current); err != nil {
+		return "", fmt.Errorf("workflow: backup intent: %w", err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("workflow: %w", err)
+	receipt, err := disk.WriteFile(ctx, intentPath, body)
+	committed = receipt.Committed
+	if err != nil {
+		return path, fmt.Errorf("workflow: persist intent (committed=%t, staged plan %q): %w", committed, path, err)
+	}
+	if path == "" {
+		return "", nil
+	}
+	return path, publishProvision(path)
+}
+
+const pendingManifest = ".pending-manifest.json"
+
+func publishProvision(dir string) error {
+	if err := os.Rename(filepath.Join(dir, pendingManifest), filepath.Join(dir, manifestName)); err != nil {
+		return fmt.Errorf("workflow: intent committed, publish the staged manifest %s: %w", filepath.Join(dir, pendingManifest), err)
+	}
+	if err := disk.SyncDir(dir); err != nil {
+		return fmt.Errorf("workflow: intent committed and plan visible, plan directory sync failed for %s: %w", dir, err)
 	}
 	return nil
 }

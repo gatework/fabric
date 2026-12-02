@@ -68,6 +68,9 @@ type Removal struct {
 // fields are unmanaged.
 type PortIntent struct {
 	Mode         fabric.PortMode
+	Exact        bool
+	AllVLANs     bool
+	Native       fabric.VLAN
 	VLANs        []fabric.VLAN
 	Admin        device.AdminState
 	Description  string
@@ -259,6 +262,11 @@ func mergePort(have Port, want PortIntent) Port {
 		out.VPC = want.VPC
 	}
 	out.PeerLink = out.PeerLink || want.PeerLink
+	if want.Exact {
+		out.Description, out.MTU, out.STPPortType = want.Description, want.MTU, want.STPPortType
+	} else {
+		out.Native = have.Native
+	}
 	return out
 }
 
@@ -276,12 +284,17 @@ func mergeVLANs(have Port, want PortIntent) Port {
 		}
 		return out
 	}
-	out := Port{Mode: fabric.PortTrunk}
+	out := Port{Mode: fabric.PortTrunk, Native: have.Native}
 	need := set.New[uint16]()
 	for _, v := range want.VLANs {
 		need.Add(uint16(v), uint16(v))
 	}
 	switch {
+	case want.Exact:
+		out.Native = want.Native
+		if !want.AllVLANs {
+			out.Allowed = need
+		}
 	case have.Mode != fabric.PortTrunk:
 		out.Allowed = need
 	case have.Allowed == nil:
