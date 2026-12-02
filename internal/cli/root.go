@@ -151,7 +151,7 @@ func newRoot(e env) *cobra.Command {
 	root.AddCommand(settings.Command(nbootstrap.Env{App: "fabric", Environ: e.environ, Home: e.home}, settings.WithSnapshotIDs(settings.Schema[bootstrap.Config], "snapshot", "backup_snapshot")))
 	root.AddCommand(
 		newParse(e), newCollect(e), newCache(e, cachecmd.Command), newCache(e, cachecmd.Snapshots), newCheck(e), newBackup(e), newBaseline(e),
-		newAdopt(e), newChange(e), newDeploy(e),
+		newAdopt(e), newChange(e),
 		newNetwork(e), newTenant(e), newSwitch(e), newPort(e), newAssign(e), newTemplate(e),
 		newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e),
 	)
@@ -159,7 +159,7 @@ func newRoot(e env) *cobra.Command {
 		ncli.Section{ID: "topology", Title: "拓扑与终端定位：", Commands: []string{"topology", "locate", "path"}},
 		ncli.Section{ID: "assurance", Title: "健康与变更影响：", Commands: []string{"status", "check", "diff", "impact", "capacity", "backup"}},
 		ncli.Section{ID: "intent", Title: "意图与资源管理：", Commands: []string{"adopt", "baseline", "network", "tenant", "switch", "port", "assign", "template"}},
-		ncli.Section{ID: "changes", Title: "变更与执行复盘：", Commands: []string{"change", "deploy"}},
+		ncli.Section{ID: "changes", Title: "变更与执行复盘：", Commands: []string{"change"}},
 		ncli.Section{ID: "evidence", Title: "采集与快照：", Commands: []string{"collect", "cache", "snapshot", "parse"}},
 		ncli.Section{ID: "settings", Title: "工具设置：", Commands: []string{"settings"}},
 	)

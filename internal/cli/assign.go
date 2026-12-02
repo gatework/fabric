@@ -34,10 +34,10 @@ func newAssign(e env) *cobra.Command {
 			"  fabric assign --file servers.xlsx --save",
 		RunE: func(cmd *cobra.Command, _ []string) error { return f.runAssign(cmd, e) },
 	}
-	f.bind(c)
+	f.bindInputs(c)
 	c.Flags().Lookup("intent").Usage = "意图文件；--save 时更新并保留 .bak"
 	c.Flags().StringVar(&f.file, "file", "", "已填写的 YAML 或 Excel 文件")
-	c.Flags().BoolVar(&f.save, "save", false, "保存本地意图和计划；设备下发使用 deploy apply")
+	c.Flags().BoolVar(&f.save, "save", false, "保存本地意图和计划；设备下发使用 change apply")
 	c.Flags().StringVar(&f.sw, "switch", "", "普通物理口的交换机")
 	c.Flags().StringVar(&f.port, "port", "", "物理接口名，auto 表示推荐空闲口")
 	c.Flags().StringSliceVar(&f.members, "member", nil, "聚合成员 交换机:端口，可重复或用逗号分隔，端口可填 auto")
@@ -176,7 +176,7 @@ func printAssignment(w io.Writer, result assignmentReport, b *workflow.Bundle, c
 	if result.PlanPath != "" {
 		fmt.Fprintf(&s, "意图已保存，计划 %s\n", result.PlanPath)
 		if len(b.Items) > 0 {
-			fmt.Fprintf(&s, "fabric deploy apply --plan %s --confirm %s", quotePath(result.PlanPath), result.PlanID)
+			fmt.Fprintf(&s, "fabric change apply %s --confirm %s", result.PlanID, result.PlanID)
 			if customRoot {
 				fmt.Fprintf(&s, " --plans %s", quotePath(filepath.Dir(result.PlanPath)))
 			}

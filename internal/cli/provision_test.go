@@ -71,6 +71,15 @@ func TestDryRunWritesNothing(t *testing.T) {
 func TestPortAssignAndRelease(t *testing.T) {
 	t.Parallel()
 	intent, snap := intentCopy(t), snapshotDir(t)
+	before, err := os.ReadFile(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview := runOK(t, "port", "assign", "--dry-run", "--intent", intent, "<capture>", snap, "--switch", "DC1-LEF01", "--port", "Ethernet1/2", "--vlans", "100")
+	after, err := os.ReadFile(intent)
+	if err != nil || !bytes.Equal(before, after) || !strings.Contains(preview, "预览") {
+		t.Fatalf("port preview changed intent or returned no preview: %v %s", err, preview)
+	}
 	out := runOK(t, "port", "assign", "--intent", intent, "<capture>", snap, "-o", t.TempDir(),
 		"--vpc", "DC1-LEF01", "--member", "DC1-LEF01:Eth1/2", "--member", "DC1-LEF02:Eth1/2",
 		"--vlans", "100,300", "--mode", "trunk", "--description", "APP-07")

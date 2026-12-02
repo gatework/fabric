@@ -34,12 +34,14 @@ type changeFlags struct {
 }
 
 func (f *changeFlags) bind(c *cobra.Command) {
+	f.bindInputs(c)
+	c.Flags().BoolVar(&f.dryRun, "dry-run", false, "只显示变更，不写意图与计划")
+}
+
+func (f *changeFlags) bindInputs(c *cobra.Command) {
 	c.Flags().StringVar(&f.intent, "intent", "", "意图文件（就地更新，旧版本保存为 .bak）")
 	c.Flags().StringVar(&f.snapshot, "snapshot", "", "固定快照 ID：校验现网冲突，并为受影响的交换机生成计划")
 	c.Flags().StringVarP(&f.output, "output", "o", "plans", "计划根目录")
-	if c.Name() != "assign" {
-		c.Flags().BoolVar(&f.dryRun, "dry-run", false, "只显示变更，不写意图与计划")
-	}
 	_ = c.MarkFlagRequired("intent")
 	f.record.bind(c)
 }

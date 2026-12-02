@@ -27,43 +27,11 @@ import (
 func newChange(e env) *cobra.Command {
 	var plans, ledger string
 	parent := &cobra.Command{Use: "change", Short: "规划、审阅、执行及复核设备变更"}
-	changeDirectories(parent, &plans, &ledger)
+	parent.PersistentFlags().StringVar(&plans, "plans", "plans", "已审计划根目录")
+	parent.PersistentFlags().StringVar(&ledger, "journal", "executions", "执行记录根目录")
 	plan := newPlan(e, &plans)
 	plan.AddCommand(newRollbackPlan(e, &plans, &ledger))
 	parent.AddCommand(plan, newChangeShow(e, &plans, &ledger), newChangeApply(e, &plans, &ledger), newChangeVerify(e, &plans, &ledger))
-	return parent
-}
-
-// changeDirectories selects the same review and execution stores for both apply spellings.
-func changeDirectories(parent *cobra.Command, plans, ledger *string) {
-	parent.PersistentFlags().StringVar(plans, "plans", "plans", "已审计划根目录")
-	parent.PersistentFlags().StringVar(ledger, "journal", "executions", "执行记录根目录")
-}
-
-func newDeploy(e env) *cobra.Command {
-	var plans, ledger, path string
-	parent := &cobra.Command{Use: "deploy", Short: "按已保存的计划目录下发配置"}
-	changeDirectories(parent, &plans, &ledger)
-	apply := newChangeApply(e, &plans, &ledger)
-	apply.Use, apply.Args = "apply", cobra.NoArgs
-	apply.Flags().StringVar(&path, "plan", "", "所选环境计划根目录下的已审计划目录")
-	_ = apply.MarkFlagRequired("plan")
-	run := apply.RunE
-	apply.RunE = func(cmd *cobra.Command, _ []string) error {
-		abs, err := filepath.Abs(path)
-		if err != nil {
-			return err
-		}
-		root, err := filepath.Abs(plans)
-		if err != nil {
-			return err
-		}
-		if filepath.Dir(abs) != root {
-			return fmt.Errorf("%w: --plan 须位于所选环境的计划根目录 %s，显式计划根目录使用 --plans", ncli.ErrUsage, root)
-		}
-		return run(cmd, []string{filepath.Base(abs)})
-	}
-	parent.AddCommand(apply)
 	return parent
 }
 

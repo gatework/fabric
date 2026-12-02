@@ -35,7 +35,6 @@ func TestApplyDefaults(t *testing.T) {
 		{"backup", "snapshot", "/backups"},
 		{"template", "snapshot", "/backups"},
 		{"assign", "output", "/plans"},
-		{"deploy", "plans", "/plans"},
 		{"change", "plans", "/plans"},
 		{"change", "journal", "/journal"},
 		{"collect", "output", "/snaps"},

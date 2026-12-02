@@ -79,7 +79,6 @@ func (c Config) Defaults() (shared map[string]string, byCommand map[string]map[s
 		"fabric backup":   {"snapshot": c.BackupSnapshot},
 		"fabric template": {"snapshot": cmp.Or(c.BackupSnapshot, c.Snapshot)},
 		"fabric assign":   {"output": c.Plans},
-		"fabric deploy":   {"journal": c.Journal, "plans": c.Plans},
 
 		"fabric collect": {"output": c.Snapshots},
 		"fabric change":  {"journal": c.Journal, "plans": c.Plans},

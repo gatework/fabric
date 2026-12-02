@@ -116,7 +116,7 @@ fabric change apply <计划ID> --confirm <计划ID>
 
 每个目标交换机须已具备申请的 VLAN。端口可按布线单指定，或填 `auto` 根据完整接口和 MAC 证据推荐。已有连接须填写预期 MAC 或邻居并匹配当前证据。样板中的全 VLAN trunk 需要显式确认，未能表达的设置在模板中逐项列出。CLI 的 `--file` 与直接描述接线的参数互斥。
 
-`--save` 在整批通过配置模拟与命令回验后更新本地意图及其 `.bak`，将布线、逐设备脚本和波次固化到计划。脚本可从 JSON 的 `.result.plan_path` 和 `.result.plan_id` 读取下发参数。也可用 `fabric deploy apply --plan <计划目录> --confirm <计划ID>` 执行同一计划。写入前重新核对配置指纹和实际端口占用，部署结果记录在所选环境的执行回执中。
+`--save` 在整批通过配置模拟与命令回验后更新本地意图及其 `.bak`，将布线、逐设备脚本和波次固化到计划。脚本可从 JSON 的 `.result.plan_path` 和 `.result.plan_id` 读取下发参数。下发使用 `fabric change apply <计划ID> --confirm <计划ID>`，自定义计划根目录加 `--plans DIR`。写入前重新核对配置指纹和实际端口占用，部署结果记录在所选环境的执行回执中。
 
 ## 退出码
 
