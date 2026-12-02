@@ -69,24 +69,10 @@ func (f *collectFlags) run(cmd *cobra.Command, e env, intent string) (collectedB
 	if err != nil {
 		return b, err
 	}
-	var targets []ndevice.Device
-	var dial func(netip.Addr) workflow.Collector
-	var in *fabric.Intent
-	if profile == nil || cmd.Name() != "collect" {
-		in, err = bootstrap.ReadIntent(intent)
-		if err != nil {
-			return b, err
-		}
-	}
 	if profile != nil {
 		b.Environment = profile.Name
-		if cmd.Flags().Changed("intent") && cmd.Name() == "collect" {
-			return b, errors.New("环境采集使用设备清单，请用 --select 选择设备")
-		}
-		targets, dial, err = environmentTargets(cmd, layout, *profile, in)
-	} else {
-		targets, err = collectTargets(in, cmd)
 	}
+	targets, dial, err := resolveCollectionTargets(cmd, layout, profile, intent)
 	if err != nil {
 		return b, err
 	}
@@ -146,6 +132,25 @@ func publishCollection(ctx context.Context, b collectedBatch, st *store.Collecti
 		}
 	}
 	return b, nil
+}
+
+// resolveCollectionTargets separates inventory membership from intent used to identify switches in a query.
+func resolveCollectionTargets(cmd *cobra.Command, layout nboot.Env, profile *nboot.Environment, intentPath string) ([]ndevice.Device, func(netip.Addr) workflow.Collector, error) {
+	if profile != nil && cmd.Name() == "collect" {
+		if cmd.Flags().Changed("intent") {
+			return nil, nil, errors.New("环境采集使用设备清单，请用 --select 选择设备")
+		}
+		return environmentTargets(cmd, layout, *profile, nil)
+	}
+	in, err := bootstrap.ReadIntent(intentPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if profile != nil {
+		return environmentTargets(cmd, layout, *profile, in)
+	}
+	targets, err := collectTargets(in, cmd)
+	return targets, nil, err
 }
 
 func collectTargets(in *fabric.Intent, cmd *cobra.Command) ([]ndevice.Device, error) {
