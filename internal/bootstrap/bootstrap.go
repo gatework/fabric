@@ -254,17 +254,62 @@ func Leases(environ map[string]string, home string) (*lease.Manager, error) {
 	return lease.NewManager(st, nil), nil
 }
 
-// EnvironmentReadback binds every reviewed target to this environment before
-// constructing its read-only connection. The verifier checks the original
-// execution records, configuration fingerprint and hostname on each target.
-func EnvironmentReadback(ctx context.Context, layout nbootstrap.Env, profile nbootstrap.Environment, inv *ndevice.Inventory, b *workflow.Bundle) (workflow.Dialer, error) {
-	devices := make(map[netip.Addr]ndevice.Device, len(b.Items))
-	for _, item := range b.Items {
-		target := item.Plan.Target()
-		d, ok := inv.ByAddr(target.Mgmt)
-		if !ok || d.Platform != nxos.Platform || item.Mgmt != d.Mgmt.String() {
-			return nil, fmt.Errorf("复核设备 %s 不属于当前环境的 NX-OS 清单", item.Mgmt)
+// ReviewedDevices binds both delivery and peer-read identities against the
+// inventory recorded in the plan's fixed snapshot and the current environment.
+func ReviewedDevices(ctx context.Context, profile nbootstrap.Environment, inv *ndevice.Inventory, b *workflow.Bundle) ([]ndevice.Device, error) {
+	recorded := map[netip.Addr]string{}
+	if b.Snapshot != "" {
+		set, err := snapshot.OpenSet(ctx, profile.CacheDir, string(b.Snapshot))
+		if err != nil {
+			return nil, err
 		}
+		if set.Manifest.Environment != profile.Name {
+			return nil, errors.New("fabric: plan snapshot belongs to another environment")
+		}
+		for _, m := range set.Manifest.Members {
+			recorded[m.Device.Mgmt] = m.Device.ID
+		}
+	}
+	var planned []ndevice.Device
+	for _, item := range b.Items {
+		planned = append(planned, item.Plan.Target())
+		if item.Peer != nil {
+			planned = append(planned, item.Peer.Device)
+		}
+	}
+	for i, target := range planned {
+		d, ok := inv.ByAddr(target.Mgmt)
+		if !ok || d.Platform != nxos.Platform {
+			return nil, errors.New("fabric: target outside environment")
+		}
+		if b.Snapshot != "" {
+			if recorded[d.Mgmt] != d.ID {
+				return nil, errors.New("fabric: snapshot target inventory identity changed")
+			}
+		} else if !nativeFabricIdentity(target, d) {
+			return nil, errors.New("fabric: native target inventory identity changed")
+		}
+		planned[i] = d
+	}
+	return planned, nil
+}
+
+// Older Fabric envelopes use the management address as ID and bind the switch
+// name independently. A target with an inventory ID must retain it.
+func nativeFabricIdentity(target, current ndevice.Device) bool {
+	if target.ID != target.Mgmt.String() {
+		return target.ID == current.ID
+	}
+	if target.Name != "" && current.Name != "" {
+		return target.Name == current.Name
+	}
+	return target.ID == current.ID || target.Name != "" && target.Name == current.ID
+}
+
+// EnvironmentChangeDialer dials only inventory members validated for this plan.
+func EnvironmentChangeDialer(ctx context.Context, layout nbootstrap.Env, profile nbootstrap.Environment, ds []ndevice.Device) (workflow.Dialer, error) {
+	devices := make(map[netip.Addr]ndevice.Device, len(ds))
+	for _, d := range ds {
 		devices[d.Mgmt] = d
 	}
 	dial, err := ncboot.FromEnvironment(ctx, layout, profile)

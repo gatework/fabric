@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/operator"
+
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/apply"
@@ -36,6 +38,17 @@ func (f *changeOptions) show(cmd *cobra.Command, e env) error {
 		b, err := reviewed(cmd.Context(), f.plans, f.showID)
 		if err != nil {
 			return err
+		}
+		if operator.ReviewingChange(cmd.Context()) {
+			perm, err := permissionForPlan(cmd.Context(), f.plans, f.ledger, b)
+			if err != nil {
+				return err
+			}
+			ds, err := e.reviewedDevices(cmd.Context(), b)
+			if err != nil {
+				return err
+			}
+			return operator.ReviewChange(cmd.Context(), b.ID, ds, string(perm), reviewBundle(b))
 		}
 		if f.repairIndex {
 			if err := e.indexSavedPlan(cmd, b.ID, f.plans); err != nil {
@@ -102,17 +115,16 @@ func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	creds, err := e.credentials(ctx)
-	if err != nil {
-		return err
-	}
-	dial, err := f.ssh.Dialer(creds)
+	dial, err := f.changeDialer(ctx, e, b)
 	if err != nil {
 		return err
 	}
 	guard, err := newGuard(e, f.authzPath)
 	if err != nil {
 		return err
+	}
+	if actor := operator.ManagedActor(ctx); actor != "" {
+		guard.actor = actor
 	}
 	perm, err := permissionForPlan(ctx, f.plans, f.ledger, b)
 	if err != nil {
@@ -183,7 +195,7 @@ func (f *changeOptions) verify(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	dial, err := f.readbackDialer(ctx, e, b)
+	dial, err := f.changeDialer(ctx, e, b)
 	if err != nil {
 		return err
 	}
@@ -287,7 +299,7 @@ func (f *changeOptions) planRollback(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	dial, err := f.readbackDialer(ctx, e, b)
+	dial, err := f.changeDialer(ctx, e, b)
 	if err != nil {
 		return err
 	}

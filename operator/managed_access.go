@@ -1,0 +1,17 @@
+package operator
+
+import native "github.com/gatework/netops/operator"
+
+// managedAccess records the reviewed side effects and supported resource bounds.
+func managedAccess(ops []native.Operation) []native.Operation {
+	return native.DeclareAccess(ops, []native.AccessGroup{
+		{Effect: "collect", Permission: "collect", Scope: "environment", Names: "cache.import collect"},
+		{Effect: "operator_cli", Permission: "operator_cli", Scope: "environment", Names: "change.apply settings.import"},
+		{Effect: "plan", Permission: "plan", Scope: "environment", Names: "change.plan"},
+		{Effect: "plan", Permission: "plan+save", Scope: "environment", Names: "adopt baseline.derive switch.day0 template assign.save network.add.save network.remove.save port.assign.save port.release.save switch.add.save switch.remove.save tenant.add.save"},
+		{Effect: "read", Permission: "read", Scope: "environment", Names: "assign cache.status capacity check collect.preview diff impact locate network.add network.remove path port.assign port.free port.release snapshot.list status switch.add switch.remove switch.show template.list tenant.add topology"},
+		{Effect: "read", Permission: "sensitive_read", Scope: "environment", Names: "backup cache.import.preview change.show parse settings.import.preview settings.show settings.validate snapshot.show"},
+		{Effect: "verify", Permission: "verify", Scope: "receipt", Names: "change.verify"},
+		{Effect: "verify+plan", Permission: "verify+plan", Scope: "environment", Names: "change.rollback_plan"},
+	})
+}

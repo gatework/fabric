@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gatework/netops/evidence"
+
 	"github.com/gatework/fabric/operator"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
@@ -69,7 +71,7 @@ interface Ethernet1/1
 	if err := environment.Export(ctx, p, pub, false); err != nil {
 		t.Fatal(err)
 	}
-	if got = trace(pub, "original", device.Selector{}); got.Status != "partial" || !slices.Contains(got.Issues, "private_evidence_unavailable") {
+	if got = trace(pub, "original", device.Selector{}); got.Status != "partial" || !slices.Contains(got.Issues, evidence.CollectionGap{Code: "private_evidence_unavailable"}) {
 		t.Fatalf("public export: %+v", got)
 	}
 	if _, err := operator.TraceCollection(ctx, p, "unknown", "a", "b", "", "", device.Selector{}); !errors.Is(err, sql.ErrNoRows) {
