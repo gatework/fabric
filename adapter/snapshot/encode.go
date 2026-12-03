@@ -38,7 +38,7 @@ func Encode(dir string, commands []string, outputs map[string]string, prompt str
 		if err != nil {
 			return nil, fmt.Errorf("snapshot: %w", err)
 		}
-		files[base+".output"] = []byte(text)
+		files[base+".txt"] = []byte(text)
 		files[base+".json"] = meta
 	}
 	return files, nil

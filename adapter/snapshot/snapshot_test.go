@@ -35,7 +35,7 @@ func TestEncodeReadRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, ok := files["192.0.2.1/02-show-nve-peers.output"]; !ok {
+	if _, ok := files["192.0.2.1/02-show-nve-peers.txt"]; !ok {
 		t.Fatalf("numbering skips absent commands: %v", files)
 	}
 	caps, err := snapshot.ReadAll(context.Background(), root)
@@ -58,7 +58,7 @@ func TestReadRejectsDigestMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.WriteFile(filepath.Join(dir, "01-x.json"), []byte(`{"command":"x","sha256":"00"}`), 0o600)
-	_ = os.WriteFile(filepath.Join(dir, "01-x.output"), []byte("y"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "01-x.txt"), []byte("y"), 0o600)
 	if _, err := snapshot.Read(dir); err == nil {
 		t.Fatal("digest mismatch accepted")
 	}

@@ -48,6 +48,13 @@ func TestLoadConfig(t *testing.T) {
 	}
 
 	override := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "netops.yml"), []byte("environment: blue\nenvironments:\n  blue: {inventory: devices.yml}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	selected, err := bootstrap.LoadSettings(t.Context(), map[string]string{"GATEWORK_DATA_HOME": override}, home, "", "", false)
+	if err != nil || selected.Network != "blue" || selected.Plans != filepath.Join(override, "environments", "blue", "tools", "fabric", "plans") {
+		t.Fatalf("suite environment paths = %s %s, %v", selected.Network, selected.Plans, err)
+	}
 	scoped, err := bootstrap.LoadSettings(t.Context(), map[string]string{"GATEWORK_ENVIRONMENT": "lab", "GATEWORK_DATA_HOME": override}, home, "", "branch", false)
 	if err != nil || scoped.Plans != filepath.Join(override, "environments", "branch", "tools", "fabric", "plans") {
 		t.Fatalf("explicit environment plan root: %q, %v", scoped.Plans, err)

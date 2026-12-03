@@ -137,7 +137,7 @@ func TestPathReportsMissingEndpointEvidence(t *testing.T) {
 func TestDiffReportsConfigurationChanges(t *testing.T) {
 	t.Parallel()
 	before, after := snapshotDir(t), snapshotDir(t)
-	path := after + "/198.51.100.11/03-show-running-config.output"
+	path := after + "/198.51.100.11/03-show-running-config.txt"
 	body, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -166,7 +166,7 @@ func TestPinnedSelectionAndPartialRead(t *testing.T) {
 	e := testEnv(&out, &diag)
 	id := importCaptureFixture(t, &e, snapshotDir(t))
 	layout := nboot.Env{Home: e.home, Environ: e.environ}
-	bodies, err := filepath.Glob(filepath.Join(layout.EnvironmentDir("fixture"), "snapshots", id, "runtime", "198.51.100.12", "*-show-running-config.output"))
+	bodies, err := filepath.Glob(filepath.Join(layout.EnvironmentDir("fixture"), "snapshots", id, "runtime", "198.51.100.12", "*-show-running-config.txt"))
 	if err != nil || len(bodies) != 1 {
 		t.Fatalf("expected one imported config: %v %v", bodies, err)
 	}

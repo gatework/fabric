@@ -167,7 +167,7 @@ func TestEnvironmentQueryUsesSelectedDimensionsAndSource(t *testing.T) {
 		}
 		write(body[0], "damaged")
 	}
-	corrupt("*show-nve-peers.output")
+	corrupt("*show-nve-peers.txt")
 	invoke := func(args ...string) int {
 		t.Helper()
 		out.Reset()
@@ -208,7 +208,7 @@ func TestEnvironmentQueryUsesSelectedDimensionsAndSource(t *testing.T) {
 		}
 	}
 
-	corrupt("*show-interface-brief.output")
+	corrupt("*show-interface-brief.txt")
 	if code := invoke("capacity", "--environment", "lab", "--offline", "--json"); code != ExitIncomplete {
 		t.Fatalf("corrupt requested evidence: %d", code)
 	}

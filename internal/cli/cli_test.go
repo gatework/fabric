@@ -108,7 +108,7 @@ func snapshotDir(t *testing.T) string {
 			t.Fatal(err)
 		}
 		text := strings.ReplaceAll(string(cfg), "DC1-LEF01", []string{"DC1-LEF01", "DC1-LEF02"}[i])
-		_ = os.WriteFile(filepath.Join(dir, "03-show-running-config.output"), []byte(text), 0o600)
+		_ = os.WriteFile(filepath.Join(dir, "03-show-running-config.txt"), []byte(text), 0o600)
 		_ = os.WriteFile(filepath.Join(dir, "03-show-running-config.json"), []byte(`{"command":"show running-config","recorded_at":"2026-01-01T00:00:00Z"}`), 0o600)
 	}
 	return root
@@ -120,7 +120,7 @@ func snapshotWithMACs(t *testing.T) string {
 	root := snapshotDir(t)
 	for _, ip := range []string{"198.51.100.11", "198.51.100.12"} {
 		base := filepath.Join(root, ip, "04-show-mac-address-table")
-		if err := os.WriteFile(base+".output", []byte("VLAN MAC Address Type age Secure NTFY Ports\n"), 0o600); err != nil {
+		if err := os.WriteFile(base+".txt", []byte("VLAN MAC Address Type age Secure NTFY Ports\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(base+".json", []byte(`{"command":"show mac address-table","recorded_at":"2026-01-01T00:00:00Z"}`), 0o600); err != nil {

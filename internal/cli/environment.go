@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
 	"net/netip"
 	"slices"
 	"time"
+
+	"github.com/gatework/netops/store/environment"
 
 	"github.com/spf13/cobra"
 
@@ -83,6 +86,12 @@ func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOp
 		return nil, fmt.Errorf("所选环境没有匹配的 NX-OS 设备")
 	}
 	readDevice := bootstrap.EnvironmentReader(ctx, layout, *profile, inv, read.Mode(), dims)
+	if read.Mode() == cache.ModeOffline {
+		readDevice, err = storedFleetReader(ctx, layout, *profile, targets, dims, readDevice)
+		if err != nil {
+			return nil, err
+		}
+	}
 	report, err := batch.Run(ctx, targets, batch.Options[workflow.Observation]{Task: readDevice})
 	if err != nil {
 		return nil, err
@@ -156,6 +165,7 @@ func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Enviro
 	}
 	// Strict live returns this attempt's original receipts, including failed commands.
 	read := bootstrap.EnvironmentReader(cmd.Context(), env, p, inv, cache.ModeLive, nil, nxos.RawCaptures()...)
+	e.environmentName = p.Name
 	return collectBatch(cmd, e, targets, output, workers, func(ctx context.Context, d device.Device) (capture.Capture, error) {
 		o, err := read(ctx, d)
 		return o.Capture, err
@@ -210,4 +220,9 @@ func resolveSnapshots(ctx context.Context, cmd *cobra.Command, env nboot.Env, co
 		}
 	}
 	return nil
+}
+
+func (e env) indexChange(ctx context.Context, plan, attempt, state string) error {
+	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
+	return environment.IndexChange(ctx, layout.DataRoot(), cmp.Or(e.environmentName, layout.EnvironmentName(nil)), "fabric", plan, attempt, state)
 }

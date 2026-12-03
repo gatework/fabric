@@ -3,6 +3,7 @@
 #            -> rollout/check/adopt -> plan/baseline -> device -> fabric;
 #            vendors and adapters point inward.
 declared:
+  - ./operator
   - .
   - ./device
   - ./plan

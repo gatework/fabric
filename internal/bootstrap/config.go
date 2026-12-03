@@ -66,6 +66,16 @@ func LoadSettings(ctx context.Context, environ map[string]string, home, settings
 		*p = nbootstrap.ResolvePath(*p, base, home)
 	}
 	c.Network = cmp.Or(environment, environ["GATEWORK_ENVIRONMENT"], c.Network)
+	if !disabled && c.Network == "" {
+		// Keep standalone operation when no default network was configured.
+		name, source, _, err := e.SuiteProfile(ctx, "", "")
+		if err != nil {
+			return Config{}, err
+		}
+		if source != "default" {
+			c.Network = name
+		}
+	}
 	if data := e.ToolDir(c.Network); data != "" {
 		c.Snapshots = cmp.Or(c.Snapshots, filepath.Join(data, "snapshots"))
 		c.Plans = cmp.Or(c.Plans, filepath.Join(data, "plans"))

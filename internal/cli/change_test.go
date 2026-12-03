@@ -2,11 +2,14 @@ package cli
 
 import (
 	"bytes"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gatework/netops/store/environment"
 )
 
 func TestApplyRequiresExplicitFullDigest(t *testing.T) {
@@ -75,5 +78,37 @@ func TestChangeHelpListsAllModes(t *testing.T) {
 		if !strings.Contains(out, flag) {
 			t.Errorf("missing %s", flag)
 		}
+	}
+}
+
+func TestPlanIndexesSelectedEnvironment(t *testing.T) {
+	t.Parallel()
+	var out, diag bytes.Buffer
+	e := testEnv(&out, &diag)
+	data := t.TempDir()
+	e.environ = map[string]string{"GATEWORK_DATA_HOME": data}
+	ref := importCaptureFixture(t, &e, snapshotWithMACs(t))
+	delete(e.environ, "GATEWORK_ENVIRONMENT")
+	plans := t.TempDir()
+	args := []string{"change", "--environment", "fixture", "--plan", "--snapshot", ref, "--intent", "../../testdata/intent.yaml", "--plans", plans}
+	if code := run(t.Context(), args, e); code != ExitOK {
+		t.Fatalf("plan exit %d: %s", code, diag.String())
+	}
+	entries, err := os.ReadDir(plans)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("issued plans: %v %v", entries, err)
+	}
+	var module string
+	path, err := environment.Path(data, "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := environment.Read(t.Context(), path, func(db *sql.DB) error {
+		return db.QueryRowContext(t.Context(), "SELECT module FROM v1_plans WHERE plan_id=?", entries[0].Name()).Scan(&module)
+	}); err != nil || module != "fabric" {
+		t.Fatalf("owner index: %s %v", module, err)
+	}
+	if _, err := os.Stat(filepath.Join(data, "default.sqlite")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected default environment: %v", err)
 	}
 }

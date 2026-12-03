@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/store/environment"
+
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/assess"
@@ -216,6 +218,19 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 	if saveErr != nil {
 		return errors.Join(err, saveErr)
 	}
+	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
+	if root := layout.DataRoot(); root != "" {
+		collection := environment.NewCollection("fabric", started)
+		collection.Finished = time.Now().UTC()
+		name := e.environmentName
+		if name == "" {
+			name = layout.EnvironmentName(nil)
+		}
+		if saveErr := environment.PublishStream(persist, root, name, collection, fabricMembers(persist, collection.ID, st.Root(), results)); saveErr != nil {
+			return errors.Join(err, saveErr)
+		}
+		e.collectionID = collection.ID
+	}
 	return errors.Join(err, reportCollection(cmd, e, st.Root(), results))
 }
 
@@ -249,7 +264,7 @@ func reportCollection(cmd *cobra.Command, e env, path string, results []workflow
 		}
 	}
 	if machine {
-		if err := writeJSON(cmd, map[string]any{"path": path, "devices": results, "failed": failed, "receipts": collectionReceipts(results)}); err != nil {
+		if err := writeJSON(cmd, map[string]any{"collection_id": e.collectionID, "path": path, "devices": results, "failed": failed, "receipts": collectionReceipts(results)}); err != nil {
 			return err
 		}
 	} else {
@@ -605,6 +620,9 @@ func (f *changeOptions) plan(cmd *cobra.Command, e env) error {
 		return err
 	}
 	if err := workflow.WriteBundle(cmd.Context(), st, b); err != nil {
+		return err
+	}
+	if err := e.indexChange(cmd.Context(), b.ID, "", ""); err != nil {
 		return err
 	}
 	if machine {

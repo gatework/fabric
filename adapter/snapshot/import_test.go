@@ -42,7 +42,7 @@ func TestImportManifestSelectsFileAndAddress(t *testing.T) {
 	if got := captures[0].Outputs[cmd].RecordedAt; !got.Equal(at) {
 		t.Fatalf("observation time = %v, want %v", got, at)
 	}
-	saved, err := os.ReadFile(filepath.Join(path, "192.0.2.1", snapshot.FileName(1, cmd)+".output"))
+	saved, err := os.ReadFile(filepath.Join(path, "192.0.2.1", snapshot.FileName(1, cmd)+".txt"))
 	if err != nil || string(saved) != raw {
 		t.Fatalf("receipt %q, err %v", saved, err)
 	}

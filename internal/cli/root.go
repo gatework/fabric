@@ -42,12 +42,14 @@ func exit(code int, format string, args ...any) error {
 
 // env abstracts process state for tests.
 type env struct {
-	sets        map[string]*snapshot.Set // bound immutable sets for this invocation
-	stdin       io.Reader
-	stdout      io.Writer
-	stderr      io.Writer
-	lookup      func(string) (string, bool)
-	credentials func(context.Context) (bootstrap.Credentials, error)
+	environmentName string
+	collectionID    string
+	sets            map[string]*snapshot.Set // bound immutable sets for this invocation
+	stdin           io.Reader
+	stdout          io.Writer
+	stderr          io.Writer
+	lookup          func(string) (string, bool)
+	credentials     func(context.Context) (bootstrap.Credentials, error)
 	// environ and home locate fabric.yml and the data directory; empty in
 	// tests, where flags carry everything.
 	environ map[string]string
@@ -61,9 +63,11 @@ func Run(ctx context.Context, args []string) int {
 		environ: nbootstrap.Environ(os.Environ()), home: home})
 }
 
-func run(ctx context.Context, args []string, e env) int {
+func run(ctx context.Context, args []string, e env) (exitCode int) {
 	out := ncli.CheckedWriter(e.stdout)
-	e.stdout = out
+	output := term.NewCommandOutput(out)
+	defer output.Finish(&exitCode)
+	e.stdout = output
 	var path, envFile string
 	var disabled bool
 	e.credentials = func(ctx context.Context) (bootstrap.Credentials, error) {

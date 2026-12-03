@@ -46,17 +46,19 @@ func newChange(e env) *cobra.Command {
 			"  fabric change --verify EXECUTION_ID\n  fabric change --plan --rollback-from EXECUTION_ID --switch 192.0.2.1",
 		Args: f.validate,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			changeEnv := e
+			changeEnv.environmentName, _ = cmd.Flags().GetString("environment")
 			switch {
 			case f.rollbackFrom != "":
-				return f.planRollback(cmd, e)
+				return f.planRollback(cmd, changeEnv)
 			case f.planRequested:
-				return f.plan(cmd, e)
+				return f.plan(cmd, changeEnv)
 			case f.showID != "":
-				return f.show(cmd, e)
+				return f.show(cmd, changeEnv)
 			case f.applyID != "":
-				return f.apply(cmd, e)
+				return f.apply(cmd, changeEnv)
 			default:
-				return f.verify(cmd, e)
+				return f.verify(cmd, changeEnv)
 			}
 		},
 	}

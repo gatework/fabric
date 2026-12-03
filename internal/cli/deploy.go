@@ -113,6 +113,9 @@ func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
+	if err := e.indexChange(ctx, b.ID, a.ID, "started"); err != nil {
+		return err
+	}
 	if _, err = fmt.Fprintln(e.stderr, "执行 ID", a.ID); err != nil {
 		return err
 	}
@@ -129,6 +132,9 @@ func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 	defer cancel()
 	if _, err := st.WriteJSON(persist, workflow.ReportPath(a.ID), rep); err != nil {
 		return exit(term.ExitUndecided, "执行 %s 的汇总未能保存：%v", a.ID, err)
+	}
+	if err := e.indexChange(persist, b.ID, a.ID, "reported"); err != nil {
+		return err
 	}
 	return reportDeploy(cmd, e, a.ID, rep)
 }
@@ -298,6 +304,9 @@ func (f *changeOptions) planRollback(cmd *cobra.Command, e env) error {
 		return err
 	}
 	if err := workflow.WriteBundle(ctx, st, restore); err != nil {
+		return err
+	}
+	if err := e.indexChange(ctx, restore.ID, "", ""); err != nil {
 		return err
 	}
 	if jsonRequested(cmd) {
