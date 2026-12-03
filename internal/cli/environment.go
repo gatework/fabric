@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -123,12 +125,7 @@ func reportFreshness(w io.Writer, rows []cache.Freshness) {
 	}
 }
 
-func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Environment, selectors []string, output string, workers int) error {
-	exclude, _ := cmd.Flags().GetStringArray("exclude")
-	sel, err := device.ParseSelection(selectors, exclude)
-	if err != nil {
-		return err
-	}
+func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Environment, intent string, sel, hosts device.Selector, output string, workers int) error {
 	if override, _ := cmd.Flags().GetString("env-file"); override != "" {
 		p.EnvFile = override
 	}
@@ -137,6 +134,23 @@ func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Enviro
 		return err
 	}
 	targets := nxosTargets(inv, sel)
+	targets = slices.DeleteFunc(targets, func(d device.Device) bool { return !hosts.Match(d) })
+	if intent != "" {
+		members, err := collectTargets(intent, nil)
+		if err != nil {
+			return err
+		}
+		managed := make(map[netip.Addr]bool, len(members))
+		for _, member := range members {
+			managed[member.Mgmt] = true
+		}
+		targets = slices.DeleteFunc(targets, func(d device.Device) bool { return !managed[d.Mgmt] })
+	} else if registered, _ := cmd.Flags().GetBool("configured-members"); registered {
+		targets = nil
+	}
+	if dryRun, _ := cmd.Flags().GetBool("dry-run"); dryRun {
+		return previewCollection(cmd, targets)
+	}
 	if len(targets) == 0 {
 		return fmt.Errorf("所选环境没有匹配的 NX-OS 设备")
 	}

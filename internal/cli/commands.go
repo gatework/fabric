@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/batch"
 	nboot "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/change"
 	ncli "github.com/gatework/netops/cli"
 	nd "github.com/gatework/netops/device"
@@ -89,10 +91,10 @@ func sshFlags(c *cobra.Command, s *bootstrap.SSH) {
 
 func newCollect(e env) *cobra.Command {
 	var environment string
-	var selectors []string
 	var intentPath, output string
 	var hosts []string
 	var parallel int
+	var registered bool
 	var ssh bootstrap.SSH
 	c := &cobra.Command{
 		Use:   "collect",
@@ -103,23 +105,39 @@ func newCollect(e env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if profile != nil {
-				if cmd.Flags().Changed("intent") {
-					return fmt.Errorf("%w: 环境采集使用设备清单，请用 --select 选择设备", ncli.ErrUsage)
-				}
-				return collectEnvironment(cmd, e, env, *profile, append(selectors, hosts...), output, parallel)
-			}
-			if len(selectors) > 0 || cmd.Flags().Changed("exclude") {
-				return fmt.Errorf("%w: --select / --exclude 需要设备环境", ncli.ErrUsage)
-			}
-			if len(hosts) > 0 && !cmd.Flags().Changed("intent") {
-				// A configured intent names the default targets; explicit
-				// hosts replace them instead of adding to them.
-				intentPath = ""
-			}
-			targets, err := collectTargets(intentPath, hosts)
+			sel, err := ncli.DeviceSelector(cmd)
 			if err != nil {
 				return err
+			}
+			hostSel, err := nd.ParseSelection(hosts, nil)
+			if err != nil {
+				return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
+			}
+			if profile != nil {
+				return collectEnvironment(cmd, e, env, *profile, intentPath, sel, hostSel, output, parallel)
+			}
+			scoped := registered || cmd.Flags().Changed("select") || cmd.Flags().Changed("exclude")
+			explicitHosts := hosts
+			if scoped && intentPath != "" || registered {
+				// With selectors the configured intent bounds the collection.
+				explicitHosts = nil
+			} else if len(hosts) > 0 && !cmd.Flags().Changed("intent") {
+				intentPath = ""
+			}
+			dryRun, _ := cmd.Flags().GetBool("dry-run")
+			if dryRun && intentPath == "" && len(explicitHosts) == 0 {
+				return previewCollection(cmd, nil)
+			}
+			targets, err := collectTargets(intentPath, explicitHosts)
+			if err != nil {
+				return err
+			}
+			targets = slices.DeleteFunc(targets, func(d nd.Device) bool { return !sel.Match(d) || scoped && !hostSel.Match(d) })
+			if dryRun {
+				return previewCollection(cmd, targets)
+			}
+			if len(targets) == 0 {
+				return fmt.Errorf("%w: 没有匹配的交换机", ncli.ErrNoData)
 			}
 			creds, err := e.credentials(cmd.Context())
 			if err != nil {
@@ -133,13 +151,31 @@ func newCollect(e env) *cobra.Command {
 		},
 	}
 	c.Flags().StringVar(&environment, "environment", "", "设备清单与缓存所属环境")
-	c.Flags().StringArrayVar(&selectors, "select", nil, "设备选择器，可重复")
+	c.Flags().StringArray("select", nil, "设备选择器，可重复")
+	c.Flags().BoolVar(&registered, "configured-members", false, "仅采集意图中登记的 Fabric 成员")
 	c.Flags().StringVar(&intentPath, "intent", "", "意图文件（采集其中全部交换机）")
 	c.Flags().StringSliceVar(&hosts, "host", nil, "交换机管理地址，可重复")
 	c.Flags().StringVarP(&output, "output", "o", "snapshots", "快照根目录")
+	c.Flags().Bool("dry-run", false, "仅显示本次采集的目标")
+	c.Flags().Bool("quiet", false, "隐藏采集进度")
 	c.Flags().IntVarP(&parallel, "parallel", "p", 8, "并发数")
 	sshFlags(c, &ssh)
 	return c
+}
+
+func previewCollection(cmd *cobra.Command, targets []nd.Device) error {
+	if jsonRequested(cmd) {
+		if targets == nil {
+			targets = []nd.Device{}
+		}
+		return writeJSON(cmd, map[string]any{"targets": targets})
+	}
+	for _, d := range targets {
+		if _, err := fmt.Fprintln(cmd.OutOrStdout(), term.SingleLine(d.Label())); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string, workers int, fetch workflow.Collector) error {
@@ -148,18 +184,22 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 	if err != nil {
 		return err
 	}
-	progress := term.NewBatchProgress(cmd.Context(), e.stderr, e.environ["TERM"] == "dumb")
-	progress.Begin("采集快照", len(targets))
-	events := batch.Events[workflow.CollectResult]{
-		Started: func(d nd.Device) { progress.Start(d.Mgmt) },
-		Finished: func(r batch.Result[workflow.CollectResult]) {
+	var progress *term.BatchProgress
+	var events batch.Events[workflow.CollectResult]
+	if quiet, _ := cmd.Flags().GetBool("quiet"); !quiet {
+		progress = term.NewBatchProgress(cmd.Context(), e.stderr, e.environ["TERM"] == "dumb")
+		progress.Begin("采集快照", len(targets))
+		events.Started = func(d nd.Device) { progress.Start(d.Mgmt) }
+		events.Finished = func(r batch.Result[workflow.CollectResult]) {
 			progress.Finish(r.Device.Mgmt, r.State == batch.StateSucceeded)
-		},
+		}
 	}
 	results, err := workflow.Collect(cmd.Context(), targets, st.Root(), workers, events, fetch)
-	progress.Close()
-	if writeErr := progress.Err(); writeErr != nil {
-		return writeErr
+	if progress != nil {
+		progress.Close()
+		if writeErr := progress.Err(); writeErr != nil {
+			return writeErr
+		}
 	}
 	if err != nil && len(results) == 0 {
 		return err
@@ -171,8 +211,20 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 		Started  time.Time                `json:"started_at"`
 		Finished time.Time                `json:"finished_at"`
 		Devices  []workflow.CollectResult `json:"devices"`
-	}{started, time.Now().UTC(), results})
-	return errors.Join(err, saveErr, reportCollection(cmd, e, st.Root(), results))
+		Receipts []cache.Receipt          `json:"receipts"`
+	}{started, time.Now().UTC(), results, collectionReceipts(results)})
+	if saveErr != nil {
+		return errors.Join(err, saveErr)
+	}
+	return errors.Join(err, reportCollection(cmd, e, st.Root(), results))
+}
+
+func collectionReceipts(results []workflow.CollectResult) []cache.Receipt {
+	receipts := make([]cache.Receipt, 0, len(results))
+	for _, r := range results {
+		receipts = append(receipts, r.Receipt)
+	}
+	return receipts
 }
 
 func reportCollection(cmd *cobra.Command, e env, path string, results []workflow.CollectResult) error {
@@ -197,11 +249,11 @@ func reportCollection(cmd *cobra.Command, e env, path string, results []workflow
 		}
 	}
 	if machine {
-		if err := writeJSON(cmd, map[string]any{"path": path, "devices": results, "failed": failed}); err != nil {
+		if err := writeJSON(cmd, map[string]any{"path": path, "devices": results, "failed": failed, "receipts": collectionReceipts(results)}); err != nil {
 			return err
 		}
 	} else {
-		if _, err := fmt.Fprintf(e.stdout, "采集完成：%d 台成功，%d 台失败；命令 %d 条成功，%d 条被拒，快照目录 %s\n", len(results)-failed, failed, succeededCommands, rejectedCommands, path); err != nil {
+		if _, err := fmt.Fprintf(e.stdout, "采集完成：%d 台成功，%d 台失败；命令 %d 条成功，%d 条被拒\n快照目录 %s\n", len(results)-failed, failed, succeededCommands, rejectedCommands, path); err != nil {
 			return err
 		}
 	}
@@ -212,13 +264,13 @@ func reportCollection(cmd *cobra.Command, e env, path string, results []workflow
 }
 
 func collectTargets(intentPath string, hosts []string) ([]nd.Device, error) {
-	var addresses []netip.Addr
+	targets := make(map[netip.Addr]nd.Device, len(hosts))
 	for _, h := range hosts {
 		a, err := netip.ParseAddr(h)
 		if err != nil {
 			return nil, fmt.Errorf("%w: 管理地址 %q 无效", ncli.ErrUsage, h)
 		}
-		addresses = append(addresses, a)
+		targets[a] = bootstrap.Switch(a)
 	}
 	in, err := bootstrap.ReadIntent(intentPath)
 	if err != nil {
@@ -227,19 +279,16 @@ func collectTargets(intentPath string, hosts []string) ([]nd.Device, error) {
 	if in != nil {
 		for _, r := range in.Regions {
 			for _, s := range r.Switches {
-				addresses = append(addresses, s.Mgmt.Addr)
+				d := bootstrap.Switch(s.Mgmt.Addr)
+				d.Name, d.Role, d.Site, d.Model, d.Labels = s.Name, s.Role.String(), r.Name, s.Model, s.Labels
+				targets[d.Mgmt] = d
 			}
 		}
 	}
-	if len(addresses) == 0 {
+	if len(targets) == 0 {
 		return nil, fmt.Errorf("%w: 请用 --intent 或 --host 指定交换机", ncli.ErrUsage)
 	}
-	slices.SortFunc(addresses, netip.Addr.Compare)
-	var out []nd.Device
-	for _, addr := range slices.Compact(addresses) {
-		out = append(out, bootstrap.Switch(addr))
-	}
-	return out, nil
+	return slices.SortedFunc(maps.Values(targets), nd.Compare), nil
 }
 
 type fleetFlags struct {

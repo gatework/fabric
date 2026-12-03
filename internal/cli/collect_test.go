@@ -84,3 +84,17 @@ func TestCollectBatchInterrupted(t *testing.T) {
 	}
 	t.Fatalf("missing optional VRF receipt in interrupted report: %+v", report)
 }
+
+func TestCollectSnapshotDirectoryOnOwnLine(t *testing.T) {
+	t.Parallel()
+	var out, diag bytes.Buffer
+	e := testEnv(&out, &diag)
+	cmd := &cobra.Command{Use: "collect"}
+	path := t.TempDir()
+	if err := reportCollection(cmd, e, path, []workflow.CollectResult{{Succeeded: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(out.String(), "\n快照目录 "+path+"\n") {
+		t.Fatalf("snapshot directory should follow the summary on its own line: %q", out.String())
+	}
+}
