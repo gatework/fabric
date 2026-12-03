@@ -71,7 +71,7 @@ func nativeResource(t task, name string) task {
 				return errors.New("template format must be yaml or xlsx")
 			}
 		}
-		i.extra = append(i.extra, "--output="+filepath.Join(i.work, file))
+		i.extra = append(i.extra, "--output="+filepath.Join(i.files.WorkDir(), file))
 		return nil
 	}
 	t.finish = publishResource
@@ -91,10 +91,13 @@ func publishResource(i *invocation, doc map[string]any) (map[string]any, error) 
 		return doc, nil
 	}
 	name := filepath.Base(path)
-	if path != filepath.Join(i.work, name) {
+	if path != filepath.Join(i.files.WorkDir(), name) {
 		return nil, errors.New("unexpected native output path")
 	}
-	ref, err := i.publish(name)
+	ref, err := i.files.PublishNamedFile(i.ctx, name)
+	if err == nil {
+		i.refs[path] = ref
+	}
 	if err != nil {
 		return nil, err
 	}

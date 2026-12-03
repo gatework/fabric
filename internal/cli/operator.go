@@ -17,6 +17,7 @@ import (
 	nboot "github.com/gatework/netops/bootstrap"
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/settings"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/inventory"
 	"github.com/gatework/netops/store/snapshot"
 )
@@ -39,9 +40,9 @@ func RunOperatorEnvironment(ctx context.Context, network string, args []string, 
 	return run(ctx, args, env{operatorNetwork: network, stdin: strings.NewReader(""), stdout: out, stderr: errOut, lookup: os.LookupEnv, environ: nboot.Environ(os.Environ()), home: home})
 }
 
-// readbackDialer preserves standalone CLI credentials. A linked readback
+// changeDialer preserves standalone CLI credentials. A linked change
 // resolves its original plan targets against the currently bound inventory.
-func (f *changeOptions) readbackDialer(ctx context.Context, e env, b *workflow.Bundle) (workflow.Dialer, error) {
+func (f *changeOptions) changeDialer(ctx context.Context, e env, b *workflow.Bundle) (workflow.Dialer, error) {
 	if e.operatorNetwork == "" {
 		creds, err := e.credentials(ctx)
 		if err != nil {
@@ -49,19 +50,34 @@ func (f *changeOptions) readbackDialer(ctx context.Context, e env, b *workflow.B
 		}
 		return f.ssh.Dialer(creds)
 	}
+	profile, ds, err := e.changeInventory(ctx, b)
+	if err != nil {
+		return nil, err
+	}
 	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
-	p, err := layout.ReadEnvironment(ctx, e.operatorNetwork, "")
+	return bootstrap.EnvironmentChangeDialer(ctx, layout, *profile, ds)
+}
+
+func (e env) reviewedDevices(ctx context.Context, b *workflow.Bundle) ([]device.Device, error) {
+	_, ds, err := e.changeInventory(ctx, b)
+	return ds, err
+}
+
+func (e env) changeInventory(ctx context.Context, b *workflow.Bundle) (*nboot.Environment, []device.Device, error) {
+	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
+	profile, err := layout.ReadEnvironment(ctx, e.operatorNetwork, "")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if p == nil {
-		return nil, errors.New("设备复核需要当前环境的设备清单")
+	if profile == nil {
+		return nil, nil, errors.New("设备复核需要当前环境的设备清单")
 	}
-	inv, err := inventory.ReadFile(ctx, p.Inventory)
+	inv, err := inventory.ReadFile(ctx, profile.Inventory)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return bootstrap.EnvironmentReadback(ctx, layout, *p, inv, b)
+	ds, err := bootstrap.ReviewedDevices(ctx, *profile, inv, b)
+	return profile, ds, err
 }
 
 func (e env) showOperatorSettings(cmd *cobra.Command, _ []string) error {

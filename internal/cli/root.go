@@ -117,33 +117,34 @@ func run(ctx context.Context, args []string, e env) (exitCode int) {
 	root.SetIn(e.stdin)
 	root.SetOut(e.stdout)
 	root.SetErr(e.stderr)
-	_, err := ncli.Execute(ctx, root)
+	cmd, err := ncli.Execute(ctx, root)
+	ncli.ConfigureFailure(output, cmd, args, err)
 	if writeErr := out.Err(); writeErr != nil {
-		fmt.Fprintln(e.stderr, writeErr)
+		fmt.Fprintln(e.stderr, output.Diagnostic(ncli.ExitCode(writeErr), writeErr.Error()))
 		return ncli.ExitCode(writeErr)
 	}
-	return reportExit(ctx, e.stderr, err)
+	return reportExit(ctx, e.stderr, output, err)
 }
 
-func reportExit(ctx context.Context, stderr io.Writer, err error) int {
+func reportExit(ctx context.Context, stderr io.Writer, output *term.CommandOutput, err error) int {
 	if err == nil {
 		return ncli.ExitCode(nil)
 	}
 	if ctx.Err() != nil {
-		_, _ = fmt.Fprintln(stderr, "已中断")
+		_, _ = fmt.Fprintln(stderr, output.Diagnostic(ncli.ExitCode(ctx.Err()), "已中断"))
 		return ncli.ExitCode(ctx.Err())
 	}
 	if errors.Is(err, ncli.ErrNoData) {
-		_, _ = fmt.Fprintln(stderr, term.SingleLine(err.Error()))
+		_, _ = fmt.Fprintln(stderr, output.Diagnostic(ExitIncomplete, term.SingleLine(err.Error())))
 		return ExitIncomplete
 	}
 	if xe, ok := errors.AsType[*exitError](err); ok {
 		if xe.msg != "" {
-			_, _ = fmt.Fprintln(stderr, xe.msg)
+			_, _ = fmt.Fprintln(stderr, output.Diagnostic(xe.code, xe.msg))
 		}
 		return xe.code
 	}
-	_, _ = fmt.Fprintln(stderr, "错误："+err.Error())
+	_, _ = fmt.Fprintln(stderr, output.Diagnostic(ncli.ExitCode(err), "错误："+err.Error()))
 	return ncli.ExitCode(err)
 }
 

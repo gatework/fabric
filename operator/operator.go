@@ -12,6 +12,7 @@ import (
 	domain "github.com/gatework/fabric/internal/cli"
 	"github.com/gatework/netops/evidence"
 	op "github.com/gatework/netops/operator"
+	"github.com/gatework/netops/store/artifact"
 )
 
 // Operations returns operations for the environment selected by a suite client.
@@ -20,7 +21,10 @@ func Operations() []op.Operation { return catalog(scope{}) }
 // OperationsForEnvironment binds every invocation to the serving environment
 // and confines client-supplied files to its artifact directory.
 func OperationsForEnvironment(environment, artifactRoot string) []op.Operation {
-	return catalog(scope{environment: environment, artifacts: artifactRoot, bound: true})
+	items := catalog(scope{environment: environment, artifacts: artifactRoot, bound: true})
+	return op.BindManagedChange(items, "fabric", environment, func(ctx context.Context, argv []string, out, diagnostics io.Writer) int {
+		return domain.RunOperatorEnvironment(ctx, environment, argv, out, diagnostics)
+	}, "rollback")
 }
 
 type scope struct {
@@ -96,6 +100,9 @@ func catalog(s scope) []op.Operation {
 		if t, ok := definitions[ops[i].ID]; ok {
 			configure(&ops[i], s, t)
 		}
+	}
+	if s.bound {
+		return managedAccess(ops)
 	}
 	return ops
 }
@@ -185,7 +192,7 @@ func handoff(item *op.Operation, s scope, path string, fields map[string]any) {
 			}
 		}
 		value, ok := args[operand].(string)
-		if !ok || operand == "file" && !validRef(value) || operand == "reference" && !evidence.Digest(value).Valid() {
+		if !ok || operand == "file" && !artifact.ValidRef(value) || operand == "reference" && !evidence.Digest(value).Valid() {
 			return invalid(item.ID), nil
 		}
 		if raw, ok := args["replace"]; ok {
@@ -220,7 +227,7 @@ func bindInvocation(item *op.Operation, s scope, t task, required []string, fiel
 			}
 			return nil, err
 		}
-		defer c.close()
+		defer c.files.Close()
 		doc, err := invoke(context.WithValue(ctx, invocationKey{}, c), args)
 		if err != nil {
 			return nil, err

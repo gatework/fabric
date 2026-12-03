@@ -12,6 +12,7 @@ import (
 	"github.com/gatework/fabric/vendors/nxos"
 	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store/environment"
 )
 
@@ -27,22 +28,22 @@ type PathMember struct {
 
 // CollectionPath is a forwarding assessment tied to one historical environment collection.
 type CollectionPath struct {
-	SourceCandidates      endpoint.Result `json:"source_candidates"`
-	DestinationCandidates endpoint.Result `json:"destination_candidates"`
-	Members               []PathMember    `json:"members"`
-	Status                string          `json:"status"`
-	CollectionID          string          `json:"collection_id"`
-	Trace                 reach.Trace     `json:"trace"`
-	Evidence              []string        `json:"evidence"`
-	Issues                []string        `json:"issues"`
+	SourceCandidates      endpoint.Result          `json:"source_candidates"`
+	DestinationCandidates endpoint.Result          `json:"destination_candidates"`
+	Members               []PathMember             `json:"members"`
+	Status                string                   `json:"status"`
+	CollectionID          string                   `json:"collection_id"`
+	Trace                 reach.Trace              `json:"trace"`
+	Evidence              []string                 `json:"evidence"`
+	Issues                []evidence.CollectionGap `json:"issues"`
 }
 
 // TraceCollection derives both endpoints and their forwarding evidence from the pinned captures.
 func TraceCollection(ctx context.Context, dbPath, collectionID, source, destination, srcVRF, dstVRF string, selector device.Selector) (CollectionPath, error) {
-	result := CollectionPath{Status: "partial", CollectionID: collectionID, Evidence: []string{}, Issues: []string{}}
+	result := CollectionPath{Status: "partial", CollectionID: collectionID, Evidence: []string{}, Issues: []evidence.CollectionGap{}}
 	members, err := environment.CollectionMembers(ctx, dbPath, "fabric", collectionID, selector)
 	if errors.Is(err, environment.ErrReplayUnavailable) {
-		result.Issues = append(result.Issues, "private_evidence_unavailable")
+		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "private_evidence_unavailable"})
 		return result, nil
 	}
 	if err != nil {
@@ -54,13 +55,13 @@ func TraceCollection(ctx context.Context, dbPath, collectionID, source, destinat
 		result.Members = append(result.Members, member)
 		result.Evidence = append(result.Evidence, member.Evidence...)
 		if member.FirstObservedAt.IsZero() {
-			result.Issues = append(result.Issues, "path_evidence_time_unavailable:"+member.DeviceKey)
+			result.Issues = append(result.Issues, evidence.CollectionGap{Code: "path_evidence_time_unavailable", DeviceKey: member.DeviceKey})
 		}
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
 		if m.Receipt.Failure != "" || m.Capture.Empty() {
-			result.Issues = append(result.Issues, "member_incomplete:"+m.Receipt.DeviceKey())
+			result.Issues = append(result.Issues, evidence.CollectionGap{Code: "member_incomplete", DeviceKey: m.Receipt.DeviceKey()})
 		}
 		rows = append(rows, batch.Result[workflow.Observation]{Device: m.Device, Value: workflow.Observation{Capture: m.Capture}})
 	}
@@ -74,7 +75,7 @@ func TraceCollection(ctx context.Context, dbPath, collectionID, source, destinat
 		}
 	}
 	if len(fleet.Switches) == 0 {
-		result.Issues = append(result.Issues, "no_configured_switches")
+		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "no_configured_switches"})
 		return result, ctx.Err()
 	}
 	engine := workflow.PathFabric(fleet)
@@ -83,9 +84,9 @@ func TraceCollection(ctx context.Context, dbPath, collectionID, source, destinat
 	result.Trace, err = engine.TraceScoped(source, destination, srcVRF, dstVRF)
 	switch {
 	case errors.Is(err, reach.ErrAmbiguous):
-		result.Issues = append(result.Issues, "endpoint_ambiguous")
+		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "endpoint_ambiguous"})
 	case errors.Is(err, reach.ErrIncomplete), errors.Is(err, reach.ErrNotFound):
-		result.Issues = append(result.Issues, "endpoint_unconfirmed")
+		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "endpoint_unconfirmed"})
 	case err != nil:
 		return result, err
 	case result.Trace.Verdict == topology.VerdictFail:
@@ -93,7 +94,7 @@ func TraceCollection(ctx context.Context, dbPath, collectionID, source, destinat
 	case result.Trace.Verdict == topology.VerdictOK && len(result.Issues) == 0:
 		result.Status = "ok"
 	default:
-		result.Issues = append(result.Issues, "forwarding_unconfirmed")
+		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "forwarding_unconfirmed"})
 	}
 	return result, ctx.Err()
 }

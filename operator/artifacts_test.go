@@ -1,11 +1,12 @@
 package operator
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/gatework/netops/store/artifact"
 )
 
 func TestStagePreservesEvidenceTimeAndConfinesInput(t *testing.T) {
@@ -23,8 +24,9 @@ func TestStagePreservesEvidenceTimeAndConfinesInput(t *testing.T) {
 	if err := os.Chtimes(file, at, at); err != nil {
 		t.Fatal(err)
 	}
-	call := invocation{ctx: t.Context(), work: work, artifactRoot: root, refs: map[string]string{}}
-	local, err := call.stage("backups", true)
+	files := artifact.New(root, "fabric", artifact.Options{PreserveTimes: true})
+	defer files.Close()
+	local, err := files.StageIsolated(t.Context(), "backups", artifact.DirectoryOnly)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +38,7 @@ func TestStagePreservesEvidenceTimeAndConfinesInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, ref := range []string{"../backups", "/backups", "backups"} {
-		if _, err := call.stage(ref, true); !errors.Is(err, errArtifact) {
+		if _, err := files.StageIsolated(t.Context(), ref, artifact.DirectoryOnly); err == nil {
 			t.Errorf("stage(%q) = %v", ref, err)
 		}
 	}
