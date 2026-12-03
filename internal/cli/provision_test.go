@@ -1,6 +1,10 @@
 package cli
 
 import (
+	"database/sql"
+
+	"github.com/gatework/netops/store/environment"
+
 	"bytes"
 
 	"encoding/json"
@@ -155,5 +159,60 @@ func TestRefusedPlanLeavesIntentUntouched(t *testing.T) {
 	entries, err := os.ReadDir(plans)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("unexpected plans after refusal: %v, %v", entries, err)
+	}
+}
+
+func TestSavedPlanIndexRecovery(t *testing.T) {
+	data, plans := t.TempDir(), t.TempDir()
+	var out, diagnostic bytes.Buffer
+	e := testEnv(&out, &diagnostic)
+	e.home = t.TempDir()
+	e.environ = map[string]string{"GATEWORK_DATA_HOME": data, "GATEWORK_ENVIRONMENT": "fixture"}
+	args := []string{"network", "add", "--intent", intentCopy(t), "<capture>", snapshotDir(t), "-o", plans, "--region", "dc1", "--name", "db", "--tenant", "PROD", "--gateway", "10.10.60.1/24", "--json"}
+	path, err := environment.Path(data, "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := runFixture(t, append(append([]string(nil), args...), "--dry-run"), e); code != 0 {
+		t.Fatal(code, diagnostic.String())
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("preview wrote index: %v", err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if code := runFixture(t, args, e); code == 0 {
+		t.Fatal("index failure reported success")
+	}
+	var doc struct {
+		Result struct {
+			Plan  string   `json:"plan_id"`
+			Code  string   `json:"code"`
+			Route []string `json:"repair_route"`
+		}
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Result.Code != "plan_index_pending" || doc.Result.Plan == "" || len(doc.Result.Route) < 3 {
+		t.Fatalf("missing repair receipt: %s %v", out.Bytes(), err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		out.Reset()
+		if code := runFixture(t, append(doc.Result.Route[1:], "--json"), e); code != 0 {
+			t.Fatalf("repair: %d %s", code, diagnostic.String())
+		}
+	}
+	if err := environment.Read(t.Context(), path, func(db *sql.DB) error {
+		var n int
+		err := db.QueryRow("SELECT count(*) FROM v1_plans WHERE plan_id=? AND module='fabric'", doc.Result.Plan).Scan(&n)
+		if n != 1 {
+			t.Fatalf("plan count: %d", n)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -43,6 +43,16 @@ type Config struct {
 
 // LoadSettings resolves tool defaults without opening the device credentials file.
 func LoadSettings(ctx context.Context, environ map[string]string, home, settings, environment string, disabled bool) (Config, error) {
+	return loadSettings(ctx, environ, home, settings, environment, disabled, false)
+}
+
+// LoadOperatorSettings limits settings to the network selected by the service.
+// A document explicitly naming another network cannot supply intent or journals.
+func LoadOperatorSettings(ctx context.Context, environ map[string]string, home, network string) (Config, error) {
+	return loadSettings(ctx, environ, home, "", network, false, true)
+}
+
+func loadSettings(ctx context.Context, environ map[string]string, home, settings, environment string, disabled, bound bool) (Config, error) {
 	e := nbootstrap.Env{App: App, Environ: environ, Home: home}
 	var c Config
 	document, err := e.ReadSettings(ctx, settings, disabled)
@@ -53,7 +63,23 @@ func LoadSettings(ctx context.Context, environ map[string]string, home, settings
 		if err := nbootstrap.DecodeYAML(document.Body, &c); err != nil {
 			return Config{}, fmt.Errorf("bootstrap: %s: %w", document.Path, err)
 		}
-		c.Path = document.Path
+		if bound {
+			owner := c.Network
+			if owner == "" {
+				owner, _, _, err = e.SuiteProfile(ctx, "", "")
+				if err != nil {
+					return Config{}, err
+				}
+			}
+			if owner != environment {
+				// Other namespaces can still parse artifacts and use their own cache.
+				c = Config{}
+			} else {
+				c.Path = document.Path
+			}
+		} else {
+			c.Path = document.Path
+		}
 	}
 	if c.Parallel < 0 || c.Parallel > batch.MaxWorkers {
 		return Config{}, fmt.Errorf("%w: parallel must be between 1 and %d", nbootstrap.ErrConfig, batch.MaxWorkers)

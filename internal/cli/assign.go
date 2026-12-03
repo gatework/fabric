@@ -10,8 +10,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/store/disk"
-
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/internal/workflow"
 	"github.com/gatework/fabric/provision"
@@ -98,22 +96,14 @@ func (f *assignFlags) runAssign(cmd *cobra.Command, e env) error {
 		return err
 	}
 	ctx := cmd.Context()
-	intentPath, err := filepath.EvalSymlinks(f.intent)
-	if err != nil {
-		return exit(ExitError, "意图文件：%v", err)
-	}
-	original, _, err := disk.ReadFile(ctx, intentPath, 16<<20)
-	if err != nil {
-		return exit(ExitError, "意图文件：%v", err)
-	}
-	in, err := fabric.DecodeIntent(original)
+	file, err := f.readIntent(cmd)
 	if err != nil {
 		return err
 	}
 	if f.snapshot == "" {
 		return exit(ExitIncomplete, "缺少目标运行快照，请先运行 fabric collect")
 	}
-	fleet, err := workflow.LoadSnapshot(ctx, f.snapshot, in, workflow.LoadOptions{Set: e.sets[f.snapshot], Dimensions: workflow.AssignmentDimensions()})
+	fleet, err := workflow.LoadSnapshot(ctx, f.snapshot, file.model, workflow.LoadOptions{Set: e.sets[f.snapshot], Dimensions: workflow.AssignmentDimensions()})
 	if err != nil {
 		return exit(ExitIncomplete, "读取目标运行快照：%v", err)
 	}
@@ -131,16 +121,19 @@ func (f *assignFlags) runAssign(cmd *cobra.Command, e env) error {
 	}
 	path := ""
 	if f.save {
-		path, err = workflow.SaveAssignment(ctx, intentPath, f.output, original, out)
+		path, err = workflow.SaveAssignment(ctx, file.path, f.output, file.original, out)
 		if err != nil {
-			return exit(ExitIncomplete, "保存分配：%v", err)
+			return intentSaveError(cmd, fmt.Errorf("保存分配：%w", err))
 		}
 	}
-	result := assignmentReport{Saved: f.save, Wiring: out.Result.Wiring, Commands: map[string]string{}, PlanPath: path, Snapshot: string(snapshotDigest(f.snapshot))}
+	result := assignmentReport{Saved: f.save, Wiring: out.Result.Wiring, Commands: map[string]string{}, PlanPath: path, Snapshot: string(snapshotDigest(f.snapshot)), Revision: file.revision}
 	for _, it := range out.Bundle.Items {
 		result.Commands[it.Member.Name] = it.Review
 	}
 	if path != "" {
+		if err := e.indexSavedPlan(cmd, out.Bundle.ID, f.output); err != nil {
+			return err
+		}
 		result.PlanID = out.Bundle.ID
 	}
 	if jsonRequested(cmd) {
@@ -154,6 +147,7 @@ type assignmentReport struct {
 	Wiring   []provision.AccessLink `json:"wiring"`
 	Commands map[string]string      `json:"commands"`
 	Snapshot string                 `json:"snapshot"`
+	Revision string                 `json:"revision"`
 	PlanPath string                 `json:"plan_path,omitempty"`
 	PlanID   string                 `json:"plan_id,omitempty"`
 }

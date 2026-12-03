@@ -37,6 +37,11 @@ func (f *changeOptions) show(cmd *cobra.Command, e env) error {
 		if err != nil {
 			return err
 		}
+		if f.repairIndex {
+			if err := e.indexSavedPlan(cmd, b.ID, f.plans); err != nil {
+				return err
+			}
+		}
 		if jsonRequested(cmd) {
 			return writeChange(cmd, "show", reviewBundle(b))
 		}
@@ -58,7 +63,11 @@ func (f *changeOptions) show(cmd *cobra.Command, e env) error {
 	if jsonRequested(cmd) {
 		return writeChange(cmd, "show", rep)
 	}
-	_, err = fmt.Fprint(e.stdout, renderPIR(rep, f.format == "markdown"))
+	review := renderPIR(rep, f.format == "markdown")
+	if e.operatorNetwork != "" && f.format == "markdown" {
+		return writeChange(cmd, "show", map[string]string{"execution_id": a.ID, "markdown": review})
+	}
+	_, err = fmt.Fprint(e.stdout, review)
 	return err
 }
 
@@ -174,11 +183,7 @@ func (f *changeOptions) verify(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	creds, err := e.credentials(ctx)
-	if err != nil {
-		return err
-	}
-	dial, err := f.ssh.Dialer(creds)
+	dial, err := f.readbackDialer(ctx, e, b)
 	if err != nil {
 		return err
 	}
@@ -282,11 +287,7 @@ func (f *changeOptions) planRollback(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	creds, err := e.credentials(ctx)
-	if err != nil {
-		return err
-	}
-	dial, err := f.ssh.Dialer(creds)
+	dial, err := f.readbackDialer(ctx, e, b)
 	if err != nil {
 		return err
 	}

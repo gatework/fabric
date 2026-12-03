@@ -502,6 +502,10 @@ func newBackup(e env) *cobra.Command {
 }
 
 func writeOutput(cmd *cobra.Command, path string, body []byte) error {
+	return writeOutputReceipt(cmd, path, body, nil)
+}
+
+func writeOutputReceipt(cmd *cobra.Command, path string, body []byte, detail map[string]any) error {
 	if path == "" || path == "-" {
 		if jsonRequested(cmd) {
 			return exit(ExitError, "请用 --output FILE 保存原生文件，stdout 将返回 JSON 回执")
@@ -513,7 +517,9 @@ func writeOutput(cmd *cobra.Command, path string, body []byte) error {
 		return exit(ExitIncomplete, "%s", err)
 	}
 	if jsonRequested(cmd) {
-		return writeJSON(cmd, map[string]any{"path": path, "bytes": len(body)})
+		receipt := map[string]any{"path": path, "bytes": len(body)}
+		maps.Copy(receipt, detail)
+		return writeJSON(cmd, receipt)
 	}
 	return nil
 }
@@ -560,7 +566,12 @@ func newAdopt(e env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := writeOutput(cmd, output, body); err != nil {
+			validation := in.Validate()
+			detail := map[string]any{"conflicts": conflicts, "valid": validation == nil}
+			if validation != nil {
+				detail["validation_error"] = validation.Error()
+			}
+			if err := writeOutputReceipt(cmd, output, body, detail); err != nil {
 				return err
 			}
 			out := e.stdout
@@ -570,8 +581,8 @@ func newAdopt(e env) *cobra.Command {
 			if err := report.Conflicts(out, conflicts); err != nil {
 				return err
 			}
-			if verr := in.Validate(); verr != nil {
-				return exit(ExitFindings, "草稿未通过校验，请先修正：%v", verr)
+			if validation != nil {
+				return exit(ExitFindings, "草稿未通过校验，请先修正：%v", validation)
 			}
 			return nil
 		},

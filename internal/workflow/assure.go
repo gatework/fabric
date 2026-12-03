@@ -245,9 +245,19 @@ func Maintenance(f *Fleet, name string) (maintenance.Report, error) {
 
 // Trace verifies the forwarding path between two endpoints.
 func Trace(f *Fleet, from, to string) (reach.Trace, error) {
+	return TraceScoped(f, from, to, "", "")
+}
+
+// TraceScoped applies independent routing scopes to the same historical fleet.
+func TraceScoped(f *Fleet, from, to, srcVRF, dstVRF string) (reach.Trace, error) {
+	return PathFabric(f).TraceScoped(from, to, srcVRF, dstVRF)
+}
+
+// PathFabric builds one endpoint index for scoped traces and candidate evidence.
+func PathFabric(f *Fleet) reach.Fabric {
 	var audits []topology.Audit
 	for _, name := range f.Regions() {
 		audits = append(audits, Topology(f, name)...)
 	}
-	return reach.Fabric{Index: Endpoints(f), Switches: f.Switches, Audits: audits}.Trace(from, to)
+	return reach.Fabric{Index: Endpoints(f), Switches: f.Switches, Audits: audits}
 }

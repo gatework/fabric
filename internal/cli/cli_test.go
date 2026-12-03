@@ -196,3 +196,44 @@ func TestImportAndCheckExitCodes(t *testing.T) {
 		t.Errorf("check output %.300s", out.String())
 	}
 }
+
+func TestAdoptReceiptPreservesConflicts(t *testing.T) {
+	t.Parallel()
+	snap := snapshotDir(t)
+	switchConfig := filepath.Join(snap, "198.51.100.12", "03-show-running-config.txt")
+	raw, err := os.ReadFile(switchConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = bytes.Replace(raw, []byte("router bgp 65001"), []byte("router bgp 65002"), 1)
+	if err := os.WriteFile(switchConfig, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(t.TempDir(), "draft.yaml")
+	var stdout, stderr bytes.Buffer
+	code := runFixture(t, []string{"adopt", "<capture>", snap, "--json", "--output", output}, testEnv(&stdout, &stderr))
+	if code != ExitOK && code != ExitFindings {
+		t.Fatalf("adopt returned %d: %s", code, stderr.String())
+	}
+	var doc struct {
+		Result struct {
+			Path      string
+			Bytes     int
+			Conflicts []struct{ Subject string }
+			Valid     bool
+		}
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	draft, err := os.ReadFile(output)
+	if err != nil || doc.Result.Path != output || doc.Result.Bytes != len(draft) || doc.Result.Valid != (code == ExitOK) {
+		t.Fatalf("missing adoption receipt: %s, %v", stdout.String(), err)
+	}
+	for _, conflict := range doc.Result.Conflicts {
+		if conflict.Subject == "fabric.asn" {
+			return
+		}
+	}
+	t.Fatalf("missing ASN conflict: %s", stdout.String())
+}

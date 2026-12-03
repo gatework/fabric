@@ -42,6 +42,7 @@ func exit(code int, format string, args ...any) error {
 
 // env abstracts process state for tests.
 type env struct {
+	operatorNetwork string
 	environmentName string
 	collectionID    string
 	sets            map[string]*snapshot.Set // bound immutable sets for this invocation
@@ -93,7 +94,12 @@ func run(ctx context.Context, args []string, e env) (exitCode int) {
 		disabled, _ = cmd.Flags().GetBool("no-settings")
 		envFile, _ = cmd.Flags().GetString("env-file")
 		network, _ := cmd.Flags().GetString("environment")
-		cfg, err := bootstrap.LoadSettings(ctx, e.environ, e.home, settings, network, disabled)
+		var cfg bootstrap.Config
+		if e.operatorNetwork != "" {
+			cfg, err = bootstrap.LoadOperatorSettings(ctx, e.environ, e.home, e.operatorNetwork)
+		} else {
+			cfg, err = bootstrap.LoadSettings(ctx, e.environ, e.home, settings, network, disabled)
+		}
 		if err != nil {
 			return err
 		}
@@ -102,8 +108,10 @@ func run(ctx context.Context, args []string, e env) (exitCode int) {
 		if err := cmd.ValidateRequiredFlags(); err != nil {
 			return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
 		}
-		return resolveSnapshots(ctx, cmd, nbootstrap.Env{App: "fabric", Home: e.home, Environ: e.environ}, cfg.Network, e.sets)
+		return resolveSnapshots(ctx, cmd, nbootstrap.Env{App: "fabric", Home: e.home, Environ: e.environ}, cfg.Network, e.sets, e.operatorNetwork)
+
 	}
+
 	ncli.Configure(root)
 	root.SetArgs(args)
 	root.SetIn(e.stdin)
@@ -170,6 +178,12 @@ func newRoot(e env) *cobra.Command {
 		ncli.Section{ID: "evidence", Title: "采集与快照：", Commands: []string{"collect", "cache", "snapshot", "parse"}},
 		ncli.Section{ID: "settings", Title: "工具设置：", Commands: []string{"settings"}},
 	)
+	if e.operatorNetwork != "" {
+		show, _, _ := root.Find([]string{"settings", "show"})
+		show.RunE = e.showOperatorSettings
+		group, _, _ := root.Find([]string{"snapshot"})
+		e.bindSnapshotViews(group)
+	}
 	setDefaultArgs(root)
 	return root
 }

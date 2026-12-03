@@ -182,7 +182,7 @@ func nxosTargets(inv *device.Inventory, sel device.Selector) []device.Device {
 	return targets
 }
 
-func resolveSnapshots(ctx context.Context, cmd *cobra.Command, env nboot.Env, configured string, sets map[string]*snapshot.Set) error {
+func resolveSnapshots(ctx context.Context, cmd *cobra.Command, env nboot.Env, configured string, sets map[string]*snapshot.Set, operatorNetwork string) error {
 	if cmd.Name() == "change" {
 		planning, _ := cmd.Flags().GetBool("plan")
 		if !planning || cmd.Flags().Changed("rollback-from") {
@@ -210,6 +210,9 @@ func resolveSnapshots(ctx context.Context, cmd *cobra.Command, env nboot.Env, co
 		if err != nil {
 			return err
 		}
+		if operatorNetwork != "" && !fabricSet(set, operatorNetwork) {
+			return ncli.ErrNoData
+		}
 		path := set.RuntimeDir()
 		if set.Manifest.Kind == "configuration" {
 			path = set.ConfigDir()
@@ -218,6 +221,24 @@ func resolveSnapshots(ctx context.Context, cmd *cobra.Command, env nboot.Env, co
 		if err := f.Value.Set(path); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// indexSavedPlan records only a published, reviewable plan. The authorized
+// operator can rebuild a missing index without repeating an intent change.
+func (e env) indexSavedPlan(cmd *cobra.Command, plan, plans string) error {
+	name, _ := cmd.Flags().GetString("environment")
+	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
+	e.environmentName = cmp.Or(e.operatorNetwork, name, layout.EnvironmentName(nil))
+	if err := e.indexChange(cmd.Context(), plan, "", ""); err != nil {
+		route := []string{"fabric", "change", "--show", plan, "--repair-index", "--plans", plans, "--environment", e.environmentName}
+		if jsonRequested(cmd) {
+			if writeErr := writeJSON(cmd, map[string]any{"saved": true, "indexed": false, "plan_id": plan, "code": "plan_index_pending", "repair_route": route}); writeErr != nil {
+				return writeErr
+			}
+		}
+		return fmt.Errorf("已保存计划 %s，登记索引失败；使用 %q 恢复：%w", plan, route, err)
 	}
 	return nil
 }

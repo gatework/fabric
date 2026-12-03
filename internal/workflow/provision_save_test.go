@@ -57,7 +57,7 @@ func TestIntentWritersCompareOriginalUnderOneLock(t *testing.T) {
 	if first.err != nil {
 		first, second = second, first
 	}
-	if first.err != nil || second.err == nil || !strings.Contains(second.err.Error(), "intent changed") {
+	if first.err != nil || !errors.Is(second.err, workflow.ErrIntentChanged) {
 		t.Fatalf("commits: %v / %v", first.err, second.err)
 	}
 	if got := []byte(read(t, file)); !bytes.Equal(got, first.want) || read(t, file+".bak") != string(original) {

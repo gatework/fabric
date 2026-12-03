@@ -31,6 +31,10 @@ type ProvisionRequest struct {
 	Change governance.Record
 }
 
+// ErrIntentChanged means the current intent no longer matches the revision
+// that was read for the proposed change.
+var ErrIntentChanged = errors.New("workflow: intent changed during planning")
+
 // Provisioned is a changed intent and, with a fleet, its plan.
 type Provisioned struct {
 	Intent *fabric.Intent
@@ -119,7 +123,7 @@ func SaveProvision(ctx context.Context, intentPath, plans string, original []byt
 		return "", fmt.Errorf("workflow: read intent: %w", err)
 	}
 	if !bytes.Equal(current, original) {
-		return "", errors.New("workflow: intent changed during planning, preview again")
+		return "", ErrIntentChanged
 	}
 	body, err := fabric.EncodeIntent(in)
 	if err != nil {

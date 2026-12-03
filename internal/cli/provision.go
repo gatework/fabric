@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -27,6 +28,7 @@ import (
 // changeFlags are shared by every intent-changing command.
 type changeFlags struct {
 	intent   string
+	revision string
 	snapshot string
 	output   string
 	dryRun   bool
@@ -40,22 +42,57 @@ func (f *changeFlags) bind(c *cobra.Command) {
 
 func (f *changeFlags) bindInputs(c *cobra.Command) {
 	c.Flags().StringVar(&f.intent, "intent", "", "意图文件（就地更新，旧版本保存为 .bak）")
+	c.Flags().StringVar(&f.revision, "revision", "", "预览回执中的意图文件 SHA-256；文件改变时拒绝保存")
 	c.Flags().StringVar(&f.snapshot, "snapshot", "", "固定快照 ID：校验现网冲突，并为受影响的交换机生成计划")
 	c.Flags().StringVarP(&f.output, "output", "o", "plans", "计划根目录")
 	_ = c.MarkFlagRequired("intent")
 	f.record.bind(c)
 }
 
+type reviewedIntent struct {
+	path, revision string
+	original       []byte
+	model          *fabric.Intent
+}
+
+func (f *changeFlags) readIntent(cmd *cobra.Command) (reviewedIntent, error) {
+	var file reviewedIntent
+	path, err := filepath.EvalSymlinks(f.intent)
+	if err != nil {
+		return file, exit(ExitError, "意图文件：%v", err)
+	}
+	file.path = path
+	file.original, file.revision, err = disk.ReadFile(cmd.Context(), path, 16<<20)
+	if err != nil {
+		return file, exit(ExitError, "意图文件：%v", err)
+	}
+	if cmd.Flags().Changed("revision") {
+		if !evidence.Digest(f.revision).Valid() {
+			return file, exit(ExitError, "--revision 需要预览回执中的 64 位小写 SHA-256")
+		}
+		if file.revision != f.revision {
+			return file, intentSaveError(cmd, workflow.ErrIntentChanged)
+		}
+	}
+	file.model, err = fabric.DecodeIntent(file.original)
+	return file, err
+}
+
+func intentSaveError(cmd *cobra.Command, err error) error {
+	if !errors.Is(err, workflow.ErrIntentChanged) {
+		return err
+	}
+	const message = "正式意图已改变，请先核对当前意图及上次保存结果"
+	if jsonRequested(cmd) {
+		if writeErr := writeJSON(cmd, map[string]any{"saved": false, "code": "intent_changed", "message": message}); writeErr != nil {
+			return writeErr
+		}
+	}
+	return exit(ExitIncomplete, "%s", message)
+}
+
 func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) error {
-	intentPath, err := filepath.EvalSymlinks(f.intent)
-	if err != nil {
-		return err
-	}
-	original, _, err := disk.ReadFile(cmd.Context(), intentPath, 16<<20)
-	if err != nil {
-		return err
-	}
-	in, err := fabric.DecodeIntent(original)
+	file, err := f.readIntent(cmd)
 	if err != nil {
 		return err
 	}
@@ -64,9 +101,9 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	if err != nil {
 		return err
 	}
-	preq := workflow.ProvisionRequest{Intent: in, Snapshot: snapshotDigest(f.snapshot), Request: req, Now: now, Change: rec}
+	preq := workflow.ProvisionRequest{Intent: file.model, Snapshot: snapshotDigest(f.snapshot), Request: req, Now: now, Change: rec}
 	if f.snapshot != "" {
-		if preq.Fleet, err = workflow.LoadSnapshot(cmd.Context(), f.snapshot, in, workflow.LoadOptions{Set: e.sets[f.snapshot],
+		if preq.Fleet, err = workflow.LoadSnapshot(cmd.Context(), f.snapshot, file.model, workflow.LoadOptions{Set: e.sets[f.snapshot],
 			Dimensions: workflow.AssignmentDimensions(),
 		}); err != nil {
 			return err
@@ -77,15 +114,12 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 		return err
 	}
 	machine := jsonRequested(cmd)
-	result := func(path string) error {
-		return writeJSON(cmd, map[string]any{"changes": out.Result, "dry_run": f.dryRun, "plan_path": path})
-	}
 	if !machine {
 		printProvisioned(e, out)
 	}
 	if err := planOutcome(out.Bundle); err != nil {
 		if machine {
-			if writeErr := writeJSON(cmd, map[string]any{"changes": out.Result, "dry_run": f.dryRun, "plan_path": "", "refused": out.Bundle.Refused, "saved": false}); writeErr != nil {
+			if writeErr := f.writeResult(cmd, out, file.revision, "", false); writeErr != nil {
 				return writeErr
 			}
 		}
@@ -93,7 +127,7 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	}
 	if f.dryRun {
 		if machine {
-			return result("")
+			return f.writeResult(cmd, out, file.revision, "", false)
 		}
 		_, _ = fmt.Fprintln(e.stdout, "\n预览模式：意图与计划均未写入。")
 		return nil
@@ -102,18 +136,37 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	if bundle != nil && len(bundle.Items) == 0 {
 		bundle = nil
 	}
-	path, err := workflow.SaveProvision(cmd.Context(), intentPath, f.output, original, out.Intent, bundle)
+	path, err := workflow.SaveProvision(cmd.Context(), file.path, f.output, file.original, out.Intent, bundle)
 	if err != nil {
-		return err
+		return intentSaveError(cmd, err)
+	}
+	if path != "" {
+		if err := e.indexSavedPlan(cmd, bundle.ID, f.output); err != nil {
+			return err
+		}
 	}
 	if machine {
-		return result(path)
+		return f.writeResult(cmd, out, file.revision, path, true)
 	}
-	_, _ = fmt.Fprintf(e.stdout, "\n意图已更新：%s（旧版本 %s.bak）\n", f.intent, intentPath)
+	_, _ = fmt.Fprintf(e.stdout, "\n意图已更新：%s（旧版本 %s.bak）\n", f.intent, file.path)
 	if path != "" {
 		_, _ = fmt.Fprintf(e.stdout, "计划 %s 已写入 %s\n下发：fabric change --apply %s --confirm %s\n", bundle.ID, path, bundle.ID, bundle.ID)
 	}
 	return nil
+}
+
+func (f *changeFlags) writeResult(cmd *cobra.Command, out *workflow.Provisioned, revision, path string, saved bool) error {
+	doc := map[string]any{
+		"changes": out.Result, "dry_run": f.dryRun, "saved": saved, "plan_path": path, "unobserved": out.Unobserved, "revision": revision,
+	}
+	if out.Bundle != nil {
+		doc["plan"] = reviewBundle(out.Bundle)
+		doc["refused"] = out.Bundle.Refused
+		if path != "" {
+			doc["plan_id"] = out.Bundle.ID
+		}
+	}
+	return writeJSON(cmd, doc)
 }
 
 func printProvisioned(e env, p *workflow.Provisioned) {
@@ -138,6 +191,15 @@ func printProvisioned(e env, p *workflow.Provisioned) {
 	}
 }
 
+// Check the CLI's integer values before converting to the narrower intent
+// types. Zero requests automatic allocation on the add commands.
+func validateNetworkIDs(vlan, vni uint) error {
+	if vlan > uint(fabric.MaxVLAN) || vni > uint(fabric.MaxVNI) {
+		return exit(ExitError, "VLAN 须在 0–%d 范围内，VNI 须在 0–%d 范围内", fabric.MaxVLAN, fabric.MaxVNI)
+	}
+	return nil
+}
+
 func newNetwork(e env) *cobra.Command {
 	c := &cobra.Command{Use: "network", Short: "分布式网关（网络）管理"}
 	var f changeFlags
@@ -148,6 +210,9 @@ func newNetwork(e env) *cobra.Command {
 		Use:   "add",
 		Short: "新增分布式网关：VLAN + L2VNI + anycast 网关，默认下发到区域内全部 VTEP",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := validateNetworkIDs(vlan, vni); err != nil {
+				return err
+			}
 			q.VLAN, q.VNI = fabric.VLAN(vlan), fabric.VNI(vni)
 			if gateway != "" {
 				p, err := netip.ParsePrefix(gateway)
@@ -177,6 +242,9 @@ func newNetwork(e env) *cobra.Command {
 		Use:   "remove",
 		Short: "下线网络（仍有端口承载或终端在线时拒绝）",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := validateNetworkIDs(rvlan, 0); err != nil {
+				return err
+			}
 			rq.VLAN = fabric.VLAN(rvlan)
 			return rf.run(cmd, e, rq)
 		},
@@ -200,6 +268,9 @@ func newTenant(e env) *cobra.Command {
 		Use:   "add",
 		Short: "新增租户 VRF（L3VNI 与核心 VLAN 可自动分配）",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := validateNetworkIDs(vlan, vni); err != nil {
+				return err
+			}
 			q.L3VNI, q.VLAN = fabric.VNI(vni), fabric.VLAN(vlan)
 			return f.run(cmd, e, q)
 		},

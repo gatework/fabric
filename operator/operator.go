@@ -1,34 +1,242 @@
-// Package operator exposes the fabric operator tasks to linked clients.
+// Package operator exposes Fabric operations to linked clients.
 package operator
 
 import (
+	"context"
+	"errors"
+	"io"
+	"maps"
+	"slices"
+	"strings"
+
 	domain "github.com/gatework/fabric/internal/cli"
+	"github.com/gatework/netops/evidence"
 	op "github.com/gatework/netops/operator"
 )
 
-// Operations returns the executable tasks and human-operated routes.
-func Operations() []op.Operation {
-	return op.Catalog(domain.OperatorCommands(), domain.RunOperation, []op.Route{
-		{Path: "backup", Effect: "read", Flags: "snapshot fail-on"},
-		{Path: "port.free", Effect: "read", Flags: "snapshot switch"},
-		{Path: "cache.status", Effect: "read"},
-		{Path: "status", Effect: "read", Flags: "region detail fail-on snapshot"},
-		{Path: "locate", Effect: "read", Operands: "target", Flags: "region snapshot"},
-		{Path: "path", Effect: "read", Operands: "source destination", Flags: "detail snapshot"},
-		{Path: "check", Effect: "read", Flags: "fail-on snapshot"},
-		{Path: "capacity", Effect: "read", Flags: "detail snapshot"},
-		{Path: "topology", Effect: "read", Flags: "detail snapshot"},
-		{Path: "switch.show", Effect: "read", Operands: "target", Flags: "snapshot"},
-		{Path: "impact", Effect: "read", Operands: "target", Flags: "snapshot"},
-		{Path: "diff", Effect: "read", Flags: "from snapshot", Required: "from"},
-		{Path: "collect", Effect: "collect", Flags: "configured-members dry-run max-age"},
-		{Path: "change", Effect: "plan", Action: "plan", Flags: "region switch snapshot"},
-		{Path: "settings.show", Effect: "read"},
-		{Path: "settings.validate", Effect: "read"},
-		{Path: "snapshot.list", Effect: "read"},
-		{Path: "snapshot.show", Effect: "read", Operands: "target"},
-		{Path: "change", Effect: "read", Action: "show"},
-		{Path: "change", Effect: "operator_cli", Action: "apply"},
-		{Path: "change", Effect: "verify", Action: "verify"},
-	})
+// Operations returns operations for the environment selected by a suite client.
+func Operations() []op.Operation { return catalog(scope{}) }
+
+// OperationsForEnvironment binds every invocation to the serving environment
+// and confines client-supplied files to its artifact directory.
+func OperationsForEnvironment(environment, artifactRoot string) []op.Operation {
+	return catalog(scope{environment: environment, artifacts: artifactRoot, bound: true})
+}
+
+type scope struct {
+	environment, artifacts string
+	bound                  bool
+}
+
+type task struct {
+	path, action, effect, flags, files, required, operands, description string
+	fixed                                                               []string
+	fields                                                              map[string]any
+	prepare                                                             func(*invocation) error
+	finish                                                              func(*invocation, map[string]any) (map[string]any, error)
+}
+
+func tasks() []task {
+	const checkFlags = "snapshot previous subnet-bits fail-on region severity switch verbose"
+	const changeRecord = "ticket requester reason window tz ttl"
+	return append([]task{
+		{path: "backup", effect: "read", flags: checkFlags, files: "intent baseline policy"},
+		{path: "check", effect: "read", flags: checkFlags, files: "intent baseline policy"},
+		{path: "port.free", effect: "read", flags: "snapshot switch subnet-bits", files: "intent"},
+		{path: "cache.status", effect: "read"},
+		{path: "status", effect: "read", flags: "region verbose fail-on snapshot subnet-bits", files: "intent baseline"},
+		{path: "locate", effect: "read", operands: "target", flags: "snapshot subnet-bits", files: "intent"},
+		{path: "path", effect: "read", operands: "source destination", flags: "snapshot subnet-bits", files: "intent"},
+		{path: "capacity", effect: "read", flags: "snapshot subnet-bits region max-vlans max-macs max-nve-peers max-port-channels top", files: "intent"},
+		{path: "topology", effect: "read", flags: "region detail matrix all switch verbose snapshot subnet-bits", files: "intent"},
+		{path: "switch.show", effect: "read", operands: "target", flags: "snapshot subnet-bits verbose", files: "intent baseline"},
+		{path: "impact", effect: "read", operands: "target", flags: "snapshot subnet-bits verbose", files: "intent"},
+		{path: "diff", effect: "read", flags: "from snapshot subnet-bits switch verbose", files: "intent", required: "from"},
+		{path: "parse", effect: "read", files: "file", required: "file", flags: "show"},
+		{path: "cache.import", effect: "collect", files: "file", required: "file"},
+		{path: "cache.import", action: "preview", effect: "read", files: "file", required: "file", fixed: []string{"--dry-run"}, description: "预览固定快照导入的成员、类型和摘要。"},
+		{path: "collect", effect: "collect", flags: "configured-members dry-run host parallel", files: "intent"},
+		{path: "collect", action: "preview", effect: "read", flags: "configured-members host", files: "intent", fixed: []string{"--dry-run"}, description: "只列出本次采集的清单目标。"},
+		{path: "settings.show", effect: "read"},
+		{path: "settings.validate", effect: "read", files: "file"},
+		{path: "settings.import", effect: "operator_cli", flags: "replace"},
+		{path: "settings.import", action: "preview", effect: "read", flags: "replace", files: "file", required: "file", fixed: []string{"--dry-run"}},
+		{path: "snapshot.list", effect: "read"},
+		{path: "snapshot.show", effect: "read", operands: "target"},
+		{path: "change", action: "plan", effect: "plan", flags: "region switch snapshot subnet-bits prune save wave-size no-canary " + changeRecord, files: "intent baseline"},
+		{path: "change", action: "rollback_plan", effect: "verify+plan", flags: "switch rollback-from save " + changeRecord, required: "rollback-from switch", fixed: []string{"--plan"}, description: "回读原执行设备并生成 checkpoint 恢复计划，需要 verify 和 plan 授权。"},
+		{path: "change", action: "show", effect: "read", flags: "format"},
+		{path: "change", action: "apply", effect: "operator_cli"},
+		{path: "change", action: "verify", effect: "verify"},
+	}, resourceTasks()...)
+}
+
+type invocationKey struct{}
+
+func catalog(s scope) []op.Operation {
+	var routes []op.Route
+	definitions := map[string]task{}
+	for _, t := range tasks() {
+		id := "fabric." + t.path
+		if t.action != "" {
+			id += "." + t.action
+		}
+		definitions[id] = t
+		routes = append(routes, op.Route{Path: t.path, Action: t.action, Effect: t.effect, Flags: t.flags, Operands: t.operands, Fixed: t.fixed})
+	}
+	ops := op.Catalog(domain.OperatorCommands(), func(ctx context.Context, args []string, out, errOut io.Writer) int {
+		c, ok := ctx.Value(invocationKey{}).(*invocation)
+		if !ok {
+			return domain.ExitError
+		}
+		return c.run(args, out, errOut)
+	}, routes)
+	for i := range ops {
+		declareResult(&ops[i])
+		if t, ok := definitions[ops[i].ID]; ok {
+			configure(&ops[i], s, t)
+		}
+	}
+	return ops
+}
+
+func configure(item *op.Operation, s scope, t task) {
+	fields, _ := item.InputSchema["properties"].(map[string]any)
+	if t.description != "" {
+		item.Description = t.description
+	}
+	if t.effect == "operator_cli" {
+		handoff(item, s, t.path, fields)
+		return
+	}
+	if len(t.fixed) > 0 && t.action == "" {
+		item.Route = append(item.Route, t.fixed...)
+	}
+	if len(t.fixed) > 0 {
+		item.Usage = strings.Join(item.Route, " ")
+	}
+
+	if s.bound {
+		delete(fields, "environment")
+	}
+	for name := range strings.FieldsSeq(t.files) {
+		fields[name] = map[string]any{"type": "string", "minLength": 1, "description": "当前环境 artifacts 中的相对引用"}
+	}
+	maps.Copy(fields, t.fields)
+	if t.path == "change" && t.action == "show" {
+		fields["format"] = map[string]any{"type": "string", "enum": []string{"json", "markdown"}, "description": "已执行回执支持原生 Markdown 复盘，计划摘要使用 JSON"}
+	}
+	if t.action == "verify" {
+		fields["reference"] = map[string]any{"type": "string", "pattern": "^[a-f0-9]{32}$"}
+	}
+	if t.action == "rollback_plan" {
+		fields["rollback-from"] = map[string]any{"type": "string", "pattern": "^[a-f0-9]{32}$"}
+		fields["switch"] = map[string]any{"type": "array", "minItems": 1, "maxItems": 1, "items": map[string]any{"type": "string"}}
+		item.Route = []string{"fabric", "change", "--plan", "--rollback-from", "EXECUTION_ID", "--switch", "IP"}
+	}
+	for _, name := range []string{"previous", "revision"} {
+		if field, ok := fields[name].(map[string]any); ok {
+			field["pattern"] = "^[a-f0-9]{64}$"
+		}
+	}
+	required, _ := item.InputSchema["required"].([]string)
+	for name := range strings.FieldsSeq(t.required) {
+		if !slices.Contains(required, name) {
+			required = append(required, name)
+		}
+	}
+	if len(required) > 0 {
+		item.InputSchema["required"] = required
+	}
+	bindInvocation(item, s, t, required, fields)
+}
+
+func handoff(item *op.Operation, s scope, path string, fields map[string]any) {
+	if s.bound {
+		delete(fields, "environment")
+	} else {
+		fields["environment"] = map[string]any{"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", "x-gatework-cli-flag": "environment"}
+	}
+	var operand string
+	if path == "change" {
+		operand = "reference"
+		fields[operand] = map[string]any{"type": "string", "pattern": "^[a-f0-9]{64}$", "x-gatework-cli-placeholder": "PLAN_ID"}
+		item.Route = []string{"fabric", "change", "--apply", "PLAN_ID", "--confirm", "PLAN_ID"}
+	} else {
+		operand = "file"
+		fields["file"] = map[string]any{"type": "string", "minLength": 1, "pattern": `^[^./\\\x00\r\n][^/\\\x00\r\n]*(/[^./\\\x00\r\n][^/\\\x00\r\n]*)*$`, "x-gatework-cli-placeholder": "FILE"}
+		fields["replace"] = map[string]any{"type": "boolean", "x-gatework-cli-flag": "replace"}
+		item.Description += "。请在所选环境的 artifacts 目录下执行，安装到当前用户的 Fabric 默认设置。"
+		item.Route = []string{"fabric", "settings", "import"}
+	}
+	if s.bound && s.environment != "" {
+		item.Route = append(item.Route, "--environment", s.environment)
+	}
+	if operand == "file" {
+		item.Route = append(item.Route, "--", "FILE")
+	}
+	item.InputSchema["required"] = []string{operand}
+	item.Usage = strings.Join(item.Route, " ")
+	route := *item
+	item.Invoke = func(ctx context.Context, args map[string]any) (map[string]any, error) {
+		for key := range args {
+			if fields[key] == nil {
+				return invalid(item.ID), nil
+			}
+		}
+		value, ok := args[operand].(string)
+		if !ok || operand == "file" && !validRef(value) || operand == "reference" && !evidence.Digest(value).Valid() {
+			return invalid(item.ID), nil
+		}
+		if raw, ok := args["replace"]; ok {
+			if _, ok := raw.(bool); !ok {
+				return invalid(item.ID), nil
+			}
+		}
+		return op.HandoffWithArguments(route, args), ctx.Err()
+	}
+}
+
+func bindInvocation(item *op.Operation, s scope, t task, required []string, fields map[string]any) {
+	invoke, id := item.Invoke, item.ID
+	item.Invoke = func(ctx context.Context, in map[string]any) (map[string]any, error) {
+		for key := range in {
+			if fields[key] == nil {
+				return invalid(id), nil
+			}
+		}
+		for _, key := range required {
+			if in[key] == nil {
+				return invalid(id), nil
+			}
+		}
+		c, args, err := s.prepare(ctx, t, in)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(err, errArgument) {
+				return invalid(id), nil
+			}
+			return nil, err
+		}
+		defer c.close()
+		doc, err := invoke(context.WithValue(ctx, invocationKey{}, c), args)
+		if err != nil {
+			return nil, err
+		}
+		if t.finish != nil {
+			doc, err = t.finish(c, doc)
+		}
+		if err == nil {
+			err = c.restoreReferences(doc)
+		}
+		return doc, err
+	}
+}
+
+var errArgument = errors.New("invalid operation argument")
+
+func invalid(id string) map[string]any {
+	return map[string]any{"schema": id + ".error.v1", "status": "invalid", "result": nil, "evidence": []any{}, "issues": []any{map[string]string{"code": "invalid_arguments"}}, "next_actions": []any{}}
 }

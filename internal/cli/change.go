@@ -19,21 +19,21 @@ import (
 // changeOptions binds each operation once. The selected action determines which
 // options and configuration defaults have meaning for this invocation.
 type changeOptions struct {
-	planRequested             bool
-	showID, applyID, verifyID string
-	rollbackFrom, confirm     string
-	rollbackSwitch            netip.Addr
-	plans, ledger, format     string
-	fleet                     fleetFlags
-	baseline, region          string
-	switches                  []string
-	prune, save               bool
-	strategy                  rollout.Strategy
-	record                    recordFlags
-	ssh                       bootstrap.SSH
-	gate                      gateFlags
-	authzPath                 string
-	leaseTTL                  time.Duration
+	planRequested, repairIndex bool
+	showID, applyID, verifyID  string
+	rollbackFrom, confirm      string
+	rollbackSwitch             netip.Addr
+	plans, ledger, format      string
+	fleet                      fleetFlags
+	baseline, region           string
+	switches                   []string
+	prune, save                bool
+	strategy                   rollout.Strategy
+	record                     recordFlags
+	ssh                        bootstrap.SSH
+	gate                       gateFlags
+	authzPath                  string
+	leaseTTL                   time.Duration
 }
 
 func newChange(e env) *cobra.Command {
@@ -64,6 +64,7 @@ func newChange(e env) *cobra.Command {
 	}
 	flags := c.Flags()
 	flags.BoolVar(&f.planRequested, "plan", false, "生成并保存已验证的变更计划")
+	flags.BoolVar(&f.repairIndex, "repair-index", false, "校验已保存的计划并恢复所属环境索引，与 --show PLAN_ID 一起使用")
 	flags.StringVar(&f.showID, "show", "", "离线审阅计划或执行记录 `REF`")
 	flags.StringVar(&f.applyID, "apply", "", "执行 `PLAN_ID`，须用 --confirm 确认完整摘要")
 	flags.StringVar(&f.verifyID, "verify", "", "按 `EXECUTION_ID` 只读复核设备状态")
@@ -109,6 +110,9 @@ func (f *changeOptions) validate(cmd *cobra.Command, args []string) error {
 	}
 	if f.showID != "" && !evidence.Digest(f.showID).Valid() && !validExecutionID(f.showID) {
 		return fmt.Errorf("%w: --show 需要完整计划摘要或执行 ID", ncli.ErrUsage)
+	}
+	if f.repairIndex && !evidence.Digest(f.showID).Valid() {
+		return fmt.Errorf("%w: --repair-index 需要 --show PLAN_ID", ncli.ErrUsage)
 	}
 	if f.verifyID != "" && !validExecutionID(f.verifyID) {
 		return fmt.Errorf("%w: --verify 需要完整执行 ID", ncli.ErrUsage)

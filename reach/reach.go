@@ -108,11 +108,16 @@ type Fabric struct {
 // Trace verifies the path from one endpoint to the other, given each as a
 // MAC or an IP address.
 func (f Fabric) Trace(from, to string) (Trace, error) {
-	a, err := f.end(from)
+	return f.TraceScoped(from, to, "", "")
+}
+
+// TraceScoped resolves each endpoint inside its requested VRF before selecting an attachment.
+func (f Fabric) TraceScoped(from, to, srcVRF, dstVRF string) (Trace, error) {
+	a, err := f.end(from, srcVRF)
 	if err != nil {
 		return Trace{}, err
 	}
-	b, err := f.end(to)
+	b, err := f.end(to, dstVRF)
 	if err != nil {
 		return Trace{}, err
 	}
@@ -168,8 +173,21 @@ var ErrIncomplete = fmt.Errorf("reach: incomplete endpoint evidence")
 // ErrAmbiguous reports multiple possible endpoint attachments.
 var ErrAmbiguous = fmt.Errorf("reach: ambiguous endpoint")
 
-func (f Fabric) end(query string) (End, error) {
+// Candidates lists the observed endpoint claims used to resolve a scoped trace.
+// Remote sightings retain their producer; a remote sighting alone cannot establish an attachment.
+func (f Fabric) Candidates(query, vrf string) endpoint.Result {
 	res := f.Index.Lookup(query)
+	if vrf != "" && len(res.Attached) > 0 {
+		res.Attached = slices.DeleteFunc(slices.Clone(res.Attached), func(l endpoint.Location) bool { return !f.inVRF(l, vrf) })
+		if len(res.Attached) == 0 {
+			res.Missing = append(res.Missing, "no proven attachment in VRF "+vrf)
+		}
+	}
+	return res
+}
+
+func (f Fabric) end(query, vrf string) (End, error) {
+	res := f.Candidates(query, vrf)
 	if len(res.Attached) == 0 {
 		if len(res.Remote) > 0 {
 			return End{}, fmt.Errorf("%w: %s observed remotely, attachment unknown", ErrIncomplete, query)
@@ -198,6 +216,15 @@ func (f Fabric) end(query string) (End, error) {
 		}
 	}
 	return e, nil
+}
+
+func (f Fabric) inVRF(l endpoint.Location, vrf string) bool {
+	sw := f.switchOf(l.Switch)
+	if sw == nil || sw.Config == nil {
+		return false
+	}
+	intf, ok := sw.Config.Interfaces[fmt.Sprintf("Vlan%d", l.VLAN)]
+	return ok && (intf.VRF == vrf || vrf == "default" && intf.VRF == "")
 }
 
 func (f Fabric) switchOf(name string) *device.Switch {

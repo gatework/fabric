@@ -253,3 +253,23 @@ func Leases(environ map[string]string, home string) (*lease.Manager, error) {
 	}
 	return lease.NewManager(st, nil), nil
 }
+
+// EnvironmentReadback binds every reviewed target to this environment before
+// constructing its read-only connection. The verifier checks the original
+// execution records, configuration fingerprint and hostname on each target.
+func EnvironmentReadback(ctx context.Context, layout nbootstrap.Env, profile nbootstrap.Environment, inv *ndevice.Inventory, b *workflow.Bundle) (workflow.Dialer, error) {
+	devices := make(map[netip.Addr]ndevice.Device, len(b.Items))
+	for _, item := range b.Items {
+		target := item.Plan.Target()
+		d, ok := inv.ByAddr(target.Mgmt)
+		if !ok || d.Platform != nxos.Platform || item.Mgmt != d.Mgmt.String() {
+			return nil, fmt.Errorf("复核设备 %s 不属于当前环境的 NX-OS 清单", item.Mgmt)
+		}
+		devices[d.Mgmt] = d
+	}
+	dial, err := ncboot.FromEnvironment(ctx, layout, profile)
+	if err != nil {
+		return nil, err
+	}
+	return func(addr netip.Addr) workflow.Switch { return netconnector.New(dial, devices[addr]) }, nil
+}
