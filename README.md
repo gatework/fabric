@@ -88,7 +88,7 @@ fabric change --apply ROLLBACK_PLAN_ID --confirm ROLLBACK_PLAN_ID
 
 固定快照支持按清单属性、意图中的 `labels` 和主机别名选择设备。例如，`fabric diff --from OLD_ID --snapshot NEW_ID --select label:rack=blue` 对两份快照使用同一选择条件。
 
-`check`、`backup` 和 `status` 可用 `--fail-on high` 在高危及以上发现时返回 3，证据不完整时优先返回 1。`--severity` 控制检查报告显示的级别。采集并发可在设置中填写 `parallel`，命令行 `--parallel` 优先。每次采集的输出目录包含 `collection.json`，记录各目标的完成状态。
+`check`、`backup` 和 `status` 可用 `--fail-on high` 在高危及以上发现时返回 3，证据不完整时优先返回 1。`--severity` 控制检查报告显示的级别。采集并发可在设置中填写 `parallel`，命令行 `--parallel` 优先。`fabric collect --max-age 5m` 可复用同一环境、设备和逻辑视图上完整且未超过五分钟的已存观测；缺少有效观测时才采集该设备。默认重新采集。`fabric diff --environment lab --from SNAPSHOT_ID` 用旧快照与环境已存观测比较，使用 `--snapshot CURRENT_ID` 可固定两端。联机检查的 `--region`、`--switch` 在建立会话前限制目标。每次采集的输出目录包含 `collection.json`，记录各目标的完成状态。
 
 意图示例见 [testdata/intent.yaml](testdata/intent.yaml)，整体设计见 [docs/design.md](docs/design.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
 

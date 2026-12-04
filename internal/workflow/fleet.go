@@ -34,10 +34,12 @@ const Unassigned = "unassigned"
 
 // Fleet is every observed switch with the intent that names them.
 type Fleet struct {
-	ReadFailed bool // a selected fixed-snapshot member could not be read
-	Intent     *fabric.Intent
-	Switches   []*device.Switch
-	Freshness  []cache.Freshness
+	SourceEnvironment string            // name of the inventory that supplied a current comparison
+	runningConfigs    map[string]string // captured only for an explicit configuration comparison
+	ReadFailed        bool              // a selected fixed-snapshot member could not be read
+	Intent            *fabric.Intent
+	Switches          []*device.Switch
+	Freshness         []cache.Freshness
 	// selected is the roster for this acquisition. A nil roster covers the full intent.
 	selected map[netip.Addr]bool
 	unseen   map[string][]fabric.Role // unobserved peers outside the intent roster
@@ -130,7 +132,7 @@ func loadSnapshot(ctx context.Context, dir string, in *fabric.Intent, opt LoadOp
 			configs[o.sw.Key()] = o.config
 		}
 	}
-	f.identify(opt.SubnetBits)
+	f.identify(opt.SubnetBits, ids)
 	if opt.Selector != nil {
 		f.selected = make(map[netip.Addr]bool)
 		f.selectSnapshot(ids, opt.Selector)
@@ -216,8 +218,11 @@ func storedFreshness(c capture.Capture) cache.Freshness {
 }
 
 // LiveFleet assembles the evidence selected by the environment query for each device.
-func LiveFleet(ctx context.Context, in *fabric.Intent, bits int, rows []batch.Result[Observation]) *Fleet {
+func LiveFleet(ctx context.Context, in *fabric.Intent, bits int, rows []batch.Result[Observation], compare bool) *Fleet {
 	f := &Fleet{Intent: in, selected: make(map[netip.Addr]bool, len(rows))}
+	if compare {
+		f.runningConfigs = map[string]string{}
+	}
 	for _, row := range rows {
 		f.selected[row.Device.Mgmt] = true
 		o := row.Value
@@ -227,19 +232,24 @@ func LiveFleet(ctx context.Context, in *fabric.Intent, bits int, rows []batch.Re
 			meta.Failure = failure.Primary(row.Err)
 			meta.Refreshed = false
 		}
-		if !o.Capture.Empty() {
-			sw, _ := assembleCapture(ctx, device.Identity{Mgmt: row.Device.Mgmt, Name: row.Device.Name}, o.Capture)
+		if !o.Capture.Empty() || compare {
+			sw, outs := assembleCapture(ctx, device.Identity{Mgmt: row.Device.Mgmt, Name: row.Device.Name}, o.Capture)
 			if sw.Configured() {
+				if compare {
+					f.runningConfigs[sw.Key()] = outs[nxos.RunningConfig]
+				}
+				f.Switches = append(f.Switches, sw)
+			} else if compare {
 				f.Switches = append(f.Switches, sw)
 			}
 		}
 		f.Freshness = append(f.Freshness, meta)
 	}
-	f.identify(bits)
 	ids := make(map[netip.Addr]snapshotIdentity, len(rows))
 	for _, row := range rows {
 		ids[row.Device.Mgmt] = snapshotIdentity{device: row.Device}
 	}
+	f.identify(bits, ids)
 	f.recordUnseen(ids, bits)
 	return f
 }
@@ -290,6 +300,43 @@ func (id snapshotIdentity) observed(sw *device.Switch) snapshotIdentity {
 		d.Version = sw.Config.Version
 	}
 	return id
+}
+
+// ScopeInspection restricts a live regional inspection before opening device sessions.
+// Returned targets retain their original inventory identity and logical view.
+func ScopeInspection(targets []nd.Device, in *fabric.Intent, sel nd.Selector, region, name string, bits int) []nd.Device {
+	declared := snapshotIdentities(in, nil)
+	return slices.DeleteFunc(targets, func(d nd.Device) bool {
+		if d.Platform != nxos.Platform || sel.Excludes(d) {
+			return true
+		}
+		area := unmanagedRegion(d, bits)
+		var aliases []string
+		if in != nil {
+			area = Unassigned
+			if m, ok := declared[d.Mgmt]; ok {
+				aliases = append(slices.Clone(m.aliases), d.Name)
+				d.Name, d.Role, d.Site = m.device.Name, m.device.Role, m.device.Site
+				area = d.Site
+				labels := maps.Clone(m.device.Labels)
+				if len(labels) > 0 {
+					maps.Copy(labels, d.Labels)
+					d.Labels = labels
+				}
+			}
+		}
+		return region != "" && region != area || name != "" && name != d.Name || !sel.MatchNames(d, aliases...)
+	})
+}
+
+func unmanagedRegion(d nd.Device, bits int) string {
+	if d.Site != "" {
+		return d.Site
+	}
+	if p, err := d.Mgmt.Prefix(bits); err == nil && bits > 0 {
+		return p.String()
+	}
+	return Unassigned
 }
 
 // commandFilter accepts the commands of the requested dimensions.
@@ -385,12 +432,10 @@ func (f *Fleet) recordUnseen(ids map[netip.Addr]snapshotIdentity, bits int) {
 			}
 		}
 	}
-	for addr, id := range ids {
+	for _, id := range ids {
 		region := Unassigned
-		if f.Intent == nil && bits > 0 {
-			if prefix, err := addr.Prefix(bits); err == nil {
-				region = prefix.String()
-			}
+		if f.Intent == nil {
+			region = unmanagedRegion(id.device, bits)
 		}
 		role, _ := fabric.ParseRole(id.device.Role)
 		if f.unseen == nil {
@@ -403,7 +448,7 @@ func (f *Fleet) recordUnseen(ids map[netip.Addr]snapshotIdentity, bits int) {
 }
 
 // identify fills identities from the intent or from subnets.
-func (f *Fleet) identify(bits int) {
+func (f *Fleet) identify(bits int, ids map[netip.Addr]snapshotIdentity) {
 	type member struct {
 		region   *fabric.Region
 		declared *fabric.Switch
@@ -429,11 +474,9 @@ func (f *Fleet) identify(bits int) {
 		if sw.Configured() {
 			sw.Role = adopt.InferRole(sw.Config)
 		}
-		if p, err := sw.Mgmt.Prefix(bits); err == nil && bits > 0 {
-			sw.Region = p.String()
-		} else {
-			sw.Region = Unassigned
-		}
+		d := ids[sw.Mgmt].device
+		d.Mgmt = sw.Mgmt
+		sw.Region = unmanagedRegion(d, bits)
 	}
 	slices.SortFunc(f.Switches, func(a, b *device.Switch) int {
 		return cmp.Or(cmp.Compare(a.Region, b.Region), cmp.Compare(a.Name, b.Name), a.Mgmt.Compare(b.Mgmt))

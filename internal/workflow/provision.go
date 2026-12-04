@@ -75,7 +75,7 @@ func ProvisionContext(ctx context.Context, req ProvisionRequest) (*Provisioned, 
 		copySwitch := *sw
 		fleet.Switches = append(fleet.Switches, &copySwitch)
 	}
-	fleet.identify(0)
+	fleet.identify(0, nil)
 	present := make(map[string]bool, len(fleet.Switches))
 	for _, sw := range fleet.Switches {
 		if sw.Region != Unassigned {

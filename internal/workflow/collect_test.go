@@ -24,7 +24,7 @@ func TestCollectKeepsRawVRFReceipts(t *testing.T) {
 	commands := nxos.RawCaptures()
 	at := time.Now().UTC()
 	const text = "BGP summary information for VRF VXLAN, address family IPv4 Unicast"
-	res, err := workflow.Collect(t.Context(), []device.Device{d}, dir, 1, batch.Events[workflow.CollectResult]{}, func(context.Context, device.Device) (capture.Capture, error) {
+	res, err := workflow.Collect(t.Context(), []device.Device{d}, dir, 1, batch.Events[workflow.CollectResult]{}, nil, func(context.Context, device.Device) (capture.Capture, error) {
 		return capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{
 			{Command: commands[0], Raw: text, RecordedAt: at},
 			{Command: commands[1], Raw: "Invalid command", Failure: failure.CodeRejected, RecordedAt: at},

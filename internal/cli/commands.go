@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gatework/netops/store/environment"
@@ -20,6 +21,7 @@ import (
 	"github.com/gatework/netops/batch"
 	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/change"
 	ncli "github.com/gatework/netops/cli"
 	nd "github.com/gatework/netops/device"
@@ -102,6 +104,10 @@ func newCollect(e env) *cobra.Command {
 		Use:   "collect",
 		Short: "采集交换机运行配置与运行状态到快照目录",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			maxAge, _ := cmd.Flags().GetDuration("max-age")
+			if err := ncli.ValidateCollection(true, maxAge); err != nil {
+				return err
+			}
 			env := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
 			profile, err := env.ReadEnvironment(cmd.Context(), environment, "")
 			if err != nil {
@@ -141,15 +147,7 @@ func newCollect(e env) *cobra.Command {
 			if len(targets) == 0 {
 				return fmt.Errorf("%w: 没有匹配的交换机", ncli.ErrNoData)
 			}
-			creds, err := e.credentials(cmd.Context())
-			if err != nil {
-				return err
-			}
-			dial, err := ssh.Collector(creds)
-			if err != nil {
-				return err
-			}
-			return collectBatch(cmd, e, targets, output, parallel, dial)
+			return collectBatch(cmd, e, targets, output, parallel, lazyCollector(cmd.Context(), e, ssh))
 		},
 	}
 	c.Flags().StringVar(&environment, "environment", "", "设备清单与缓存所属环境")
@@ -159,10 +157,29 @@ func newCollect(e env) *cobra.Command {
 	c.Flags().StringSliceVar(&hosts, "host", nil, "交换机管理地址，可重复")
 	c.Flags().StringVarP(&output, "output", "o", "snapshots", "快照根目录")
 	c.Flags().Bool("dry-run", false, "仅显示本次采集的目标")
+	c.Flags().Duration("max-age", 0, "仅复用指定时长内完整、同身份的采集证据；0 表示重新采集")
 	c.Flags().Bool("quiet", false, "隐藏采集进度")
 	c.Flags().IntVarP(&parallel, "parallel", "p", 8, "并发数")
 	sshFlags(c, &ssh)
 	return c
+}
+
+// Load credentials only when a switch requires an actual connection.
+func lazyCollector(ctx context.Context, e env, ssh bootstrap.SSH) workflow.Collector {
+	open := sync.OnceValues(func() (workflow.Collector, error) {
+		creds, err := e.credentials(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return ssh.Collector(creds)
+	})
+	return func(ctx context.Context, d nd.Device) (capture.Capture, error) {
+		fetch, err := open()
+		if err != nil {
+			return capture.Capture{}, err
+		}
+		return fetch(ctx, d)
+	}
 }
 
 func previewCollection(cmd *cobra.Command, targets []nd.Device) error {
@@ -182,6 +199,11 @@ func previewCollection(cmd *cobra.Command, targets []nd.Device) error {
 
 func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string, workers int, fetch workflow.Collector) error {
 	started := time.Now().UTC()
+	maxAge, _ := cmd.Flags().GetDuration("max-age")
+	reuse, err := collectionReuse(cmd.Context(), e, targets, output, started, maxAge)
+	if err != nil {
+		return err
+	}
 	st, err := store.NewBatch(output, started)
 	if err != nil {
 		return err
@@ -196,7 +218,7 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 			progress.Finish(r.Device.Mgmt, r.State == batch.StateSucceeded)
 		}
 	}
-	results, err := workflow.Collect(cmd.Context(), targets, st.Root(), workers, events, fetch)
+	results, err := workflow.Collect(cmd.Context(), targets, st.Root(), workers, events, reuse, fetch)
 	if progress != nil {
 		progress.Close()
 		if writeErr := progress.Err(); writeErr != nil {
@@ -513,7 +535,12 @@ func writeOutputReceipt(cmd *cobra.Command, path string, body []byte, detail map
 		_, err := cmd.OutOrStdout().Write(body)
 		return err
 	}
-	if err := os.WriteFile(path, body, 0o600); err != nil {
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return exit(ExitIncomplete, "导出目标须为普通文件")
+	} else if err != nil && !os.IsNotExist(err) {
+		return exit(ExitIncomplete, "%s", err)
+	}
+	if _, err := disk.WriteFile(cmd.Context(), path, body); err != nil {
 		return exit(ExitIncomplete, "%s", err)
 	}
 	if jsonRequested(cmd) {

@@ -81,7 +81,14 @@ func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOp
 	if err != nil {
 		return nil, err
 	}
-	targets := nxosTargets(inv, sel)
+	var targets []device.Device
+	if read.Mode() == cache.ModeLive && (cmd.Name() == "check" || cmd.Name() == "status") {
+		region, _ := cmd.Flags().GetString("region")
+		name, _ := cmd.Flags().GetString("switch")
+		targets = workflow.ScopeInspection(inv.All(), intent, sel, region, name, ff.bits)
+	} else {
+		targets = nxosTargets(inv, sel)
+	}
 	if len(targets) == 0 {
 		return nil, fmt.Errorf("所选环境没有匹配的 NX-OS 设备")
 	}
@@ -96,7 +103,8 @@ func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOp
 	if err != nil {
 		return nil, err
 	}
-	f := workflow.LiveFleet(ctx, intent, ff.bits, report.Results)
+	f := workflow.LiveFleet(ctx, intent, ff.bits, report.Results, cmd.Name() == "diff")
+	f.SourceEnvironment = profile.Name
 	for _, row := range report.Results {
 		if row.State != batch.StateSucceeded {
 			return f, exit(ExitIncomplete, "部分设备缺少所需证据")
