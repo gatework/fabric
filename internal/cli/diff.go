@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/netops/cache"
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/diff"
 	"github.com/gatework/netops/term"
@@ -24,7 +25,7 @@ func newDiff(e env) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "diff",
 		Short: "两次采集之间变了什么：逐台交换机的配置变更（按配置块）与运行状态变化（端口、OSPF、BGP EVPN、NVE、终端迁移）",
-		Long: "比较 --from 指定的旧快照与 --snapshot 指定的新快照（默认 fabric.yml 中的 snapshot）。\n" +
+		Long: "比较 --from 指定的旧快照与 --snapshot 指定的新快照；未固定新快照时，读取所选环境的已存观测。\n" +
 			"配置按配置块对比（ACL 条目顺序敏感），密码、community 等敏感内容已遮蔽；运行状态只在两份快照都采集到时比较，否则显示未采集。\n" +
 			"有变化的交换机按“丢失项多、变更行多”排序；--switch 或 -v 显示配置明细。有变化时退出码为 3。",
 		Example: "  fabric diff --environment lab --from PREVIOUS_ID --snapshot CURRENT_ID\n  fabric diff --environment lab --from PREVIOUS_ID --switch SHA2-BDR02",
@@ -41,16 +42,29 @@ func newDiff(e env) *cobra.Command {
 				}
 				req.Selector = &sel
 			}
+			var readErr error
+			var freshness []cache.Freshness
+			if req.To == "" {
+				network, _ := cmd.Flags().GetString("environment")
+				req.Current, readErr = environmentFleet(cmd, e, ff, ncli.ReadOptions{Environment: network, Offline: true}, nil)
+				if req.Current == nil {
+					return readErr
+				}
+				freshness = req.Current.Freshness
+			}
 			rep, err := workflow.Diff(cmd.Context(), req)
 			if err != nil {
 				return err
 			}
 			if asJSON {
-				if err := writeJSON(cmd, rep); err != nil {
+				if err := ncli.WriteCommandResult(cmd, rep, freshness); err != nil {
 					return err
 				}
 			} else {
 				printDiff(e.stdout, rep, from, verbose || only != "")
+			}
+			if readErr != nil {
+				return readErr
 			}
 			if slices.ContainsFunc(rep.Switches, delta.Switch.Changed) {
 				return exit(ExitFindings, "")
@@ -58,7 +72,7 @@ func newDiff(e env) *cobra.Command {
 			return nil
 		},
 	}
-	ff.bind(c, false)
+	ff.bindInputs(c)
 	c.Flags().StringArray("select", nil, "选择两份快照中的设备")
 	c.Flags().StringVar(&from, "from", "", "旧快照目录（对比基准）")
 	c.Flags().StringVar(&only, "switch", "", "只看一台交换机，并显示配置明细")

@@ -111,7 +111,7 @@ func TestCollectPublishesOriginalReceipts(t *testing.T) {
 		reply("show ip route summary vrf all", "IP Route Table for VRF default\r\n"))
 	root := t.TempDir()
 	var original capture.Capture
-	rows, err := workflow.Collect(t.Context(), []nd.Device{d}, root, 1, batch.Events[workflow.CollectResult]{}, func(ctx context.Context, member nd.Device) (capture.Capture, error) {
+	rows, err := workflow.Collect(t.Context(), []nd.Device{d}, root, 1, batch.Events[workflow.CollectResult]{}, nil, func(ctx context.Context, member nd.Device) (capture.Capture, error) {
 		c, err := netconnector.New(dialer, member).CollectCapture(ctx)
 		original = c
 		return c, err

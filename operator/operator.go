@@ -59,7 +59,7 @@ func tasks() []task {
 		{path: "parse", effect: "read", files: "file", required: "file", flags: "show"},
 		{path: "cache.import", effect: "collect", files: "file", required: "file"},
 		{path: "cache.import", action: "preview", effect: "read", files: "file", required: "file", fixed: []string{"--dry-run"}, description: "预览固定快照导入的成员、类型和摘要。"},
-		{path: "collect", effect: "collect", flags: "configured-members dry-run host parallel", files: "intent"},
+		{path: "collect", effect: "collect", flags: "configured-members dry-run host max-age parallel", files: "intent"},
 		{path: "collect", action: "preview", effect: "read", flags: "configured-members host", files: "intent", fixed: []string{"--dry-run"}, description: "只列出本次采集的清单目标。"},
 		{path: "settings.show", effect: "read"},
 		{path: "settings.validate", effect: "read", files: "file"},

@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"path/filepath"
 	"time"
 
@@ -38,9 +39,15 @@ type CollectResult struct {
 
 // Collect writes this attempt's receipts to a new batch directory. Each
 // device is published atomically, including any failed or partial responses.
-func Collect(ctx context.Context, targets []device.Device, root string, workers int, events batch.Events[CollectResult], fetch Collector) ([]CollectResult, error) {
+func Collect(ctx context.Context, targets []device.Device, root string, workers int, events batch.Events[CollectResult], reusable map[netip.Addr]capture.Capture, fetch Collector) ([]CollectResult, error) {
 	report, err := batch.Run(ctx, targets, batch.Options[CollectResult]{Workers: workers, Events: events, Task: func(ctx context.Context, d device.Device) (CollectResult, error) {
-		c, err := fetch(ctx, d)
+		c, ok := reusable[d.Mgmt]
+		var err error
+		source := cache.SourceReused
+		if !ok {
+			c, err = fetch(ctx, d)
+			source = cache.SourceCollected
+		}
 		if !c.Empty() {
 			key := cache.DeviceKey(d, d.Labels["view"])
 			if c.Host != d.Mgmt || c.DeviceKey != "" && c.DeviceKey != key {
@@ -71,7 +78,7 @@ func Collect(ctx context.Context, targets []device.Device, root string, workers 
 			// The fabric plan is conditional on the observed configuration.
 			// Attest the commands this session actually ran, including optional VRF reads.
 			const dim evidence.Dimension = "commands"
-			row.Receipt = ops.Receipt(d, ops.CommandSet{dim: commands}, []evidence.Dimension{dim}, c, cache.SourceCollected, err)
+			row.Receipt = ops.Receipt(d, ops.CommandSet{dim: commands}, []evidence.Dimension{dim}, c, source, err)
 			row.Receipt.Stored = true
 		}
 		return row, err

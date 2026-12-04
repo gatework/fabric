@@ -65,7 +65,7 @@ func TraceCollection(ctx context.Context, dbPath, collectionID, source, destinat
 		}
 		rows = append(rows, batch.Result[workflow.Observation]{Device: m.Device, Value: workflow.Observation{Capture: m.Capture}})
 	}
-	fleet := workflow.LiveFleet(ctx, nil, 24, rows)
+	fleet := workflow.LiveFleet(ctx, nil, 24, rows, false)
 	for i, m := range result.Members {
 		for _, sw := range fleet.Switches {
 			if sw.Mgmt.String() == m.Management {
