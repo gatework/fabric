@@ -29,7 +29,7 @@ func base() *device.Config {
 	c.Interfaces["Vlan100"] = device.Interface{Name: "Vlan100", Kind: device.KindSVI, Admin: device.AdminUp, VRF: "PROD",
 		Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.100.1/24")}, Anycast: true}
 	c.Interfaces["Ethernet1/1"] = device.Interface{Name: "Ethernet1/1", Kind: device.KindEthernet, Layer2: true,
-		Mode: fabric.PortTrunk, TrunkAllowed: set.New(set.Range[uint16]{Min: 100, Max: 100})}
+		Mode: fabric.PortTrunk, TrunkAllowed: new(set.New(set.Range[uint16]{Min: 100, Max: 100}))}
 	c.BGP = &device.BGP{ASN: 65001, VRFs: map[string]device.BGPVRF{"PROD": {AdvertiseL2VPN: true}}}
 	c.Management.NTP.Servers = []device.NTPServer{{Address: "192.0.2.1", VRF: "management"}}
 	return c
@@ -199,5 +199,45 @@ func TestDeltaLeavesPreexistingDrift(t *testing.T) {
 	}
 	if ops, err := plan.Delta(after, after, cfg, plan.Options{}); err != nil || len(ops) != 0 {
 		t.Errorf("no change: %v %v", refs(ops), err)
+	}
+}
+
+func TestPortOp_IndependentTrunkSnapshots(t *testing.T) {
+	t.Parallel()
+	const key = "Ethernet1/1"
+	cfg := base()
+	d := desired()
+	d.Ports[key] = plan.PortIntent{Mode: fabric.PortTrunk, VLANs: []fabric.VLAN{200}}
+	ops := plan.Diff(d, cfg, plan.Options{})
+	if len(ops) != 1 {
+		t.Fatal(refs(ops))
+	}
+	op, ok := ops[0].(plan.PortOp)
+	if !ok || op.Have == nil || op.Want == nil || op.Have.Allowed == nil || op.Want.Allowed == nil {
+		t.Fatalf("missing port snapshots: %v", ops)
+	}
+
+	after, err := plan.Simulate(cfg, ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []*device.Config{cfg.Clone(), after} {
+		if err := c.Interfaces[key].TrunkAllowed.UnmarshalText([]byte("300")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inverse, ok := op.Invert().(plan.PortOp)
+	if !ok || inverse.Have == nil || inverse.Want == nil {
+		t.Fatal("missing inverse port snapshots")
+	}
+	if err := inverse.Have.Allowed.UnmarshalText([]byte("500")); err != nil {
+		t.Fatal(err)
+	}
+	if err := op.Have.Allowed.UnmarshalText([]byte("400")); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Interfaces[key].TrunkAllowed.Compact() != "100" || op.Want.Allowed.Compact() != "100,200" ||
+		inverse.Want.Allowed.Compact() != "100" {
+		t.Fatal("replacing a VLAN set changed another snapshot")
 	}
 }

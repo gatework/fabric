@@ -12,9 +12,9 @@ import (
 )
 
 // Default pools when a region declares none.
-func defaultVLANs() *set.Set[uint16] { return set.New(set.Range[uint16]{Min: 2, Max: 3967}) }
+func defaultVLANs() set.Set[uint16] { return set.New(set.Range[uint16]{Min: 2, Max: 3967}) }
 
-func defaultL3VNIs() *set.Set[uint32] { return set.New(set.Range[uint32]{Min: 50000, Max: 59999}) }
+func defaultL3VNIs() set.Set[uint32] { return set.New(set.Range[uint32]{Min: 50000, Max: 59999}) }
 
 // AddNetwork adds a distributed anycast gateway: a VLAN mapped to an L2VNI
 // on every VTEP of the region (or the listed ones), routed in a tenant.
@@ -88,8 +88,8 @@ func orDash(s string) string {
 	return s
 }
 
-func usedVLANs(r *fabric.Region, obs *Observation) *set.Set[uint16] {
-	used := set.New[uint16]()
+func usedVLANs(r *fabric.Region, obs *Observation) set.Set[uint16] {
+	var used set.Builder[uint16]
 	for _, n := range r.Networks {
 		used.Add(uint16(n.VLAN), uint16(n.VLAN))
 	}
@@ -100,7 +100,7 @@ func usedVLANs(r *fabric.Region, obs *Observation) *set.Set[uint16] {
 		used.Add(uint16(v), uint16(v))
 	}
 	used.Add(1, 1)
-	return used
+	return used.Build()
 }
 
 func allocateVLAN(r *fabric.Region, obs *Observation, want fabric.VLAN, res *Result) (fabric.VLAN, error) {
@@ -113,7 +113,7 @@ func allocateVLAN(r *fabric.Region, obs *Observation, want fabric.VLAN, res *Res
 	}
 	pool := defaultVLANs()
 	if r.Underlay != nil && r.Underlay.Pools.VLANs != nil {
-		pool = r.Underlay.Pools.VLANs
+		pool = *r.Underlay.Pools.VLANs
 	}
 	v, err := numbering.Lowest(pool, used)
 	if err != nil {
@@ -225,7 +225,7 @@ func (q AddTenant) Apply(in *fabric.Intent, obs *Observation) (Result, error) {
 	}
 	vni := q.L3VNI
 	if vni == 0 {
-		used := set.New[uint32]()
+		var used set.Builder[uint32]
 		for _, t := range r.Tenants {
 			used.Add(uint32(t.L3VNI), uint32(t.L3VNI))
 		}
@@ -236,9 +236,9 @@ func (q AddTenant) Apply(in *fabric.Intent, obs *Observation) (Result, error) {
 		}
 		pool := defaultL3VNIs()
 		if r.Underlay != nil && r.Underlay.Pools.L3VNIs != nil {
-			pool = r.Underlay.Pools.L3VNIs
+			pool = *r.Underlay.Pools.L3VNIs
 		}
-		v, err := numbering.Lowest(pool, used)
+		v, err := numbering.Lowest(pool, used.Build())
 		if err != nil {
 			return res, err
 		}

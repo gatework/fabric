@@ -171,7 +171,7 @@ func pools(r *fabric.Region, switches []*device.Switch) []Usage {
 	return out
 }
 
-func size16(s *set.Set[uint16]) int {
+func size16(s set.Set[uint16]) int {
 	n, _ := s.Size()
 	return int(n)
 }
@@ -179,22 +179,22 @@ func size16(s *set.Set[uint16]) int {
 func vlanPool(r *fabric.Region) Usage {
 	pool := set.New(set.Range[uint16]{Min: 2, Max: 3967})
 	if r.Underlay != nil && r.Underlay.Pools.VLANs != nil {
-		pool = r.Underlay.Pools.VLANs
+		pool = *r.Underlay.Pools.VLANs
 	}
-	used := set.New[uint16]()
+	var used set.Builder[uint16]
 	for _, n := range r.Networks {
 		used.Add(uint16(n.VLAN), uint16(n.VLAN))
 	}
 	for _, t := range r.Tenants {
 		used.Add(uint16(t.VLAN), uint16(t.VLAN))
 	}
-	return Usage{Name: "VLAN", Used: size16(pool.Intersection(used)), Total: size16(pool)}
+	return Usage{Name: "VLAN", Used: size16(pool.Intersection(used.Build())), Total: size16(pool)}
 }
 
 func l3vniPool(r *fabric.Region) Usage {
 	pool := set.New(set.Range[uint32]{Min: 50000, Max: 59999})
 	if r.Underlay != nil && r.Underlay.Pools.L3VNIs != nil {
-		pool = r.Underlay.Pools.L3VNIs
+		pool = *r.Underlay.Pools.L3VNIs
 	}
 	used := 0
 	for _, t := range r.Tenants {
@@ -226,7 +226,7 @@ func linkPool(r *fabric.Region) Usage {
 func portChannelPool(r *fabric.Region, switches []*device.Switch) Usage {
 	total := 4096
 	if r.Underlay != nil && r.Underlay.Pools.PortChannels != nil {
-		total = size16(r.Underlay.Pools.PortChannels)
+		total = size16(*r.Underlay.Pools.PortChannels)
 	}
 	most := 0
 	for _, sw := range switches {

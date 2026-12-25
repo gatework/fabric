@@ -91,21 +91,22 @@ func portActive(obs *Observation, sw, port string) error {
 	return nil
 }
 
-func portChannelPool(r *fabric.Region) *set.Set[uint16] {
+func portChannelPool(r *fabric.Region) set.Set[uint16] {
 	if r.Underlay != nil && r.Underlay.Pools.PortChannels != nil {
-		return r.Underlay.Pools.PortChannels
+		return *r.Underlay.Pools.PortChannels
 	}
 	return set.New(set.Range[uint16]{Min: 1, Max: 4096})
 }
 
 // lowestPortChannel returns the lowest bundle number free on every switch.
 func lowestPortChannel(r *fabric.Region, obs *Observation, switches []string) (int, error) {
-	n, err := numbering.Lowest(portChannelPool(r), usedPortChannels(r, obs, switches))
+	var used set.Builder[uint16]
+	collectPortChannels(&used, r, obs, switches)
+	n, err := numbering.Lowest(portChannelPool(r), used.Build())
 	return int(n), err
 }
 
-func usedPortChannels(r *fabric.Region, obs *Observation, switches []string) *set.Set[uint16] {
-	used := set.New[uint16]()
+func collectPortChannels(used *set.Builder[uint16], r *fabric.Region, obs *Observation, switches []string) {
 	mark := func(n int) {
 		if n > 0 && n <= 4096 {
 			used.Add(uint16(n), uint16(n))
@@ -129,7 +130,6 @@ func usedPortChannels(r *fabric.Region, obs *Observation, switches []string) *se
 	for _, sw := range switches {
 		observedPortChannels(obs, sw, mark)
 	}
-	return used
 }
 
 func observedPortChannels(obs *Observation, sw string, mark func(int)) {
@@ -248,11 +248,7 @@ func (q AssignPort) Apply(in *fabric.Intent, obs *Observation) (Result, error) {
 }
 
 func vlanText(vlans []fabric.VLAN) string {
-	s := numbering.Of[uint16]()
-	for _, v := range vlans {
-		s.Add(uint16(v), uint16(v))
-	}
-	return "VLAN " + s.Compact()
+	return "VLAN " + numbering.Of(vlans...).Compact()
 }
 
 func descText(d string) string {

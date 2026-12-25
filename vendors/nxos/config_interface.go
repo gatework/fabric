@@ -173,7 +173,7 @@ func trunkAllowed(i *device.Interface, c *node) bool {
 			i.TrunkAllowed = nil
 			return true
 		case "none":
-			i.TrunkAllowed = set.New[uint16]()
+			i.TrunkAllowed = new(set.Set[uint16])
 			return true
 		}
 	}
@@ -192,18 +192,20 @@ func trunkAllowed(i *device.Interface, c *node) bool {
 	if hi, _ := list.Max(); hi > 4094 {
 		return false
 	}
-	cur := i.TrunkAllowed
-	if cur == nil || op == "except" {
-		cur = set.New(set.Range[uint16]{Min: 1, Max: 4094})
+	if modifier {
+		var current set.Set[uint16]
+		if i.TrunkAllowed == nil || op == "except" {
+			current = set.New(set.Range[uint16]{Min: 1, Max: 4094})
+		} else {
+			current = *i.TrunkAllowed
+		}
+		if op == "add" {
+			list = current.Union(list)
+		} else {
+			list = current.Difference(list)
+		}
 	}
-	switch op {
-	case "add":
-		i.TrunkAllowed = cur.Union(list)
-	case "remove", "except":
-		i.TrunkAllowed = cur.Difference(list)
-	default:
-		i.TrunkAllowed = list
-	}
+	i.TrunkAllowed = &list
 	return true
 }
 

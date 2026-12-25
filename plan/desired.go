@@ -285,22 +285,21 @@ func mergeVLANs(have Port, want PortIntent) Port {
 		return out
 	}
 	out := Port{Mode: fabric.PortTrunk, Native: have.Native}
-	need := set.New[uint16]()
-	for _, v := range want.VLANs {
-		need.Add(uint16(v), uint16(v))
-	}
-	switch {
-	case want.Exact:
+	var b set.Builder[uint16]
+	if want.Exact {
 		out.Native = want.Native
-		if !want.AllVLANs {
-			out.Allowed = need
+		if want.AllVLANs {
+			return out
 		}
-	case have.Mode != fabric.PortTrunk:
-		out.Allowed = need
-	case have.Allowed == nil:
-		out.Allowed = nil
-	default:
-		out.Allowed = have.Allowed.Union(need)
+	} else if have.Mode == fabric.PortTrunk {
+		if have.Allowed == nil {
+			return out
+		}
+		b.AddSet(*have.Allowed)
 	}
+	for _, v := range want.VLANs {
+		b.Add(uint16(v), uint16(v))
+	}
+	out.Allowed = new(b.Build())
 	return out
 }

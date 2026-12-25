@@ -199,3 +199,63 @@ func FuzzParseConfig(f *testing.F) {
 		_ = cfg.Clone()
 	})
 }
+
+func TestParseConfig_TrunkLists(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		clauses    []string
+		all        bool
+		carries100 bool
+		want       string
+	}{
+		{name: "unset", all: true, carries100: true},
+		{name: "reset to all", clauses: []string{"100", "all"}, all: true, carries100: true},
+		{name: "none", clauses: []string{"none"}},
+		{name: "remove last", clauses: []string{"100", "remove 100"}},
+		{name: "incremental", clauses: []string{"none", "add 100-102", "add 104", "remove 101"}, want: "100,102,104", carries100: true},
+		{name: "except replaces the list", clauses: []string{"100", "except 2-4093"}, want: "1,4094"},
+		{name: "remove from all", clauses: []string{"remove 100-300"}, want: "1-99,301-4094"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			text := "interface Ethernet1/1\n  switchport mode trunk\n"
+			for _, clause := range tc.clauses {
+				text += "  switchport trunk allowed vlan " + clause + "\n"
+			}
+			cfg, err := nxos.ParseConfig(t.Context(), text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			port := cfg.Interfaces["Ethernet1/1"]
+			if len(port.Unsupported) != 0 || port.AllowedSet != (len(tc.clauses) > 0) ||
+				(port.TrunkAllowed == nil) != tc.all {
+				t.Fatalf("configured status or allowed list changed: %+v", port)
+			}
+			if !tc.all && port.TrunkAllowed.Compact() != tc.want {
+				t.Fatalf("allowed = %q, want %q", port.TrunkAllowed.Compact(), tc.want)
+			}
+			if port.Carries(100) != tc.carries100 {
+				t.Fatalf("incorrect VLAN 100 membership for %v", tc.clauses)
+			}
+		})
+	}
+}
+
+func TestParseConfig_InfraVLANs(t *testing.T) {
+	t.Parallel()
+	cfg, err := nxos.ParseConfig(t.Context(), "system nve infra-vlans 3-5\nsystem nve infra-vlans 1-3,20\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied := cfg.Clone()
+	if copied.NVEInfraVLANs == nil || copied.NVEInfraVLANs.Compact() != "1-5,20" {
+		t.Fatalf("infra VLANs = %v", copied.NVEInfraVLANs)
+	}
+	if err := copied.NVEInfraVLANs.UnmarshalText([]byte("30")); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.NVEInfraVLANs.Compact() != "1-5,20" {
+		t.Fatal("replacing the copied VLAN set changed the source")
+	}
+}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/gatework/netops/change"
 	ndevice "github.com/gatework/netops/device"
+	"github.com/gatework/netops/set"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -186,4 +187,46 @@ func texts(cs []change.Command) []string {
 		out[i] = c.Text
 	}
 	return out
+}
+
+func TestRenderAllowed_RoundTrip(t *testing.T) {
+	t.Parallel()
+	const port = "Ethernet1/1"
+	const base = "interface " + port + "\n  switchport mode trunk\n  switchport trunk allowed vlan "
+	for _, tc := range []struct {
+		have     string
+		want     *set.Set[uint16]
+		commands []string
+	}{
+		{"all", new(set.Set[uint16]), []string{"none"}},
+		{"none", nil, []string{"all"}},
+		{"10-12", new(set.New(set.Range[uint16]{Min: 11, Max: 13})), []string{"add 13", "remove 10"}},
+		{"10-12", new(set.Set[uint16]), []string{"remove 10-12"}},
+	} {
+		t.Run(tc.have+" to "+strings.Join(tc.commands, ", "), func(t *testing.T) {
+			t.Parallel()
+			cfg, err := nxos.ParseConfig(t.Context(), base+tc.have+"\n")
+			if err != nil {
+				t.Fatal(err)
+			}
+			op := plan.PortOp{
+				Interface: port,
+				Have:      &plan.Port{Mode: fabric.PortTrunk, Allowed: cfg.Interfaces[port].TrunkAllowed},
+				Want:      &plan.Port{Mode: fabric.PortTrunk, Allowed: tc.want},
+			}
+			ops := []plan.Op{op}
+			script, err := nxos.RenderConfig(ops)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, clause := range tc.commands {
+				if !strings.Contains(script, "switchport trunk allowed vlan "+clause+"\n") {
+					t.Fatalf("missing %q in %q", clause, script)
+				}
+			}
+			if err := nxos.VerifyCommands(t.Context(), cfg, ops); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }

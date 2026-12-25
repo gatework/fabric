@@ -72,7 +72,7 @@ func (c *Config) Clone() *Config {
 	out.Features = maps.Clone(c.Features)
 	out.TCAMRegions = maps.Clone(c.TCAMRegions)
 	if c.NVEInfraVLANs != nil {
-		out.NVEInfraVLANs = c.NVEInfraVLANs.Clone()
+		out.NVEInfraVLANs = new(*c.NVEInfraVLANs)
 	}
 	out.VLANs = maps.Clone(c.VLANs)
 	out.VRFs = make(map[string]VRF, len(c.VRFs))
@@ -209,9 +209,11 @@ type Interface struct {
 	ModeSet    bool `json:"mode_set,omitempty"`
 	AllowedSet bool `json:"allowed_set,omitempty"`
 	// Unsupported names interface settings that cannot be used in a server-port template.
-	Unsupported  []string         `json:"unsupported,omitempty"`
-	Mode         fabric.PortMode  `json:"mode"`
-	AccessVLAN   fabric.VLAN      `json:"access_vlan,omitempty"`
+	Unsupported []string        `json:"unsupported,omitempty"`
+	Mode        fabric.PortMode `json:"mode"`
+	AccessVLAN  fabric.VLAN     `json:"access_vlan,omitempty"`
+	// TrunkAllowed is nil for all VLANs and non-nil but empty for none.
+	// AllowedSet distinguishes explicit "all" from an absent clause.
 	TrunkAllowed *set.Set[uint16] `json:"trunk_allowed,omitempty"`
 	NativeVLAN   fabric.VLAN      `json:"native_vlan,omitempty"`
 	ChannelGroup int              `json:"channel_group,omitempty"`
@@ -349,7 +351,7 @@ func (i Interface) clone() Interface {
 	i.Secondary = slices.Clone(i.Secondary)
 	i.DHCPRelays = slices.Clone(i.DHCPRelays)
 	if i.TrunkAllowed != nil {
-		i.TrunkAllowed = i.TrunkAllowed.Clone()
+		i.TrunkAllowed = new(*i.TrunkAllowed)
 	}
 	if i.OSPF != nil {
 		o := *i.OSPF

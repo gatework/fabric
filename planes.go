@@ -24,7 +24,7 @@ func (p AccessPolicy) PlaneVLANs(networks []VLAN) ([]VLAN, error) {
 		return nil, nil
 	}
 	seen := map[string]bool{}
-	claimed := set.New[uint16]()
+	var claimed set.Set[uint16]
 	for field := range strings.SplitSeq(p.Plane, ";") {
 		name, ranges, ok := strings.Cut(field, "=")
 		name = strings.TrimSpace(name)
@@ -40,7 +40,7 @@ func (p AccessPolicy) PlaneVLANs(networks []VLAN) ([]VLAN, error) {
 				return nil, fmt.Errorf("%w: plane %s VLAN out of range", ErrInvalid, name)
 			}
 		}
-		if !claimed.Intersection(ids).IsEmpty() {
+		if claimed.Overlaps(ids) {
 			return nil, fmt.Errorf("%w: plane %s overlaps another plane", ErrInvalid, name)
 		}
 		claimed = claimed.Union(ids)

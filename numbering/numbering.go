@@ -6,21 +6,17 @@ import (
 	"net/netip"
 	"slices"
 
-	"go4.org/netipx"
-
 	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/set/ipset"
 )
 
 // ErrExhausted reports a pool without a free value.
 var ErrExhausted = errors.New("numbering: pool exhausted")
 
 // Lowest returns the lowest value of pool that is not in used.
-func Lowest[T set.Integer](pool, used *set.Set[T]) (T, error) {
-	free := pool
-	if used != nil {
-		free = pool.Difference(used)
-	}
-	v, ok := free.Min()
+// Pass an empty set when no numbers have been allocated.
+func Lowest[T set.Integer](pool, used set.Set[T]) (T, error) {
+	v, ok := pool.Difference(used).Min()
 	if !ok {
 		return v, fmt.Errorf("%w: %s", ErrExhausted, pool.Compact())
 	}
@@ -28,18 +24,18 @@ func Lowest[T set.Integer](pool, used *set.Set[T]) (T, error) {
 }
 
 // Of builds a set from single values.
-func Of[T set.Integer](values ...T) *set.Set[T] {
-	s := set.New[T]()
+func Of[T set.Integer](values ...T) set.Set[T] {
+	var b set.Builder[T]
 	for _, v := range values {
-		s.Add(v, v)
+		b.Add(v, v)
 	}
-	return s
+	return b.Build()
 }
 
 // Addresses allocates from one prefix.
 type Addresses struct {
 	prefix netip.Prefix
-	free   []netipx.IPRange // sorted, disjoint; reservations only shrink these ranges
+	free   []ipset.Range // sorted, disjoint; reservations only shrink these ranges
 }
 
 // NewAddresses returns a pool over prefix with the given addresses taken.
@@ -48,18 +44,21 @@ func NewAddresses(prefix netip.Prefix, used []netip.Addr) (*Addresses, error) {
 		return nil, fmt.Errorf("numbering: no pool prefix")
 	}
 	prefix = prefix.Masked()
-	var b netipx.IPSetBuilder
-	b.AddPrefix(prefix)
-	for _, addr := range used {
-		if prefix.Contains(addr) {
-			b.Remove(addr)
-		}
-	}
-	free, err := b.IPSet()
+	pool, err := ipset.New(prefix)
 	if err != nil {
 		return nil, err
 	}
-	return &Addresses{prefix: prefix, free: free.Ranges()}, nil
+	var b ipset.Builder
+	for _, addr := range used {
+		if prefix.Contains(addr) {
+			b.AddAddr(addr)
+		}
+	}
+	occupied, err := b.Build()
+	if err != nil {
+		return nil, err
+	}
+	return &Addresses{prefix: prefix, free: pool.Difference(occupied).Ranges()}, nil
 }
 
 // Host returns the lowest free address after the network address and reserves it.
@@ -70,7 +69,9 @@ func (p *Addresses) Host() (netip.Addr, error) {
 			addr = addr.Next()
 		}
 		if r.Contains(addr) {
-			p.reserve(i, addr, addr)
+			if err := p.reserve(i, addr, addr); err != nil {
+				return netip.Addr{}, err
+			}
 			return addr, nil
 		}
 	}
@@ -84,36 +85,53 @@ func (p *Addresses) Subnet(bits int) (netip.Prefix, error) {
 	}
 	for i, r := range p.free {
 		sub := netip.PrefixFrom(r.From(), bits).Masked()
-		block := netipx.RangeOfPrefix(sub)
+		block, err := ipset.RangeOfPrefix(sub)
+		if err != nil {
+			return netip.Prefix{}, err
+		}
 		if block.From() != r.From() {
 			next := block.To().Next()
 			if !r.Contains(next) {
 				continue
 			}
 			sub = netip.PrefixFrom(next, bits)
-			block = netipx.RangeOfPrefix(sub)
+			block, err = ipset.RangeOfPrefix(sub)
+			if err != nil {
+				return netip.Prefix{}, err
+			}
 		}
 		if r.Contains(block.To()) {
-			p.reserve(i, block.From(), block.To())
+			if err := p.reserve(i, block.From(), block.To()); err != nil {
+				return netip.Prefix{}, err
+			}
 			return sub, nil
 		}
 	}
 	return netip.Prefix{}, fmt.Errorf("%w: no free /%d in %s", ErrExhausted, bits, p.prefix)
 }
 
-func (p *Addresses) reserve(i int, first, last netip.Addr) {
+// reserve removes a block inside a single free range. Compute both
+// remainders before changing the pool, including at address-family edges.
+func (p *Addresses) reserve(i int, first, last netip.Addr) error {
 	r := p.free[i]
-	switch {
-	case first == r.From() && last == r.To():
-		p.free = slices.Delete(p.free, i, i+1)
-	case first == r.From():
-		p.free[i] = netipx.IPRangeFrom(last.Next(), r.To())
-	case last == r.To():
-		p.free[i] = netipx.IPRangeFrom(r.From(), first.Prev())
-	default:
-		p.free[i] = netipx.IPRangeFrom(r.From(), first.Prev())
-		p.free = slices.Insert(p.free, i+1, netipx.IPRangeFrom(last.Next(), r.To()))
+	var parts [2]ipset.Range
+	remaining := parts[:0]
+	if r.From().Less(first) {
+		left, err := ipset.NewRange(r.From(), first.Prev())
+		if err != nil {
+			return err
+		}
+		remaining = append(remaining, left)
 	}
+	if last.Less(r.To()) {
+		right, err := ipset.NewRange(last.Next(), r.To())
+		if err != nil {
+			return err
+		}
+		remaining = append(remaining, right)
+	}
+	p.free = slices.Replace(p.free, i, i+1, remaining...)
+	return nil
 }
 
 // LinkEnds returns the two usable addresses of a /31 or /30 link subnet.

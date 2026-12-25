@@ -599,10 +599,10 @@ func renderAllowed(s *script, have, want plan.Port, fresh bool) {
 	case fresh || have.Allowed == nil:
 		s.add(1, "switchport trunk allowed vlan %s", allowedText(want.Allowed))
 	default:
-		if add := want.Allowed.Difference(have.Allowed); !add.IsEmpty() {
+		if add := want.Allowed.Difference(*have.Allowed); !add.IsEmpty() {
 			s.add(1, "switchport trunk allowed vlan add %s", add.Compact())
 		}
-		if del := have.Allowed.Difference(want.Allowed); !del.IsEmpty() {
+		if del := have.Allowed.Difference(*want.Allowed); !del.IsEmpty() {
 			s.add(1, "switchport trunk allowed vlan remove %s", del.Compact())
 		}
 	}

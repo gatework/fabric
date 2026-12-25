@@ -68,6 +68,7 @@ type Peering struct {
 }
 
 // Pools are the address and number ranges allocation draws from.
+// A nil number pool selects the default. An empty set prevents allocation.
 type Pools struct {
 	RouterID    Prefix `yaml:"router_id" json:"router_id"`
 	VTEP        Prefix `yaml:"vtep" json:"vtep"`
