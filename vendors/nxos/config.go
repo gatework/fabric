@@ -11,6 +11,7 @@ import (
 
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/set"
 
 	"github.com/gatework/fabric/device"
 )
@@ -34,16 +35,24 @@ func ParseConfig(ctx context.Context, text string) (*device.Config, error) {
 	cfg := device.NewConfig()
 	cfg.Fingerprint = string(evidence.DigestString(fingerprintText(text)))
 	cfg.Management.DomainLookup = true
-	p := &configParser{cfg: cfg}
-	for _, n := range buildTree(content) {
-		p.top(n)
-	}
+	p := configParser{cfg: cfg}
+	p.parse(content)
 	return cfg, nil
 }
 
 type configParser struct {
 	cfg    *device.Config
-	replay bool // configuration commands can replace observed addresses
+	replay bool                 // configuration commands can replace observed addresses
+	infra  *set.Builder[uint16] // nil until the first valid infra-vlans clause
+}
+
+func (p *configParser) parse(content *parse.Content) {
+	for _, n := range buildTree(content) {
+		p.top(n)
+	}
+	if p.infra != nil {
+		p.cfg.NVEInfraVLANs = new(p.infra.Build())
+	}
 }
 
 func (p *configParser) unparsed(n *node) {

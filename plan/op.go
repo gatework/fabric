@@ -652,7 +652,7 @@ func portOf(i device.Interface) Port {
 	if i.Mode == fabric.PortTrunk {
 		p.Access = 0
 		if i.TrunkAllowed != nil {
-			p.Allowed = i.TrunkAllowed.Clone()
+			p.Allowed = new(*i.TrunkAllowed)
 		}
 	}
 	return p
@@ -665,7 +665,7 @@ func applyPort(i *device.Interface, p Port) {
 	if p.Mode == fabric.PortAccess {
 		i.AccessVLAN = p.Access
 	} else if p.Allowed != nil {
-		i.TrunkAllowed = p.Allowed.Clone()
+		i.TrunkAllowed = new(*p.Allowed)
 	} else {
 		i.TrunkAllowed = nil
 	}
@@ -725,8 +725,22 @@ func (o PortOp) Apply(cfg *device.Config) error {
 	return nil
 }
 
-// Invert returns the operation that restores Have.
-func (o PortOp) Invert() Op { return PortOp{Interface: o.Interface, Have: o.Want, Want: o.Have} }
+// Invert returns the operation that restores Have. Decoding a new VLAN list
+// into either operation leaves the other operation unchanged.
+func (o PortOp) Invert() Op {
+	return PortOp{Interface: o.Interface, Have: clonePort(o.Want), Want: clonePort(o.Have)}
+}
+
+func clonePort(p *Port) *Port {
+	if p == nil {
+		return nil
+	}
+	out := *p
+	if p.Allowed != nil {
+		out.Allowed = new(*p.Allowed)
+	}
+	return &out
+}
 
 // Current reports whether cfg still holds the planned Have state.
 func (o PortOp) Current(cfg *device.Config) error {
@@ -751,7 +765,7 @@ func portEqual(a, b Port) bool {
 	if a.Allowed == nil || b.Allowed == nil {
 		return a.Allowed == nil && b.Allowed == nil
 	}
-	return a.Allowed.Equal(b.Allowed)
+	return a.Allowed.Equal(*b.Allowed)
 }
 
 // Holds reports whether cfg shows the Want state.

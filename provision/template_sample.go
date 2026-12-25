@@ -234,7 +234,7 @@ func memberConflict(po, m device.Interface) string {
 		return "MTU"
 	}
 	if m.AllowedSet {
-		if (m.TrunkAllowed == nil) != (po.TrunkAllowed == nil) || m.TrunkAllowed != nil && !m.TrunkAllowed.Equal(po.TrunkAllowed) {
+		if (m.TrunkAllowed == nil) != (po.TrunkAllowed == nil) || m.TrunkAllowed != nil && !m.TrunkAllowed.Equal(*po.TrunkAllowed) {
 			return "trunk 放行列表"
 		}
 	}

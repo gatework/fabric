@@ -263,7 +263,7 @@ func TestSheetRejectsReservedVLANsAndWrongHostname(t *testing.T) {
 	sw.Config.VLANs[501] = device.VLAN{}
 	sw.Config.Interfaces["Vlan501"] = device.Interface{IPForward: true}
 	sw.Config.VLANs[502] = device.VLAN{}
-	sw.Config.NVEInfraVLANs = numbering.Of[uint16](502)
+	sw.Config.NVEInfraVLANs = new(numbering.Of[uint16](502))
 	obs := provision.NewObservation([]*device.Switch{sw})
 	for _, vlan := range []string{"999", "500", "501", "502"} {
 		link := provision.AccessLink{VLANs: vlan, Members: []provision.AccessMember{{Switch: leafA, Port: "auto"}}}

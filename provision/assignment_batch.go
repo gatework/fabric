@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/gatework/netops/set"
+
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/numbering"
@@ -308,7 +310,8 @@ func peerAddress(override, fallback fabric.Addr) string {
 }
 
 func (b assignmentBatch) bundleNumber(r *fabric.Region, names []string, requested int) (int, error) {
-	used := usedPortChannels(r, b.obs, names)
+	var used set.Builder[uint16]
+	collectPortChannels(&used, r, b.obs, names)
 	for _, l := range r.Links {
 		for _, end := range []fabric.LinkEnd{l.A, l.B} {
 			if slices.Contains(names, end.Switch) {
@@ -322,7 +325,7 @@ func (b assignmentBatch) bundleNumber(r *fabric.Region, names []string, requeste
 	pool := portChannelPool(r)
 	if requested > 0 {
 		n := uint16(requested) // previously checked by AccessLink.attachment
-		if used.Contains(n) || !pool.Contains(n) {
+		if used.Build().Contains(n) || !pool.Contains(n) {
 			return 0, fmt.Errorf("%w: port-channel %d unavailable on %s", ErrInUse, requested, strings.Join(names, ","))
 		}
 		return requested, nil
@@ -332,6 +335,6 @@ func (b assignmentBatch) bundleNumber(r *fabric.Region, names []string, requeste
 			used.Add(uint16(n), uint16(n))
 		}
 	}
-	n, err := numbering.Lowest(pool, used)
+	n, err := numbering.Lowest(pool, used.Build())
 	return int(n), err
 }

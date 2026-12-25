@@ -54,9 +54,7 @@ func VerifyCommands(ctx context.Context, baseline *device.Config, ops []plan.Op)
 		return fmt.Errorf("%w: %w", ErrMalformed, err)
 	}
 	p := configParser{cfg: baseline.Clone(), replay: true}
-	for _, block := range buildTree(content) {
-		p.top(block)
-	}
+	p.parse(content)
 	for _, op := range ops {
 		if err := op.Holds(p.cfg); err != nil {
 			return fmt.Errorf("nxos: rendered commands: %w", err)

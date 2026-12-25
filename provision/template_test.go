@@ -25,7 +25,7 @@ func templateSwitch(name, source, dest string) *device.Switch {
 		i := device.Interface{Name: port, Kind: device.KindEthernet, Layer2: true, AccessVLAN: 100}
 		if n%2 == 0 {
 			i.Mode, i.AccessVLAN, i.NativeVLAN = fabric.PortTrunk, 0, 101
-			i.TrunkAllowed = set.New(set.Range[uint16]{Min: 100, Max: 102})
+			i.TrunkAllowed = new(set.New(set.Range[uint16]{Min: 100, Max: 102}))
 		}
 		if n > 2 {
 			i.Name, i.Kind = po, device.KindPortChannel

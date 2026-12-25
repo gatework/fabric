@@ -22,11 +22,13 @@ func (p *configParser) infraVLANs(n *node) {
 		p.unparsed(n)
 		return
 	}
-	if p.cfg.NVEInfraVLANs == nil {
-		p.cfg.NVEInfraVLANs = s
-		return
+	if p.infra == nil {
+		p.infra = new(set.Builder[uint16])
+		if p.cfg.NVEInfraVLANs != nil {
+			p.infra.AddSet(*p.cfg.NVEInfraVLANs)
+		}
 	}
-	p.cfg.NVEInfraVLANs.Merge(s)
+	p.infra.AddSet(s)
 }
 
 func parseVLANList(text string) ([]fabric.VLAN, error) {

@@ -13,7 +13,14 @@ import (
 func TestLowest(t *testing.T) {
 	t.Parallel()
 	pool := set.New(set.Range[uint16]{Min: 1, Max: 5})
-	if v, err := numbering.Lowest(pool, numbering.Of[uint16](1, 2, 4)); err != nil || v != 3 {
+	var empty set.Set[uint16]
+	if v, err := numbering.Lowest(pool, empty); err != nil || v != 1 {
+		t.Fatalf("no used numbers: %d %v", v, err)
+	}
+	if _, err := numbering.Lowest(empty, empty); !errors.Is(err, numbering.ErrExhausted) {
+		t.Fatalf("empty pool: %v", err)
+	}
+	if v, err := numbering.Lowest(pool, numbering.Of[uint16](4, 2, 1, 2)); err != nil || v != 3 {
 		t.Fatalf("lowest = %d %v", v, err)
 	}
 	if _, err := numbering.Lowest(pool, pool); !errors.Is(err, numbering.ErrExhausted) {

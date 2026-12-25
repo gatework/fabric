@@ -257,15 +257,15 @@ func (q PairVPC) pair(r *fabric.Region, obs *Observation, used []netip.Addr, res
 	return nil
 }
 
-func domainPool(r *fabric.Region) *set.Set[uint16] {
+func domainPool(r *fabric.Region) set.Set[uint16] {
 	if r.Underlay != nil && r.Underlay.Pools.VPCDomains != nil {
-		return r.Underlay.Pools.VPCDomains
+		return *r.Underlay.Pools.VPCDomains
 	}
 	return set.New(set.Range[uint16]{Min: 1, Max: 1000})
 }
 
-func usedDomains(r *fabric.Region, obs *Observation) *set.Set[uint16] {
-	used := set.New[uint16]()
+func usedDomains(r *fabric.Region, obs *Observation) set.Set[uint16] {
+	var used set.Builder[uint16]
 	for _, p := range r.VPCPairs {
 		used.Add(uint16(p.Domain), uint16(p.Domain))
 	}
@@ -274,7 +274,7 @@ func usedDomains(r *fabric.Region, obs *Observation) *set.Set[uint16] {
 			used.Add(uint16(cfg.VPC.ID), uint16(cfg.VPC.ID))
 		}
 	}
-	return used
+	return used.Build()
 }
 
 // RemoveSwitch retires a switch. It refuses while host ports are assigned
