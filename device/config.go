@@ -4,6 +4,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"strings"
 
 	"github.com/gatework/netops/set"
 
@@ -64,6 +65,27 @@ func NewConfig() *Config {
 		RouteMaps:   map[string]int{},
 		TCAMRegions: map[string]int{},
 	}
+}
+
+// MatchesIdentity checks the inventory hostname and management address.
+// Inventory is authoritative if the switch omits management addresses.
+func (c *Config) MatchesIdentity(name string, mgmt netip.Addr) bool {
+	if c == nil || name == "" || !strings.EqualFold(c.Hostname, name) || !mgmt.IsGlobalUnicast() {
+		return false
+	}
+	observed := false
+	for _, port := range c.Interfaces {
+		if port.Kind != KindMgmt {
+			continue
+		}
+		for _, addr := range port.Addresses {
+			observed = true
+			if addr.Addr().Unmap() == mgmt.Unmap() {
+				return true
+			}
+		}
+	}
+	return !observed
 }
 
 // Clone returns a deep copy.

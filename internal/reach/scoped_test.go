@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/gatework/netops/evidence"
+
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/endpoint"
@@ -35,5 +37,25 @@ func TestRoutingScopeChoosesHistoricalAttachment(t *testing.T) {
 	}
 	if _, err := x.TraceScoped(string(mac), string(mac), "unknown", "red"); !errors.Is(err, reach.ErrIncomplete) {
 		t.Fatalf("missing VRF: %v", err)
+	}
+}
+
+func TestSameVNIInDifferentRegionsIsNotBridged(t *testing.T) {
+	t.Parallel()
+	var regions []endpoint.Region
+	var switches []*device.Switch
+	macs := []fabric.MAC{"0000.0000.0001", "0000.0000.0002"}
+	for i, name := range []string{"west", "east"} {
+		sw := &device.Switch{Identity: device.Identity{Name: "leaf-" + name, Region: name},
+			Config: &device.Config{VLANs: map[fabric.VLAN]device.VLAN{10: {VNI: 10010}}}}
+		sw.Coverage = sw.Coverage.With(device.DimMACs, evidence.StatusComplete)
+		sw.State.MACs = []device.MACEntry{{VLAN: 10, MAC: macs[i], Port: "Ethernet1/2"}}
+		regions = append(regions, endpoint.Region{Name: name, Switches: []*device.Switch{sw}})
+		switches = append(switches, sw)
+	}
+	f := reach.Fabric{Index: endpoint.Build(regions), Switches: switches}
+	got, err := f.Trace(string(macs[0]), string(macs[1]))
+	if err != nil || got.Mode != reach.ModeUnknown {
+		t.Fatalf("cross-region trace %+v/%v", got, err)
 	}
 }

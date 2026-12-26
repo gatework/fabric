@@ -97,7 +97,7 @@ func Precheck(ctx context.Context, p *Plan, before *device.Config) error {
 	if p == nil || p.bound == nil || before == nil || plan.Fingerprint(before) != p.Baseline() {
 		return change.ErrDrifted
 	}
-	if !matchesIdentity(before, p.Target().Name, p.Target().Mgmt) {
+	if !before.MatchesIdentity(p.Target().Name, p.Target().Mgmt) {
 		return change.ErrDrifted
 	}
 	if ready, err := p.bound.Precheck(before); err != nil || ready != change.Ready {
@@ -134,7 +134,7 @@ func Verify(ctx context.Context, p *Plan, before, after *device.Config) error {
 	if err := Precheck(ctx, p, before); err != nil {
 		return err
 	}
-	if after == nil || !matchesIdentity(after, p.Target().Name, p.Target().Mgmt) {
+	if after == nil || !after.MatchesIdentity(p.Target().Name, p.Target().Mgmt) {
 		return change.ErrUnverified
 	}
 	if _, err := p.bound.Verify(before, after); err != nil {
@@ -185,4 +185,25 @@ func (p *Plan) validScope() bool {
 	rendered, err := cs.Render(nil)
 	script := p.Script()
 	return err == nil && slices.Equal(script.Commands, rendered.Commands) && slices.Equal(script.Rollback, rendered.Rollback)
+}
+
+// CheckSource re-derives the approved gateway from a fresh standard leaf.
+// The caller verifies inventory membership, freshness and access separately.
+// Live review requires a named region even for a single-site installation.
+func CheckSource(ctx context.Context, p *Plan, sourceID string, current *device.Switch) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if p == nil || p.bound == nil || sourceID == "" || p.source.Region == "" {
+		return change.ErrInvalid
+	}
+	src, err := NewSource(current, p.source.VNI)
+	if err != nil {
+		return err
+	}
+	src.value.ID = sourceID
+	if src.value != p.source {
+		return change.ErrDrifted
+	}
+	return nil
 }

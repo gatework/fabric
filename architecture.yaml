@@ -46,7 +46,7 @@ rules:
 
   - name: public observations read only parsed facts and assessments
     packages: [./observation]
-    only_local: [., ./device, ./vendors/nxos, ./internal/check, ./internal/capacity]
+    only_local: [., ./device, ./vendors/nxos, ./internal/check, ./internal/capacity, ./internal/endpoint, ./internal/rollout]
 
   - name: public review accepts constrained increments only
     packages: [./review]

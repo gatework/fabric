@@ -179,6 +179,15 @@ func activeMembers(cfg *device.Config, status *device.VPCStatus) []VPCMember {
 type bridgeDomain struct {
 	Scope
 	vniAt, vrfAt time.Time
+	conflict     bool
+}
+
+// Preserve both claimed segments without inventing a domain for a conflicting binding.
+func (base bridgeDomain) merge(sc Scope, at time.Time) bridgeDomain {
+	if base.conflict || base.VNI != 0 && base.VNI != sc.VNI {
+		return bridgeDomain{Scope: Scope{VLAN: sc.VLAN}, conflict: true}
+	}
+	return bridgeDomain{Scope: sc, vniAt: at, vrfAt: base.vrfAt}
 }
 
 func (o *Overlay) segments(sw *device.Switch, ev map[evidence.Dimension]Evidence) map[int]bridgeDomain {
@@ -216,14 +225,39 @@ func (o *Overlay) segments(sw *device.Switch, ev map[evidence.Dimension]Evidence
 			base := scopes[sc.VLAN]
 			sc.VRF = base.VRF
 			if vlan > 0 && nve.Status.Complete() {
-				scopes[sc.VLAN] = bridgeDomain{Scope: sc, vniAt: nve.At, vrfAt: base.vrfAt}
+				scopes[sc.VLAN] = base.merge(sc, nve.At)
+				if scopes[sc.VLAN].conflict {
+					sc.VRF = ""
+				}
 			}
 		case "L3":
 			sc.VRF = v.Domain
 		}
 		o.Segments = append(o.Segments, Segment{Evidence: nve, Scope: sc, Layer: v.Layer, State: v.State})
 	}
+	// A VNI cannot simultaneously identify two VLANs or an L2 and L3
+	// domain on one device. Local VLAN numbers may differ between devices.
+	isolateConflicts(scopes, o.Segments)
 	return scopes
+}
+
+func isolateConflicts(scopes map[int]bridgeDomain, segments []Segment) {
+	seen := map[int]int{}
+	for _, seg := range segments {
+		if seg.VNI == 0 || !seg.Status.Complete() || seg.Layer != "L2" && seg.Layer != "L3" {
+			continue
+		}
+		old, ok := seen[seg.VNI]
+		if !ok {
+			seen[seg.VNI] = seg.VLAN
+		} else if old != seg.VLAN {
+			for _, vlan := range []int{old, seg.VLAN} {
+				if vlan > 0 {
+					scopes[vlan] = bridgeDomain{Scope: Scope{VLAN: vlan}, conflict: true}
+				}
+			}
+		}
+	}
 }
 
 func (o *Overlay) bindings(st *device.State, ev map[evidence.Dimension]Evidence, scopes map[int]bridgeDomain) {
@@ -231,7 +265,11 @@ func (o *Overlay) bindings(st *device.State, ev map[evidence.Dimension]Evidence,
 		vlan, _ := fabric.ParseVLAN(domain)
 		sc := scopes[int(vlan)]
 		sc.VLAN = int(vlan)
-		return Binding{Evidence: ev[d], Scope: sc.Scope, VNIAt: sc.vniAt, VRFAt: sc.vrfAt, MAC: string(mac)}
+		e := ev[d]
+		if sc.conflict && e.Status.Complete() {
+			e.Status = evidence.StatusPartial
+		}
+		return Binding{Evidence: e, Scope: sc.Scope, VNIAt: sc.vniAt, VRFAt: sc.vrfAt, MAC: string(mac)}
 	}
 	for _, r := range st.MACIPs {
 		b := binding(device.DimMACIPs, r.Topology, r.MAC)

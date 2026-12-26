@@ -24,12 +24,14 @@ func TestIncrementBindsDeviceAndRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := leaf(t, string(raw), 1)
+	src.Region = "west"
 	source, err := review.NewSource(src, 10100)
 	if err != nil {
 		t.Fatal(err)
 	}
 	complete := strings.ReplaceAll(string(raw), src.Name, "LEAF-B")
 	before := leaf(t, strings.Replace(complete, "  ip address 10.10.100.1/24\n", "", 1), 2)
+	before.Region = src.Region
 	request := review.Increment{Kind: review.AddGateway, Source: source, SourceID: "1", Target: before,
 		Device: nd.Device{ID: "2", Name: before.Name, Mgmt: before.Mgmt, Platform: observation.Platform}, Created: time.Unix(1700000000, 0).UTC()}
 	result, err := review.PlanIncrement(t.Context(), request)
@@ -39,6 +41,33 @@ func TestIncrementBindsDeviceAndRepair(t *testing.T) {
 	doc, err := result.Plan.Encode()
 	if err != nil {
 		t.Fatal(err)
+	}
+	decoded, err := review.Decode(doc, evidence.DigestOf(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := review.CheckSource(t.Context(), decoded, "1", src); err != nil {
+		t.Fatal(err)
+	}
+	if err := review.CheckSource(t.Context(), decoded, "2", src); !errors.Is(err, change.ErrDrifted) {
+		t.Fatalf("source id changed: %v", err)
+	}
+	for _, changeSource := range []func(*device.Switch){
+		func(sw *device.Switch) { sw.Region = "other" },
+		func(sw *device.Switch) { sw.Config.Fingerprint = string(evidence.DigestString("other")) },
+		func(sw *device.Switch) {
+			svi := sw.Config.Interfaces["Vlan100"]
+			svi.VRF = "other"
+			sw.Config.Interfaces["Vlan100"] = svi
+		},
+		func(sw *device.Switch) { sw.Coverage = sw.Coverage.With(device.DimConfig, evidence.StatusPartial) },
+	} {
+		current := *src
+		current.Config = src.Config.Clone()
+		changeSource(&current)
+		if err := review.CheckSource(t.Context(), decoded, "1", &current); err == nil {
+			t.Fatal("accepted changed source")
+		}
 	}
 	for key, replacement := range map[string]string{
 		`"format":2`:               `"format":1`,
