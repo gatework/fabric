@@ -9,7 +9,7 @@ import (
 
 	"github.com/gatework/netops/term"
 
-	"github.com/gatework/fabric/topology"
+	"github.com/gatework/fabric/internal/topology"
 )
 
 // Line glyphs: a healthy link at the fabric's full speed is thick, a

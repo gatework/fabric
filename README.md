@@ -1,6 +1,6 @@
 # fabric
 
-多区域 Cisco Nexus VXLAN EVPN Fabric 控制器：采集与检查 fabric，按声明式意图与基线规划配置，分批次安全下发，并支持按已审计划原子回滚。取代 go-vxlan（见 [ADR 0001](docs/adr/0001-replace-go-vxlan.md)）。
+多区域 Cisco Nexus VXLAN EVPN Fabric 控制器。支持采集、巡检、意图与基线规划、逐波下发，以及经独立审阅的单机 checkpoint 恢复。取代 go-vxlan（见 [ADR 0001](docs/adr/0001-replace-go-vxlan.md)）。
 
 ## 能做什么
 
@@ -22,22 +22,22 @@
 
 所有视图先给结论再给明细，末尾给出下一步命令。`check` 支持 `--switch`、`--severity` 过滤；`status` 列出每台交换机的主要问题。交换机名、区域名与级别支持 Tab 补全（`fabric completion zsh|bash|fish`），补全读取 `--intent` 或 `fabric.yml` 中的意图。
 
-## 日常业务（类似无线控制器的集中管理）
+## 日常变更
 
 ```sh
-# 新增分布式网关：所有 VTEP 无差别下发 VLAN + L2VNI + anycast 网关，主机就近接入、本地转发
+# 新增分布式网关。可用 --switch 限定承载范围
 fabric network add --intent intent.yaml --snapshot SNAPSHOT_ID --region dc1 --name db --tenant PROD --gateway 10.10.60.1/24
 # 新 leaf 上线（自动分配 loopback、互联 /31、vPC 域），导出 day-0 配置
 fabric switch add  --intent intent.yaml --snapshot SNAPSHOT_ID --region dc1 --name LEF31 --mgmt 10.0.0.31 --role leaf \
                    --vpc-peer LEF30 --uplink Ethernet1/49=SPN01:Ethernet1/31 --uplink Ethernet1/50=SPN02:Ethernet1/31
 fabric switch day0 --intent intent.yaml --name LEF31 -o LEF31.cfg
-# 服务器双归 vPC 接入（po/vPC 号自动分配，所需网络自动扩展）
+# 预览服务器双归 vPC 接入，按双方证据自动分配聚合号
 fabric port free   --intent intent.yaml --snapshot SNAPSHOT_ID --switch LEF01
-fabric port assign --intent intent.yaml --snapshot SNAPSHOT_ID --vpc LEF01 --member LEF01:Eth1/10 --member LEF02:Eth1/10 \
+fabric assign      --intent intent.yaml --snapshot SNAPSHOT_ID --member LEF01:Eth1/10 --member LEF02:Eth1/10 \
                    --profile server-trunk --description DB-01
 ```
 
-每条命令：校验（意图 + 现网）→ 自动分配 → 更新意图（保留 .bak）→ 只为这次变更生成计划（不夹带存量偏差）→ `fabric change --apply` 分批下发。
+`network`、`tenant`、`switch` 的增删和 `port release` 用 `--dry-run` 预览。`assign` 默认预览，显式加 `--save` 才保存。写入本地意图会保留 `.bak`。检查计划中的设备、影响和波次后，使用 `change --apply` 执行。
 
 ## 保障与治理
 
@@ -122,7 +122,11 @@ fabric change --apply <计划ID> --confirm <计划ID>
 | storage | 存储 | vPC access，VLAN 300 | 两台 leaf 各一根 |
 | bmc | 带外 | access，VLAN 400 | `oob` 角色的交换机一根 |
 
-每个目标交换机须已具备申请的 VLAN。端口可按布线单指定，或填 `auto` 根据完整接口和 MAC 证据推荐。已有连接须填写预期 MAC 或邻居。MAC 须由该端口动态学习，邻居须由该端口的 CDP 记录证实。聚合号还会与两端适用的运行表核对。基础设施与 L3VNI 使用的 VLAN 不能分给服务器。样板中的全 VLAN trunk 需要显式确认，未能表达的设置在模板中逐项列出。CLI 的 `--file` 与直接描述接线的参数互斥。
+默认要求每个目标交换机已具备申请的 VLAN。迁移旧的 `port assign` 脚本时改用 `assign`，双归关系从 `--member` 和意图中的 vPC 对推导。需要同时扩展网络时，预览和保存都要显式传 `--extend-networks`。此选项也适用于 `--file`，不会随接线单保存。
+
+扩展限于本区域已声明且原来只在其他 VTEP 上承载的网络。检查 JSON 的 `.result.extensions`，逐条确认交换机、VLAN 与 VNI。已有配置冲突、意图原本已覆盖却缺失的网络、全 VLAN trunk、带外交换机缺少的 VLAN 都不能借此补建。先单独处理这些差异，再重新采集。
+
+`port free` 的 `available` 为真才可作为空闲口候选。端口可按布线单指定，或填 `auto` 根据完整接口和 MAC 证据推荐。已有连接须填写预期 MAC 或邻居。MAC 须由该端口动态学习，邻居须由该端口的 CDP 记录证实。聚合号还会与两端适用的运行表核对。基础设施与 L3VNI 使用的 VLAN 不能分给服务器。样板中的全 VLAN trunk 需要显式确认，未能表达的设置在模板中逐项列出。CLI 的 `--file` 与直接描述接线的参数互斥。
 
 `--save` 在整批通过配置模拟与命令回验后更新本地意图及其 `.bak`，将布线、逐设备脚本和波次固化到计划。脚本可从 JSON 的 `.result.plan_path` 和 `.result.plan_id` 读取下发参数。下发使用 `fabric change --apply <计划ID> --confirm <计划ID>`，自定义计划根目录加 `--plans DIR`。写入前重新核对配置指纹和实际端口占用，部署结果记录在所选环境的执行回执中。
 
@@ -139,9 +143,12 @@ fabric change --apply <计划ID> --confirm <计划ID>
 遵循 [gatework Go 工程规范](https://github.com/gatework/go-standards/blob/main/STANDARD.md)，仓库特定约定见 [AGENTS.md](AGENTS.md)。
 
 ```sh
+make check-integration                       # 联调同级 netops、expect、net-connector 工作树
 make check                                   # 格式、静态分析、架构边界、race 测试、fuzz、漏洞扫描
 FABRIC_CORPUS=/path/to/snapshots make corpus # 在私有快照语料上跑闭环（只输出汇总）
 ```
+
+跨仓接口、接入迁移和旧计划处理见 [ADR 0016](docs/adr/0016-domain-and-review.md)。联调通过后仍须使用发布版本依赖通过 `make check`。
 
 ## 工具运行设置
 

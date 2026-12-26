@@ -9,10 +9,10 @@ import (
 	"path/filepath"
 	"time"
 
-	nsnapshot "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/fabric/adapter/snapshot"
 
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/internal/workflow"
+	inventory "github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/vendors/nxos"
 	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
@@ -22,7 +22,7 @@ import (
 	"github.com/gatework/netops/store/environment"
 )
 
-type observeDevice = func(context.Context, nd.Device) (workflow.Observation, error)
+type observeDevice = func(context.Context, nd.Device) (inventory.Observation, error)
 
 func storedFleetReader(ctx context.Context, layout nboot.Env, profile nboot.Environment, targets []nd.Device, dims []evidence.Dimension, legacy observeDevice) (observeDevice, error) {
 	path, err := environment.Path(layout.DataRoot(), layout.EnvironmentName(&profile))
@@ -40,12 +40,12 @@ func storedFleetReader(ctx context.Context, layout nboot.Env, profile nboot.Envi
 	for _, m := range members {
 		byKey[m.Receipt.DeviceKey()] = storedMember{m}
 	}
-	return func(ctx context.Context, d nd.Device) (workflow.Observation, error) {
+	return func(ctx context.Context, d nd.Device) (inventory.Observation, error) {
 		m, ok := byKey[cache.DeviceKey(d, d.Labels["view"])]
 		if !ok {
 			return legacy(ctx, d)
 		}
-		ob, err := workflow.ReadObservation(ctx, d, dims, m, nil, cache.Policy{Mode: cache.ModeOffline, DefaultTTL: profile.RuntimeTTL, TTL: map[evidence.Dimension]time.Duration{device.DimConfig: profile.ConfigTTL}})
+		ob, err := inventory.ReadObservation(ctx, d, dims, m, nil, cache.Policy{Mode: cache.ModeOffline, DefaultTTL: profile.RuntimeTTL, TTL: map[evidence.Dimension]time.Duration{device.DimConfig: profile.ConfigTTL}})
 		if m.Receipt.Failure != "" {
 			ob.Freshness.Failure = m.Receipt.Failure
 		}
@@ -74,13 +74,8 @@ func projectLocations(ctx context.Context, id string, m *environment.Member) {
 			continue
 		}
 		sw := &device.Switch{}
-		var dim evidence.Dimension
-		switch o.Command {
-		case "show mac address-table":
-			dim = device.DimMACs
-		case "show l2route evpn mac-ip all":
-			dim = device.DimMACIPs
-		default:
+		dim, ok := nxos.Dimension(o.Command)
+		if !ok || dim != device.DimMACs && dim != device.DimMACIPs {
 			continue
 		}
 		nxos.Observe(ctx, sw, dim, nxos.Text(ctx, o))
@@ -111,13 +106,13 @@ func projectLocations(ctx context.Context, id string, m *environment.Member) {
 	}
 }
 
-func fabricMembers(ctx context.Context, id, root string, rows []workflow.CollectResult) iter.Seq2[environment.Member, error] {
+func fabricMembers(ctx context.Context, id, root string, rows []inventory.CollectResult) iter.Seq2[environment.Member, error] {
 	return func(yield func(environment.Member, error) bool) {
 		for _, r := range rows {
 			var raw capture.Capture
 			if r.Commands > 0 {
 				var err error
-				raw, err = nsnapshot.ReadDir(ctx, filepath.Join(root, r.Mgmt))
+				raw, err = snapshot.ReadCapture(ctx, filepath.Join(root, r.Mgmt), nil)
 				if err != nil {
 					yield(environment.Member{}, err)
 					return

@@ -12,7 +12,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/fabric/internal/bootstrap"
-	"github.com/gatework/fabric/internal/workflow"
+	"github.com/gatework/fabric/internal/deploy"
+	"github.com/gatework/fabric/internal/review"
 	"github.com/gatework/fabric/vendors/nxos"
 	nboot "github.com/gatework/netops/bootstrap"
 	ncli "github.com/gatework/netops/cli"
@@ -42,7 +43,7 @@ func RunOperatorEnvironment(ctx context.Context, network string, args []string, 
 
 // changeDialer preserves standalone CLI credentials. A linked change
 // resolves its original plan targets against the currently bound inventory.
-func (f *changeOptions) changeDialer(ctx context.Context, e env, b *workflow.Bundle) (workflow.Dialer, error) {
+func (f *changeOptions) changeDialer(ctx context.Context, e env, b *review.Bundle) (deploy.Dialer, error) {
 	if e.operatorNetwork == "" {
 		creds, err := e.credentials(ctx)
 		if err != nil {
@@ -58,12 +59,12 @@ func (f *changeOptions) changeDialer(ctx context.Context, e env, b *workflow.Bun
 	return bootstrap.EnvironmentChangeDialer(ctx, layout, *profile, ds)
 }
 
-func (e env) reviewedDevices(ctx context.Context, b *workflow.Bundle) ([]device.Device, error) {
+func (e env) reviewedDevices(ctx context.Context, b *review.Bundle) ([]device.Device, error) {
 	_, ds, err := e.changeInventory(ctx, b)
 	return ds, err
 }
 
-func (e env) changeInventory(ctx context.Context, b *workflow.Bundle) (*nboot.Environment, []device.Device, error) {
+func (e env) changeInventory(ctx context.Context, b *review.Bundle) (*nboot.Environment, []device.Device, error) {
 	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
 	profile, err := layout.ReadEnvironment(ctx, e.operatorNetwork, "")
 	if err != nil {

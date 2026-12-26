@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/gatework/fabric"
-	"github.com/gatework/fabric/plan"
+	"github.com/gatework/fabric/internal/plan"
 	"github.com/gatework/fabric/vendors/nxos"
 )
 

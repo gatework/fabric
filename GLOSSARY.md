@@ -8,11 +8,12 @@
 | **Single-homed endpoint** | An endpoint learned on a port that is not a vPC up on the peer: it loses connectivity while its switch is out of service. |
 | **Region** | One site. Runs exactly one fabric; the unit of numbering, baseline overrides and rollout grouping. |
 | **Fabric** | The VXLAN EVPN overlay of a region: one BGP AS, spines as route reflectors, one anycast gateway MAC. |
-| **Switch** | A managed Nexus switch identified by its management address; has a **role**: spine, leaf or border. |
+| **Switch** | A managed Nexus switch identified by its management address; has the role spine, leaf, border or OOB. |
 | **VTEP** | A leaf or border switch: terminates VXLAN tunnels through its NVE interface. |
 | **vPC pair** | Two VTEPs of the same role sharing an anycast VTEP address; never changed in the same wave. |
 | **Tenant** | A routed VRF with an **L3VNI** and the core VLAN that carries it. |
 | **Network** | A VLAN mapped to an **L2VNI**, optionally routed by an anycast gateway in a tenant. |
+| **Placement** | The VTEPs carrying one declared network. An assignment can extend placement only with explicit approval for that request. |
 | **Attachment** | A host-facing port (Ethernet or port-channel) and the networks it carries. |
 | **Intent** | The declared desired state (YAML): regions, switches, tenants, networks, attachments. Root package `fabric`. |
 | **Observation** | What a switch is: its typed configuration (`device.Config`) and operational tables (`device.State`), each with an evidence status. |
@@ -26,7 +27,7 @@
 | **Managed scope** | Only objects the desired state mentions are changed; others are reported, never removed, unless pruning. |
 | **Bundle** | A reviewed multi-switch plan: per-switch netops plan envelopes, review scripts and waves; identified by a digest. |
 | **Wave** | Switches changed concurrently. Canary first, leaves (vPC peers apart), then borders and spines one at a time. |
-| **Gate** | The post-change comparison of NVE peers, EVPN sessions, OSPF adjacencies and vPC peer health. |
+| **Health gate** | The post-change comparison of NVE peers, EVPN sessions, OSPF adjacencies and vPC peer health. |
 | **Checkpoint** | An NX-OS configuration checkpoint taken before writing; the target selected by `fabric change --plan --rollback-from`. |
 | **Underlay** | A region's routed fabric: OSPF between loopbacks over point-to-point links, iBGP EVPN with spines as route reflectors, and the pools new switches draw from. Managed only when declared. |
 | **Link** | One routed point-to-point fabric link between a VTEP and a spine, with both ends' ports and addresses. |
@@ -39,7 +40,7 @@
 | **Impact** | What a plan touches: VLANs, tenants, ports, vPCs, underlay, and endpoints on objects whose state changes. |
 | **Change class** | Standard, normal or major change, derived from the impact; major needs acknowledgement. |
 | **Change record** | Ticket, requester, reason, maintenance window and expiry bound to a plan. |
-| **Gate** | The deploy-time check of the change record and class; a refused gate contacts no device. |
+| **Change gate** | The deploy-time check of the change record and class; a refused gate contacts no device. |
 | **PIR** | Post-implementation review: results, timings and health before/after per switch. |
 | **Conflict** | A disagreement between switches found while adopting; the majority becomes the draft. |
 

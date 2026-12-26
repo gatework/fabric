@@ -13,8 +13,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gatework/netops/store/environment"
-
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/assess"
@@ -26,20 +24,19 @@ import (
 	ncli "github.com/gatework/netops/cli"
 	nd "github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/parse"
 	"github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/store/environment"
 	"github.com/gatework/netops/term"
 
 	"github.com/gatework/fabric"
-	"github.com/gatework/fabric/adapter/snapshot"
-	"github.com/gatework/fabric/baseline"
-	"github.com/gatework/fabric/check"
-	"github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/internal/assure"
+	"github.com/gatework/fabric/internal/baseline"
 	"github.com/gatework/fabric/internal/bootstrap"
-	"github.com/gatework/fabric/internal/workflow"
-	"github.com/gatework/fabric/report"
-	"github.com/gatework/fabric/vendors/nxos"
+	"github.com/gatework/fabric/internal/check"
+	inventory "github.com/gatework/fabric/internal/fleet"
+	"github.com/gatework/fabric/internal/report"
+	"github.com/gatework/fabric/internal/review"
 )
 
 func jsonRequested(cmd *cobra.Command) bool {
@@ -57,26 +54,17 @@ func newParse(e env) *cobra.Command {
 		Use:   "parse",
 		Short: "解析一份 running-config 或 show 命令输出，输出 JSON",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			body, _, err := disk.ReadFile(cmd.Context(), file, parse.DefaultMaxBytes)
+			sw, err := inventory.ParseFile(cmd.Context(), file, show)
+			if errors.Is(err, inventory.ErrUnknownCommand) {
+				return fmt.Errorf("%w: 不支持的命令 %q", ncli.ErrUsage, show)
+			}
 			if err != nil {
 				return err
 			}
-			text := snapshot.Clean(string(body), show, "")
 			if show == "" {
-				cfg, err := nxos.ParseConfig(cmd.Context(), text)
-				if err != nil {
-					return err
-				}
-				return writeJSON(cmd, cfg)
+				return writeJSON(cmd, sw.Config)
 			}
-			for _, p := range nxos.Probes() {
-				if p.Command == show {
-					sw := &device.Switch{}
-					nxos.Observe(cmd.Context(), sw, p.Dimension, text)
-					return writeJSON(cmd, sw)
-				}
-			}
-			return fmt.Errorf("%w: 不支持的命令 %q", ncli.ErrUsage, show)
+			return writeJSON(cmd, sw)
 		},
 	}
 	c.Flags().StringVar(&file, "file", "", "输入文件")
@@ -165,8 +153,8 @@ func newCollect(e env) *cobra.Command {
 }
 
 // Load credentials only when a switch requires an actual connection.
-func lazyCollector(ctx context.Context, e env, ssh bootstrap.SSH) workflow.Collector {
-	open := sync.OnceValues(func() (workflow.Collector, error) {
+func lazyCollector(ctx context.Context, e env, ssh bootstrap.SSH) inventory.Collector {
+	open := sync.OnceValues(func() (inventory.Collector, error) {
 		creds, err := e.credentials(ctx)
 		if err != nil {
 			return nil, err
@@ -197,7 +185,7 @@ func previewCollection(cmd *cobra.Command, targets []nd.Device) error {
 	return nil
 }
 
-func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string, workers int, fetch workflow.Collector) error {
+func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string, workers int, fetch inventory.Collector) error {
 	started := time.Now().UTC()
 	maxAge, _ := cmd.Flags().GetDuration("max-age")
 	reuse, err := collectionReuse(cmd.Context(), e, targets, output, started, maxAge)
@@ -209,16 +197,16 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 		return err
 	}
 	var progress *term.BatchProgress
-	var events batch.Events[workflow.CollectResult]
+	var events batch.Events[inventory.CollectResult]
 	if quiet, _ := cmd.Flags().GetBool("quiet"); !quiet {
 		progress = term.NewBatchProgress(cmd.Context(), e.stderr, e.environ["TERM"] == "dumb")
 		progress.Begin("采集快照", len(targets))
 		events.Started = func(d nd.Device) { progress.Start(d.Mgmt) }
-		events.Finished = func(r batch.Result[workflow.CollectResult]) {
+		events.Finished = func(r batch.Result[inventory.CollectResult]) {
 			progress.Finish(r.Device.Mgmt, r.State == batch.StateSucceeded)
 		}
 	}
-	results, err := workflow.Collect(cmd.Context(), targets, st.Root(), workers, events, reuse, fetch)
+	results, err := inventory.Collect(cmd.Context(), targets, st.Root(), workers, events, reuse, fetch)
 	if progress != nil {
 		progress.Close()
 		if writeErr := progress.Err(); writeErr != nil {
@@ -232,10 +220,10 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 	persist, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 30*time.Second)
 	defer cancel()
 	_, saveErr := st.WriteJSON(persist, "collection.json", struct {
-		Started  time.Time                `json:"started_at"`
-		Finished time.Time                `json:"finished_at"`
-		Devices  []workflow.CollectResult `json:"devices"`
-		Receipts []cache.Receipt          `json:"receipts"`
+		Started  time.Time                 `json:"started_at"`
+		Finished time.Time                 `json:"finished_at"`
+		Devices  []inventory.CollectResult `json:"devices"`
+		Receipts []cache.Receipt           `json:"receipts"`
 	}{started, time.Now().UTC(), results, collectionReceipts(results)})
 	if saveErr != nil {
 		return errors.Join(err, saveErr)
@@ -256,7 +244,7 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 	return errors.Join(err, reportCollection(cmd, e, st.Root(), results))
 }
 
-func collectionReceipts(results []workflow.CollectResult) []cache.Receipt {
+func collectionReceipts(results []inventory.CollectResult) []cache.Receipt {
 	receipts := make([]cache.Receipt, 0, len(results))
 	for _, r := range results {
 		receipts = append(receipts, r.Receipt)
@@ -264,7 +252,7 @@ func collectionReceipts(results []workflow.CollectResult) []cache.Receipt {
 	return receipts
 }
 
-func reportCollection(cmd *cobra.Command, e env, path string, results []workflow.CollectResult) error {
+func reportCollection(cmd *cobra.Command, e env, path string, results []inventory.CollectResult) error {
 	machine := jsonRequested(cmd)
 	var failed, succeededCommands, rejectedCommands int
 	for _, r := range results {
@@ -349,12 +337,12 @@ func (f *fleetFlags) bindInputs(c *cobra.Command) {
 }
 
 // load reads the snapshot; dims limits parsing (nil reads everything).
-func (f *fleetFlags) load(cmd *cobra.Command, e env, dims []evidence.Dimension, partial bool) (*workflow.Fleet, error) {
+func (f *fleetFlags) load(cmd *cobra.Command, e env, dims []evidence.Dimension, partial bool) (*inventory.Fleet, error) {
 	in, err := bootstrap.ReadIntent(f.intent)
 	if err != nil {
 		return nil, err
 	}
-	opt := workflow.LoadOptions{Set: e.sets[f.snapshot], AllowPartial: partial, SubnetBits: f.bits, Dimensions: dims}
+	opt := inventory.LoadOptions{Set: e.sets[f.snapshot], AllowPartial: partial, SubnetBits: f.bits, Dimensions: dims}
 	if cmd.Flags().Changed("select") || cmd.Flags().Changed("exclude") {
 		sel, err := ncli.DeviceSelector(cmd)
 		if err != nil {
@@ -362,7 +350,7 @@ func (f *fleetFlags) load(cmd *cobra.Command, e env, dims []evidence.Dimension, 
 		}
 		opt.Selector = &sel
 	}
-	return workflow.LoadSnapshot(cmd.Context(), f.snapshot, in, opt)
+	return inventory.LoadSnapshot(cmd.Context(), f.snapshot, in, opt)
 }
 
 type fleetReadFlags struct {
@@ -378,7 +366,7 @@ func (f *fleetReadFlags) bindRead(cmd *cobra.Command, needIntent bool) {
 }
 
 // query renders partial results with their original acquisition failure.
-func (f *fleetReadFlags) query(e env, dims []evidence.Dimension, render func(*cobra.Command, []string, *workflow.Fleet) error) func(*cobra.Command, []string) error {
+func (f *fleetReadFlags) query(e env, dims []evidence.Dimension, render func(*cobra.Command, []string, *inventory.Fleet) error) func(*cobra.Command, []string) error {
 	return func(cmd *cobra.Command, args []string) error {
 		if f.snapshot != "" && !f.read.Live {
 			fleet, err := f.load(cmd, e, dims, true)
@@ -416,7 +404,7 @@ func (f *fleetReadFlags) query(e env, dims []evidence.Dimension, render func(*co
 }
 
 // loadPrevious applies the same selection to the fixed comparison snapshot.
-func (f *fleetReadFlags) loadPrevious(cmd *cobra.Command, e env, path string) (*workflow.Fleet, error) {
+func (f *fleetReadFlags) loadPrevious(cmd *cobra.Command, e env, path string) (*inventory.Fleet, error) {
 	flags := f.fleetFlags
 	flags.snapshot = path
 	return flags.load(cmd, e, nil, false)
@@ -432,9 +420,9 @@ func checkCommand(e env, fixed bool) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "check",
 		Short: "检查配置关系、运行状态、一致性，以及与意图/基线的偏差",
-		RunE: ff.query(e, nil, func(cmd *cobra.Command, _ []string, fleet *workflow.Fleet) error {
+		RunE: ff.query(e, nil, func(cmd *cobra.Command, _ []string, fleet *inventory.Fleet) error {
 			var err error
-			req := workflow.CheckRequest{Fleet: fleet, Region: region}
+			req := assure.CheckRequest{Fleet: fleet, Region: region}
 			if req.Baseline, err = bootstrap.ReadBaseline(basePath); err != nil {
 				return err
 			}
@@ -451,7 +439,7 @@ func checkCommand(e env, fixed bool) *cobra.Command {
 					req.Region = sw.Region
 				}
 			}
-			rep, err := workflow.Check(cmd.Context(), req)
+			rep, err := assure.Check(cmd.Context(), req)
 			if err != nil {
 				return err
 			}
@@ -481,7 +469,7 @@ func checkCommand(e env, fixed bool) *cobra.Command {
 	return c
 }
 
-func renderCheck(cmd *cobra.Command, e env, fleet *workflow.Fleet, rep check.Report, minSeverity string, threshold assess.Severity, asJSON, verbose bool) error {
+func renderCheck(cmd *cobra.Command, e env, fleet *inventory.Fleet, rep check.Report, minSeverity string, threshold assess.Severity, asJSON, verbose bool) error {
 	view := rep
 	var err error
 	if minSeverity != "" {
@@ -559,11 +547,11 @@ func newBaseline(e env) *cobra.Command {
 		Use:   "derive",
 		Short: "按现网多数值生成基线草稿",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			fleet, err := ff.load(cmd, e, workflow.ConfigOnly(), false)
+			fleet, err := ff.load(cmd, e, inventory.ConfigOnly(), false)
 			if err != nil {
 				return err
 			}
-			body, err := baseline.Encode(workflow.DeriveBaseline(fleet))
+			body, err := baseline.Encode(assure.DeriveBaseline(fleet))
 			if err != nil {
 				return err
 			}
@@ -584,11 +572,11 @@ func newAdopt(e env) *cobra.Command {
 		Short: "从现网反推意图草稿（存量 fabric 纳管）",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ff.intent = ""
-			fleet, err := ff.load(cmd, e, workflow.ConfigOnly(), false)
+			fleet, err := ff.load(cmd, e, inventory.ConfigOnly(), false)
 			if err != nil {
 				return err
 			}
-			in, conflicts := workflow.Adopt(fleet)
+			in, conflicts := assure.Adopt(fleet)
 			body, err := fabric.EncodeIntent(in)
 			if err != nil {
 				return err
@@ -620,7 +608,7 @@ func newAdopt(e env) *cobra.Command {
 }
 
 func (f *changeOptions) plan(cmd *cobra.Command, e env) error {
-	fleet, err := f.fleet.load(cmd, e, workflow.AssignmentDimensions(), false)
+	fleet, err := f.fleet.load(cmd, e, inventory.AssignmentDimensions(), false)
 	if err != nil {
 		return err
 	}
@@ -633,7 +621,7 @@ func (f *changeOptions) plan(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	b, err := workflow.PlanContext(cmd.Context(), workflow.PlanRequest{
+	b, err := review.PlanContext(cmd.Context(), review.PlanRequest{
 		Fleet: fleet, Snapshot: snapshotDigest(f.fleet.snapshot), Baseline: base, Region: f.region, Switches: f.switches,
 		Prune: f.prune, Save: f.save, Strategy: f.strategy, Now: now, Change: rec,
 	})
@@ -657,7 +645,7 @@ func (f *changeOptions) plan(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	if err := workflow.WriteBundle(cmd.Context(), st, b); err != nil {
+	if err := review.WriteBundle(cmd.Context(), st, b); err != nil {
 		return err
 	}
 	if err := e.indexChange(cmd.Context(), b.ID, "", ""); err != nil {
@@ -670,7 +658,7 @@ func (f *changeOptions) plan(cmd *cobra.Command, e env) error {
 	return nil
 }
 
-func planOutcome(b *workflow.Bundle) error {
+func planOutcome(b *review.Bundle) error {
 	if b != nil && len(b.Refused) > 0 {
 		return exit(ExitIncomplete, "%d 台交换机拒绝规划", len(b.Refused))
 	}
@@ -687,9 +675,9 @@ func snapshotDigest(dir string) evidence.Digest {
 }
 
 // reviewBundle includes the vendor commands, inverses and dependencies for JSON review.
-func reviewBundle(b *workflow.Bundle) any {
+func reviewBundle(b *review.Bundle) any {
 	type reviewed struct {
-		*workflow.Bundle
+		*review.Bundle
 		Steps []change.Envelope `json:"steps"`
 	}
 	r := reviewed{Bundle: b}
@@ -700,7 +688,7 @@ func reviewBundle(b *workflow.Bundle) any {
 	return r
 }
 
-func printBundle(e env, b *workflow.Bundle) {
+func printBundle(e env, b *review.Bundle) {
 	w := e.stdout
 	_, _ = fmt.Fprintf(w, "规划结果：%d 台需要变更，%d 台已符合，%d 台拒绝\n", len(b.Items), b.Unchanged, len(b.Refused))
 	if len(b.Items) > 0 {
@@ -725,7 +713,7 @@ func printBundle(e env, b *workflow.Bundle) {
 
 // filterCheck keeps the findings about one switch and at or above a
 // severity. Rule outcomes stay, so coverage is still reported.
-func filterCheck(rep check.Report, fleet *workflow.Fleet, only, minSeverity string) (check.Report, error) {
+func filterCheck(rep check.Report, fleet *inventory.Fleet, only, minSeverity string) (check.Report, error) {
 	floor := assess.SeverityUnset
 	if minSeverity != "" {
 		s, err := assess.ParseSeverity(minSeverity)
@@ -751,7 +739,7 @@ func filterCheck(rep check.Report, fleet *workflow.Fleet, only, minSeverity stri
 			if f.Severity < floor {
 				continue
 			}
-			if only != "" && !(switchLevel && name == key) && !workflow.Names(f.Subject, only) {
+			if only != "" && !(switchLevel && name == key) && !assure.Names(f.Subject, only) {
 				continue
 			}
 			fs = append(fs, f)

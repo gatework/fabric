@@ -4,8 +4,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/gatework/fabric/internal/assure"
+	inventory "github.com/gatework/fabric/internal/fleet"
+	"github.com/gatework/fabric/internal/review"
 	"github.com/gatework/fabric/internal/synth"
-	"github.com/gatework/fabric/internal/workflow"
 )
 
 var (
@@ -35,7 +37,7 @@ func BenchmarkLoadSnapshot1000(b *testing.B) {
 	f, dir := fleet1000(b)
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := workflow.LoadSnapshot(b.Context(), dir, f.Intent, workflow.LoadOptions{}); err != nil {
+		if _, err := inventory.LoadSnapshot(b.Context(), dir, f.Intent, inventory.LoadOptions{}); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -45,7 +47,7 @@ func BenchmarkLoadConfig1000(b *testing.B) {
 	f, dir := fleet1000(b)
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := workflow.LoadSnapshot(b.Context(), dir, f.Intent, workflow.LoadOptions{Dimensions: workflow.ConfigOnly()}); err != nil {
+		if _, err := inventory.LoadSnapshot(b.Context(), dir, f.Intent, inventory.LoadOptions{Dimensions: inventory.ConfigOnly()}); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -53,13 +55,13 @@ func BenchmarkLoadConfig1000(b *testing.B) {
 
 func BenchmarkCheck1000(b *testing.B) {
 	f, dir := fleet1000(b)
-	fleet, err := workflow.LoadSnapshot(b.Context(), dir, f.Intent, workflow.LoadOptions{})
+	fleet, err := inventory.LoadSnapshot(b.Context(), dir, f.Intent, inventory.LoadOptions{})
 	if err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		rep, err := workflow.Check(b.Context(), workflow.CheckRequest{Fleet: fleet})
+		rep, err := assure.Check(b.Context(), assure.CheckRequest{Fleet: fleet})
 		if err != nil || len(rep.Switches) != len(fleet.Switches) {
 			b.Fatalf("assessed %d of %d switches: %v", len(rep.Switches), len(fleet.Switches), err)
 		}
@@ -68,13 +70,13 @@ func BenchmarkCheck1000(b *testing.B) {
 
 func BenchmarkPlan1000(b *testing.B) {
 	f, dir := fleet1000(b)
-	fleet, err := workflow.LoadSnapshot(b.Context(), dir, f.Intent, workflow.LoadOptions{})
+	fleet, err := inventory.LoadSnapshot(b.Context(), dir, f.Intent, inventory.LoadOptions{})
 	if err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		bundle, err := workflow.PlanContext(b.Context(), workflow.PlanRequest{Fleet: fleet})
+		bundle, err := review.PlanContext(b.Context(), review.PlanRequest{Fleet: fleet})
 		if err != nil {
 			b.Fatal(err)
 		}

@@ -2,6 +2,7 @@ package synth_test
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -9,9 +10,9 @@ import (
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/endpoint"
-	"github.com/gatework/fabric/reach"
-	"github.com/gatework/fabric/topology"
+	"github.com/gatework/fabric/internal/endpoint"
+	"github.com/gatework/fabric/internal/reach"
+	"github.com/gatework/fabric/internal/topology"
 )
 
 func fabricOf(t *testing.T, switches []*device.Switch) reach.Fabric {
@@ -142,5 +143,111 @@ func TestUnknownForwardingModeCannotPass(t *testing.T) {
 	tr, err := fab.Trace("0000.0000.0000", "0000.0000.0001")
 	if err != nil || tr.Mode != reach.ModeUnknown || tr.Verdict != topology.VerdictUnknown {
 		t.Fatalf("%+v %v", tr, err)
+	}
+}
+
+func addGateways(sws []*device.Switch) {
+	for _, sw := range sws {
+		if sw.Role == fabric.RoleLeaf {
+			for _, svi := range []string{"Vlan100", "Vlan101"} {
+				sw.State.Interfaces = append(sw.State.Interfaces, device.InterfaceStatus{Name: svi, Status: "up", Up: true})
+			}
+		}
+	}
+}
+
+func TestTraceRequiresBothOperationalGateways(t *testing.T) {
+	t.Parallel()
+	sws := assemble(small())
+	trace := func(want topology.Verdict) {
+		t.Helper()
+		tr, err := fabricOf(t, sws).Trace("10.0.10.2", "10.0.11.6")
+		if err != nil || tr.Mode != reach.ModeRouted || tr.Verdict != want {
+			t.Fatalf("gateway evidence: %v %s, want %s (%v)", err, tr.Verdict, want, tr.Hops)
+		}
+	}
+	trace(topology.VerdictUnknown)
+	addGateways(sws)
+	trace(topology.VerdictOK)
+}
+
+func TestTraceRequiresTheApplicableEVPNTable(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		to     string
+		dim    evidence.Dimension
+		status evidence.Status
+		want   topology.Verdict
+	}{
+		{"10.0.10.6", device.DimL2Routes, evidence.StatusPartial, topology.VerdictUnknown},
+		{"10.0.10.6", device.DimL2Routes, evidence.StatusComplete, topology.VerdictFail},
+		{"10.0.11.6", device.DimMACIPs, evidence.StatusPartial, topology.VerdictUnknown},
+		{"10.0.11.6", device.DimMACIPs, evidence.StatusComplete, topology.VerdictFail},
+	} {
+		sws := assemble(small())
+		addGateways(sws)
+		for _, sw := range sws {
+			if sw.Name != "R00-LEF001" {
+				continue
+			}
+			sw.Coverage = sw.Coverage.With(tc.dim, tc.status)
+			// Preserve the remote FDB entry and the other EVPN table.
+			if tc.status.Complete() {
+				if tc.dim == device.DimL2Routes {
+					sw.State.L2Routes = nil
+				} else {
+					sw.State.MACIPs = slices.DeleteFunc(sw.State.MACIPs, func(e device.MACIPRoute) bool { return e.Producer == "BGP" })
+				}
+			}
+		}
+		f := fabricOf(t, sws)
+		// Resolve the source via the FDB even when its MAC-IP table is partial.
+		src := f.Index.Lookup("10.0.10.2").MACs[0]
+		tr, err := f.Trace(string(src), tc.to)
+		if err != nil || tr.Verdict != tc.want {
+			t.Errorf("%s %s: %v %s (%v)", tc.dim, tc.status, err, tr.Verdict, tr.Break)
+		}
+	}
+}
+
+func TestTraceRejectsContradictoryVNIAndUnverifiedGateway(t *testing.T) {
+	t.Parallel()
+	for _, edit := range []func(*device.Switch){
+		func(sw *device.Switch) { sw.State.NVEVNIs[0].Layer = "L3" },
+		func(sw *device.Switch) { sw.State.NVEVNIs[0].Domain = "333" },
+		func(sw *device.Switch) {
+			sw.State.Interfaces = append(sw.State.Interfaces, device.InterfaceStatus{Name: "Vlan100", Status: "down"})
+		},
+		func(sw *device.Switch) {
+			v := sw.Config.VRFs["PROD"]
+			v.VNI = 51000
+			sw.Config.VRFs["PROD"] = v
+			sw.State.NVEVNIs[len(sw.State.NVEVNIs)-1].VNI = v.VNI
+		},
+	} {
+		sws := assemble(small())
+		for _, sw := range sws {
+			if sw.Name == "R00-LEF001" {
+				edit(sw)
+			}
+		}
+		tr, err := fabricOf(t, sws).Trace("10.0.10.2", "10.0.11.6")
+		if err != nil || tr.Verdict != topology.VerdictFail {
+			t.Errorf("unexpected trace: %v %s (%v)", err, tr.Verdict, tr.Break)
+		}
+	}
+}
+
+func TestUnknownUnderlayPeerCannotConfirmThePath(t *testing.T) {
+	t.Parallel()
+	sws := assemble(small())
+	for _, sw := range sws {
+		if sw.Role == fabric.RoleSpine {
+			sw.Coverage = sw.Coverage.With(device.DimOSPF, evidence.StatusPartial)
+		}
+	}
+	tr, err := fabricOf(t, sws).Trace("10.0.10.2", "10.0.10.6")
+	if err != nil || tr.Verdict != topology.VerdictUnknown || len(tr.Spines) > 0 {
+		t.Fatalf("unexpected ECMP: %v %s %v", err, tr.Verdict, tr.Spines)
 	}
 }

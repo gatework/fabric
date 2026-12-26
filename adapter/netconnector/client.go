@@ -10,7 +10,9 @@ import (
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/change"
 	ndevice "github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/ops"
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/vendors/nxos"
@@ -58,17 +60,9 @@ func (c *Client) CollectCapture(ctx context.Context) (capture.Capture, error) {
 		if err != nil {
 			return err
 		}
-		cfg, err := nxos.ParseConfig(ctx, text)
-		if err != nil {
-			return err
-		}
-		var commands []string
-		for _, p := range nxos.EffectiveProbes(cfg, nil)[1:] {
-			commands = append(commands, p.Command)
-		}
 		// A command rejection leaves the session synchronized. Collect later
 		// tables and supplementary receipts until the transport itself fails.
-		runtime, err := readCommands(ctx, s, commands)
+		runtime, err := collectRuntime(ctx, s, text)
 		out.Outputs = append(out.Outputs, runtime.Outputs...)
 		if canContinue(ctx, s, err) {
 			raw, rawErr := s.Collect(ctx, nxos.RawCaptures())
@@ -80,13 +74,16 @@ func (c *Client) CollectCapture(ctx context.Context) (capture.Capture, error) {
 	return out, err
 }
 
-// Checkpoint reads the running configuration and records it under name,
-// in one session.
-func (c *Client) Checkpoint(ctx context.Context, name string) (*device.Config, error) {
+// CheckpointFor preflights every write and checks the reviewed baseline on
+// the same connection immediately before creating the checkpoint.
+func (c *Client) CheckpointFor(ctx context.Context, name string, baseline evidence.Digest, commands []change.Command, save bool) (*device.Config, error) {
 	var cfg *device.Config
 	err := c.with(ctx, func(ctx context.Context, s *connector.Session) error {
+		if err := s.Preflight(ctx, commands, name, save); err != nil {
+			return err
+		}
 		var err error
-		if cfg, err = readConfig(ctx, s); err != nil {
+		if cfg, err = readExpected(ctx, s, baseline); err != nil {
 			return err
 		}
 		return s.Checkpoint(ctx, name)
@@ -94,10 +91,25 @@ func (c *Client) Checkpoint(ctx context.Context, name string) (*device.Config, e
 	return cfg, err
 }
 
-// Save copies the running configuration to startup; the driver requires
-// the switch's "Copy complete".
-func (c *Client) Save(ctx context.Context) error {
-	return c.with(ctx, func(ctx context.Context, s *connector.Session) error { return s.Save(ctx) })
+// Save copies only the previously verified running configuration to startup.
+func (c *Client) Save(ctx context.Context, verified evidence.Digest) error {
+	return c.with(ctx, func(ctx context.Context, s *connector.Session) error {
+		if _, err := readExpected(ctx, s, verified); err != nil {
+			return err
+		}
+		return s.Save(ctx)
+	})
+}
+
+func readExpected(ctx context.Context, s *connector.Session, expected evidence.Digest) (*device.Config, error) {
+	cfg, err := readConfig(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	if !expected.Valid() || cfg == nil || cfg.Fingerprint != string(expected) {
+		return nil, change.ErrDrifted
+	}
+	return cfg, nil
 }
 
 // Read returns a driver-verified running configuration in a read-only session.
@@ -111,8 +123,8 @@ func (c *Client) Read(ctx context.Context) (*device.Config, error) {
 	return cfg, err
 }
 
-// Apply lends one session to netops apply.Run. It returns the operation
-// error and the close error separately, as apply.Settle needs.
+// Apply lends one session to netops the deployment runner. It returns the operation
+// error and the close error separately, for the deployment runner.Finalize.
 func (c *Client) Apply(ctx context.Context, run func(context.Context, apply.Session[*device.Config]) error) (opErr, closeErr error) {
 	return c.d.Open(ctx, c.dev, func(ctx context.Context, s *connector.Session) error {
 		return run(ctx, session{s})
@@ -141,7 +153,7 @@ func collect(ctx context.Context, s *connector.Session, commands []string) (map[
 	return nxos.Outputs(ctx, c), err
 }
 
-func readCommands(ctx context.Context, s *connector.Session, commands []string) (capture.Capture, error) {
+func readCommands(ctx context.Context, s ops.Session, commands []string) (capture.Capture, error) {
 	c, err := s.Collect(ctx, commands)
 	for _, o := range c.Failures() {
 		err = errors.Join(err, failure.New(o.Failure, "netconnector: "+o.Command))
@@ -154,9 +166,13 @@ func readConfig(ctx context.Context, s *connector.Session) (*device.Config, erro
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := nxos.ParseConfig(ctx, text)
-	if err != nil {
-		return nil, fmt.Errorf("netconnector: %w", err)
+	var observed device.Switch
+	nxos.Observe(ctx, &observed, device.DimConfig, text)
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("netconnector: read configuration: %w", err)
 	}
-	return cfg, nil
+	if !observed.Configured() || observed.Config.Hostname == "" {
+		return nil, failure.New(failure.CodeIncomplete, "netconnector: running configuration")
+	}
+	return observed.Config, nil
 }

@@ -129,7 +129,7 @@ func (c Config) Defaults() (shared map[string]string, byCommand map[string]map[s
 	if c.Parallel != 0 {
 		byCommand["fabric collect"]["parallel"] = strconv.Itoa(c.Parallel)
 	}
-	for _, command := range []string{"network add", "network remove", "tenant add", "switch add", "switch remove", "port assign", "port release"} {
+	for _, command := range []string{"network add", "network remove", "tenant add", "switch add", "switch remove", "port release"} {
 		byCommand["fabric "+command] = map[string]string{"output": c.Plans}
 	}
 	return shared, byCommand

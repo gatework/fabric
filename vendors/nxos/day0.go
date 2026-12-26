@@ -1,12 +1,13 @@
 package nxos
 
 import (
+	"context"
 	"maps"
 	"slices"
 	"strings"
 
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/plan"
+	"github.com/gatework/fabric/internal/plan"
 )
 
 // Day0 renders the complete configuration of a factory-fresh switch for
@@ -27,6 +28,12 @@ func Day0(d *plan.Desired) (string, error) {
 	}
 	ops := plan.Diff(d, cfg, plan.Options{})
 	if err := plan.Converges(d, cfg, ops, plan.Options{}); err != nil {
+		return "", err
+	}
+	if err := plan.Safe(cfg, ops); err != nil {
+		return "", err
+	}
+	if err := VerifyCommands(context.Background(), cfg, ops); err != nil {
 		return "", err
 	}
 	body, err := RenderConfig(ops)

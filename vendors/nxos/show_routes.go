@@ -104,7 +104,12 @@ func parseCDP(st *device.State, text string) *result {
 	var cur *device.CDPNeighbor
 	inMgmt := false
 	flush := func() {
-		if cur != nil && cur.DeviceID != "" {
+		if cur == nil {
+			return
+		}
+		if cur.DeviceID == "" || cur.LocalPort == "" || cur.RemotePort == "" {
+			r.scan.Issue(parse.IssueUnparsed, 0)
+		} else {
 			st.Neighbors = append(st.Neighbors, *cur)
 		}
 		cur = nil

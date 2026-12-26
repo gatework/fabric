@@ -13,8 +13,9 @@ import (
 	"github.com/gatework/netops/term"
 
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/internal/workflow"
-	"github.com/gatework/fabric/topology"
+	"github.com/gatework/fabric/internal/assure"
+	inventory "github.com/gatework/fabric/internal/fleet"
+	"github.com/gatework/fabric/internal/topology"
 )
 
 type topologyView struct {
@@ -37,13 +38,13 @@ func newTopology(e env) *cobra.Command {
 			"--switch 以一台交换机为根画出全部邻居：fabric 互联、fabric 内其他交换机（如 border 对、vPC peer）、外部设备与管理网。\n" +
 			"每条互联按 端口状态 → CDP 邻居 → 两端配置 → OSPF 邻接 逐层验证；--detail 列出每个故障的两端详情、原因、影响与处置建议，--all 列出全部互联的逐层结果。",
 		Example: "  fabric topology\n  fabric topology --region sha2 --detail\n  fabric topology --switch SHA2-BDR02",
-		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimCDP, device.DimInterfaces, device.DimOSPF, device.DimBGP, device.DimPortChannels, device.DimVPC}, func(cmd *cobra.Command, _ []string, fleet *workflow.Fleet) error {
+		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimCDP, device.DimInterfaces, device.DimOSPF, device.DimBGP, device.DimPortChannels, device.DimVPC}, func(cmd *cobra.Command, _ []string, fleet *inventory.Fleet) error {
 			if view.sw != "" && region == "" {
 				if sw, err := fleet.Switch(view.sw); err == nil {
 					region = sw.Region
 				}
 			}
-			audits := workflow.Topology(fleet, region)
+			audits := assure.Topology(fleet, region)
 			if view.sw != "" {
 				audits = onlySwitch(audits, view.sw)
 				if len(audits) == 0 {

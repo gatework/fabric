@@ -8,12 +8,12 @@ import (
 	"github.com/gatework/netops/assess"
 
 	"github.com/gatework/fabric"
-	"github.com/gatework/fabric/check"
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/endpoint"
+	"github.com/gatework/fabric/internal/check"
+	"github.com/gatework/fabric/internal/endpoint"
+	"github.com/gatework/fabric/internal/status"
 	"github.com/gatework/fabric/internal/synth"
-	"github.com/gatework/fabric/status"
-	"github.com/gatework/fabric/topology"
+	"github.com/gatework/fabric/internal/topology"
 	"github.com/gatework/fabric/vendors/nxos"
 )
 

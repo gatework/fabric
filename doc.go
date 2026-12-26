@@ -7,9 +7,9 @@
 // attachments (access or trunk ports carrying networks). The model is the
 // desired state; the observed state of a switch lives in package device.
 //
-// Value types such as [VLAN], [VNI] and [ASN] are parsed, never validated
-// after the fact: constructing one proves it is in range. [Intent.Validate]
-// checks cross-object invariants and reports every problem at once.
+// Parse external identifiers with [ParseVLAN], [ParseVNI] and [ParseASN].
+// [Intent.Validate] checks ranges and cross-object invariants for intents
+// assembled directly in Go.
 //
 // The package performs no I/O.
 package fabric

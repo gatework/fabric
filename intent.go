@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 
@@ -112,6 +113,9 @@ func DecodeIntent(body []byte) (*Intent, error) {
 	var in Intent
 	if err := dec.Decode(&in); err != nil {
 		return nil, fmt.Errorf("fabric: decode intent: %w", err)
+	}
+	if err := dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: expected exactly one YAML document", ErrInvalid)
 	}
 	if err := in.Validate(); err != nil {
 		return nil, err

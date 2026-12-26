@@ -78,17 +78,17 @@ type Attachment struct {
 	Profile     string              `yaml:"profile,omitempty" json:"profile,omitempty"`
 	Description string              `yaml:"description,omitempty" json:"description,omitempty"`
 	// Mode, Networks, MTU and Edge override the profile.
-	Mode     PortMode `yaml:"mode,omitempty" json:"mode"`
-	Networks []VLAN   `yaml:"networks,omitempty" json:"networks,omitempty"`
-	MTU      int      `yaml:"mtu,omitempty" json:"mtu,omitempty"`
-	Edge     bool     `yaml:"edge,omitempty" json:"edge,omitempty"`
-	// Access records an explicit server wiring assignment on existing VLANs.
+	Mode     *PortMode `yaml:"mode,omitempty" json:"mode,omitempty"`
+	Networks []VLAN    `yaml:"networks,omitempty" json:"networks,omitempty"`
+	MTU      *int      `yaml:"mtu,omitempty" json:"mtu,omitempty"`
+	Edge     *bool     `yaml:"edge,omitempty" json:"edge,omitempty"`
+	// Access records a resolved server wiring assignment.
 	Access *AccessPolicy `yaml:"access,omitempty" json:"access,omitempty"`
 }
 
 // AccessPolicy describes the logical connection separately from its physical
-// members. VLANs referenced by this attachment must already exist on every
-// participating switch. A finite trunk list is authoritative.
+// members. Its VLANs must exist on every participating switch unless the
+// reviewed assignment includes their placement. A finite trunk list is authoritative.
 type AccessPolicy struct {
 	Server             string                       `yaml:"server,omitempty" json:"server,omitempty"`
 	Link               string                       `yaml:"link,omitempty" json:"link,omitempty"`
@@ -157,18 +157,23 @@ type PortSpec struct {
 
 // Spec resolves the attachment against its profile; explicit fields win.
 func (r *Region) Spec(a *Attachment) PortSpec {
-	spec := PortSpec{Mode: a.Mode, Networks: slices.Clone(a.Networks), MTU: a.MTU, Edge: a.Edge, Description: a.Description}
-	p, ok := r.Profile(a.Profile)
-	if !ok {
-		return spec
+	spec := PortSpec{Description: a.Description}
+	if p, ok := r.Profile(a.Profile); ok {
+		spec.Mode, spec.Networks, spec.MTU, spec.Edge = p.Mode, p.Networks, p.MTU, p.Edge
 	}
-	if len(a.Networks) == 0 {
-		spec.Mode, spec.Networks = p.Mode, slices.Clone(p.Networks)
+	if a.Mode != nil {
+		spec.Mode = *a.Mode
 	}
-	if spec.MTU == 0 {
-		spec.MTU = p.MTU
+	if a.Networks != nil {
+		spec.Networks = a.Networks
 	}
-	spec.Edge = spec.Edge || p.Edge
+	if a.MTU != nil {
+		spec.MTU = *a.MTU
+	}
+	if a.Edge != nil {
+		spec.Edge = *a.Edge
+	}
+	spec.Networks = slices.Clone(spec.Networks)
 	return spec
 }
 

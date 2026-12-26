@@ -11,7 +11,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/gatework/fabric/provision"
+	"github.com/gatework/fabric/internal/provision"
 )
 
 const assignmentFileLimit = 16 << 20

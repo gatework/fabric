@@ -43,3 +43,31 @@ func TestStagePreservesEvidenceTimeAndConfinesInput(t *testing.T) {
 		}
 	}
 }
+
+func TestParseUsesIsolatedArtifact(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	body, err := os.ReadFile("../vendors/nxos/testdata/leaf.cfg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "leaf.cfg"), body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range OperationsForEnvironment("lab", root) {
+		if op.ID != "fabric.parse" {
+			continue
+		}
+		for _, input := range []map[string]any{{"file": "../leaf.cfg"}, {"file": "leaf.cfg", "show": 42}, {"file": "leaf.cfg", "show": "unknown"}} {
+			if doc, err := op.Invoke(t.Context(), input); err != nil || doc["status"] != "invalid" {
+				t.Fatalf("accepted %v, %v", input, err)
+			}
+		}
+		doc, err := op.Invoke(t.Context(), map[string]any{"file": "leaf.cfg"})
+		if err != nil || doc["status"] != "ok" || doc["result"] == nil || doc["schema"] != "fabric.parse.v1" {
+			t.Fatalf("missing configuration: %v, %v", doc["status"], err)
+		}
+		return
+	}
+	t.Fatal("parse operation missing")
+}

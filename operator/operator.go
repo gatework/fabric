@@ -37,6 +37,7 @@ type task struct {
 	fixed                                                               []string
 	fields                                                              map[string]any
 	prepare                                                             func(*invocation) error
+	direct                                                              func(*invocation) (any, error)
 	finish                                                              func(*invocation, map[string]any) (map[string]any, error)
 }
 
@@ -56,7 +57,7 @@ func tasks() []task {
 		{path: "switch.show", effect: "read", operands: "target", flags: "snapshot subnet-bits verbose", files: "intent baseline"},
 		{path: "impact", effect: "read", operands: "target", flags: "snapshot subnet-bits verbose", files: "intent"},
 		{path: "diff", effect: "read", flags: "from snapshot subnet-bits switch verbose", files: "intent", required: "from"},
-		{path: "parse", effect: "read", files: "file", required: "file", flags: "show"},
+		{path: "parse", direct: parseCapture, effect: "read", files: "file", required: "file", flags: "show"},
 		{path: "cache.import", effect: "collect", files: "file", required: "file"},
 		{path: "cache.import", action: "preview", effect: "read", files: "file", required: "file", fixed: []string{"--dry-run"}, description: "预览固定快照导入的成员、类型和摘要。"},
 		{path: "collect", effect: "collect", flags: "configured-members dry-run host max-age parallel", files: "intent"},
@@ -228,7 +229,12 @@ func bindInvocation(item *op.Operation, s scope, t task, required []string, fiel
 			return nil, err
 		}
 		defer c.files.Close()
-		doc, err := invoke(context.WithValue(ctx, invocationKey{}, c), args)
+		var doc map[string]any
+		if t.direct != nil {
+			doc, err = c.directResult(id)
+		} else {
+			doc, err = invoke(context.WithValue(ctx, invocationKey{}, c), args)
+		}
 		if err != nil {
 			return nil, err
 		}

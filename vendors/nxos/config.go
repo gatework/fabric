@@ -16,7 +16,7 @@ import (
 	"github.com/gatework/fabric/device"
 )
 
-// ErrMalformed reports input that cannot be configuration text at all.
+// ErrMalformed reports invalid configuration input or a malformed managed value.
 var ErrMalformed = errors.New("nxos: malformed input")
 
 // Limits bounds accepted configuration text.
@@ -37,13 +37,17 @@ func ParseConfig(ctx context.Context, text string) (*device.Config, error) {
 	cfg.Management.DomainLookup = true
 	p := configParser{cfg: cfg}
 	p.parse(content)
+	if p.malformed {
+		return nil, fmt.Errorf("%w: invalid overlay configuration", ErrMalformed)
+	}
 	return cfg, nil
 }
 
 type configParser struct {
-	cfg    *device.Config
-	replay bool                 // configuration commands can replace observed addresses
-	infra  *set.Builder[uint16] // nil until the first valid infra-vlans clause
+	malformed bool
+	cfg       *device.Config
+	replay    bool                 // configuration commands can replace observed addresses
+	infra     *set.Builder[uint16] // nil until the first valid infra-vlans clause
 }
 
 func (p *configParser) parse(content *parse.Content) {

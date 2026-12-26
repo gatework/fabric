@@ -79,6 +79,13 @@ type OSPFNeighbor struct {
 	Interface string `json:"interface"`
 }
 
+// Key identifies a single adjacency, including parallel links to the same
+// router. Each field is a single token in the neighbor table.
+func (n OSPFNeighbor) Key() string {
+	port, _ := CanonicalInterface(n.Interface)
+	return strings.Join([]string{n.VRF, n.Process, port, n.RouterID}, " ")
+}
+
 // VPCStatus is "show vpc brief".
 type VPCStatus struct {
 	DomainID          int         `json:"domain_id"`
@@ -93,6 +100,13 @@ type VPCStatus struct {
 	VirtualPeerLink   bool        `json:"virtual_peer_link"`
 	PeerLinks         []VPCLink   `json:"peer_links"`
 	Members           []VPCMember `json:"members"`
+}
+
+// ReadyForAccess requires an established, consistent vPC domain. A missing
+// consistency observation cannot authorize a new server attachment.
+func (v *VPCStatus) ReadyForAccess(domain int) bool {
+	return v != nil && domain > 0 && v.DomainID == domain && v.PeerOK && v.KeepaliveOK &&
+		v.ConsistencyOK && v.PerVLANConsistent && v.Type2Consistent
 }
 
 // VPCLink is one peer-link row.
@@ -144,7 +158,7 @@ type PortChannelMember struct {
 
 // MACEntry is one row of "show mac address-table".
 type MACEntry struct {
-	VLAN   fabric.VLAN `json:"vlan"`
+	VLAN   fabric.VLAN `json:"vlan,omitzero"`
 	MAC    fabric.MAC  `json:"mac"`
 	Type   string      `json:"type"`
 	Marker string      `json:"marker,omitempty"`

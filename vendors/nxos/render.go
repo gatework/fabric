@@ -7,12 +7,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/gatework/netops/set"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/plan"
+	"github.com/gatework/fabric/internal/plan"
 )
 
 // ErrUnrenderable reports an operation NX-OS cannot express.
@@ -82,10 +83,22 @@ func RenderConfig(ops []plan.Op) (string, error) {
 }
 
 func render(ops []plan.Op) (*script, error) {
+	// Raw previews and inverse scripts can bypass a Changeset. Validate their
+	// operation shapes too, preserving the caller's forward or inverse order.
+	if len(ops) > 0 {
+		if _, err := plan.NewChangeset(ops, Renderer{}); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUnrenderable, err)
+		}
+	}
 	s := &script{}
 	for _, op := range ops {
 		if err := renderOp(s, op); err != nil {
 			return nil, err
+		}
+	}
+	for _, cmd := range s.lines {
+		if strings.ContainsAny(cmd.text, ";?") || strings.IndexFunc(cmd.text, unicode.IsControl) >= 0 {
+			return nil, fmt.Errorf("%w: unsafe command text", ErrUnrenderable)
 		}
 	}
 	return s, nil

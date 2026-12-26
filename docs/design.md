@@ -6,7 +6,7 @@
 Intent ─ Region (site) ── one Fabric
            ├─ Settings    ASN · anycast gateway MAC · replication · SVI MTU · ARP suppression
            ├─ Numbering   L2VNI = base + VLAN when a network omits its VNI
-           ├─ Switch      name · mgmt · role (spine|leaf|border) · vPC peer
+           ├─ Switch      name · mgmt · role (spine|leaf|border|oob) · vPC peer
            ├─ Tenant      VRF · L3VNI · core VLAN
            ├─ Network     VLAN · L2VNI · tenant · anycast gateway · inbound ACL · placement
            └─ Attachment  switch · port · access|trunk · networks
@@ -18,43 +18,47 @@ The intent is what the fabric should carry; the baseline is how every switch mus
 
 ## Packages
 
-| Package | Role | May import |
-|---|---|---|
-| `fabric` | intent model, value types, validation | — |
-| `device` | observed model: Config, State, Segment, Setting | fabric |
-| `plan` | Compile, Desired, Op, Diff, Order, Simulate, Converges, Safe, Changeset | fabric, device |
-| `baseline` | Profile, Resolve, Check, Desired, Derive | fabric, device, plan |
-| `adopt` | draft intent from observation, conflicts | fabric, device |
-| `check` | switch and fabric rule catalogs on netops assess | fabric, device, plan, baseline |
-| `rollout` | waves and health gates | fabric, device, plan |
-| `report` | Chinese text for findings and conflicts | domain packages |
-| `vendors/nxos` | all NX-OS syntax: parse config and show, render ops, profile | fabric, device, plan |
-| `adapter/snapshot` | capture directory read/write | domain, vendors |
-| `adapter/netconnector` | the only package that talks to switches | domain, vendors |
-| `internal/workflow` | use cases: load, check, import, derive, plan, bundle, deploy, rollback, collect | everything above |
-| `internal/bootstrap` | files, credentials, dialers | workflow, adapters |
-| `internal/cli`, `cmd/fabric` | cobra CLI | bootstrap, workflow |
+| Package | Responsibility |
+|---|---|
+| `fabric`, `device` | Validated intent and observed facts with independent coverage per dimension |
+| `observation` | Read-only projection, assessment, capacity and overlay evidence for other modules |
+| `review` | Offline planning and verification of two bounded additive repairs |
+| `operator` | Environment-scoped operations, artifact isolation and pinned collection replay |
+| `internal/fleet` | Inventory binding, selection and snapshot or live assembly |
+| `internal/assure` | Checks, adoption, baselines, maintenance, path analysis and comparisons |
+| `internal/provision`, `internal/numbering` | Requests applied to a private copy of intent and deterministic allocation |
+| `internal/plan` | Desired objects, ordered changes, simulation, convergence, safety and impact |
+| `internal/review` | Scope, peer evidence, governance, reviewed waves and durable plan storage |
+| `internal/deploy` | Execution under leases, checkpoints, receipts and independent verification |
+| `vendors/nxos` | Device syntax, show parsers, configuration parsing, rendering and replay |
+| `adapter/snapshot`, `adapter/netconnector` | Capture directories and device sessions respectively |
+| `internal/bootstrap` | Application settings, credentials and explicit dialer assembly |
+| `internal/cli`, `cmd/fabric` | Command arguments, text and JSON output, process exit |
 
-`architecture.yaml` enforces these edges and keeps every domain package free of I/O.
+See [ADR 0016](adr/0016-domain-and-review.md) for the supported Go contracts and migration steps. The import rules live in `architecture.yaml`.
 
 ## Pipelines
 
+```text
+collect   selected devices → bounded reads → captures and evidence receipts
+observe   captures → device.Switch → coverage and issues for each dimension
+check     regional fleet + intent + baseline → assessments and skipped rules
+adopt     observations → draft intent and conflicts
+assign    observations + request → proposed intent + concrete wiring + optional placements
+plan      desired objects → ordered delta → simulation → command replay → impact and waves
+apply     verify digest → check window and leases → preflight → checkpoint → write
+          → readback and health → optional save → next wave
+verify    execution record + receipts + current readback → independent findings
+restore   original checkpoint receipt + observed target → separate reviewed single-device plan
 ```
-collect   switch ──ssh──▶ outputs ──snapshot──▶ <batch>/<mgmt>/NN-<cmd>.{output,json}
-observe   outputs ──nxos.Assemble──▶ device.Switch {Config, State, Coverage, Issues}
-check     Fabric{switches, intent, baseline, previous} ──assess──▶ findings (skipped ≠ healthy)
-import    switches ──adopt──▶ draft Region + conflicts
-plan      Compile(region, switch) ⊕ baseline.Desired ─Diff─▶ ops ─Converges/Safe─▶ Changeset
-          ─netops change.NewPlan─▶ envelope + review script + rollback ─rollout.Schedule─▶ waves
-deploy    per wave: health → checkpoint+read → CheckBefore → apply.Run → Verify → health gate
-          any non-verified switch stops later waves; rollback is explicit
-```
+
+A failed or uncertain switch stops later waves. vPC peers occupy separate waves. Spines run individually after leaves and borders. Only a reviewed `change --apply` can write a device.
 
 ## Rule catalog
 
-Switch rules (23): evidence gaps; incomplete VNI segments; VNI used as L2 and L3; anycast SVI attributes; orphan SVIs; empty VRFs; unused BGP templates; undefined ACLs and route-maps; overlay residue on spines; NVE control plane; vPC domain options; anycast VTEP / PIP / virtual-rmac on vPC pairs; virtual peer-link TCAM; weak SNMP; NVE peers down; VNIs down; configured VNIs not operational; EVPN sessions down; sessions without prefixes; OSPF not full; vPC peer and consistency; port-channel members not bundled; duplicate or frozen MACs.
+Switch rules include evidence gaps; incomplete VNI segments; VNI used as L2 and L3; anycast SVI attributes; orphan SVIs; empty VRFs; unused BGP templates; undefined ACLs and route-maps; overlay residue on spines; NVE control plane; vPC domain options; anycast VTEP / PIP / virtual-rmac on vPC pairs; virtual peer-link TCAM; weak SNMP; NVE peers down; VNIs down; configured VNIs not operational; EVPN sessions down; sessions without prefixes; OSPF not full; vPC peer and consistency; port-channel members not bundled; duplicate or frozen MACs.
 
-Fabric rules (11): VLAN→VNI mapping consensus; per-VNI gateway and VRF consensus; anycast gateway MAC; tenant L3VNI; VTEP reachability (each VTEP sees every other VTEP address); route-reflector sessions; duplicate router-ids and VTEP addresses; BGP template naming; intent drift (with candidate operations); baseline drift; regressions against the previous collection.
+Fabric rules include VLAN→VNI mapping consensus; per-VNI gateway and VRF consensus; anycast gateway MAC; tenant L3VNI; VTEP reachability (each VTEP sees every other VTEP address); route-reflector sessions; duplicate router-ids and VTEP addresses; BGP template naming; intent drift (with candidate operations); baseline drift; regressions against the previous collection.
 
 Every rule can be disabled, re-graded or tuned with a netops policy file (`--policy`).
 
@@ -65,16 +69,12 @@ fabric network add | remove      distributed anycast gateway on every VTEP (or a
 fabric tenant add                tenant VRF with allocated L3VNI and core VLAN
 fabric switch add | remove       leaf / border / spine on- and off-boarding, uplinks, vPC pairing
 fabric switch day0               full configuration for a factory switch (POAP / console)
-fabric port assign | release     port, LACP bundle or vPC bundle; profile or explicit VLANs
+fabric assign                    preview server wiring, optionally extend declared networks
+fabric port release              release the entire attachment
 fabric port free                 assignable ports, quiet ones first
 ```
 
-Each command: validate against intent (+ snapshot) → allocate from region pools → write the intent (`.bak` kept) → plan only the change on the affected observed switches (ADR 0006). Underlay management and day-0 are ADR 0007; ports and vPC are ADR 0008.
-
-| Package | Role | May import |
-|---|---|---|
-| `numbering` | deterministic number and address allocation | — |
-| `provision` | typed operator requests, observation checks | fabric, device, numbering |
+Use `assign --save` to publish wiring after review. An assignment must pass on every target. Adding a switch without an observation can produce a day-0 configuration. A targeted retirement with a supplied fleet must account for every affected switch.
 
 ## Assure and govern
 
@@ -89,27 +89,4 @@ fabric change --verify EXECUTION_ID   read-only configuration and adjacency veri
 
 Plans carry impact (VLANs, tenants, ports, vPCs, underlay, endpoints disturbed), a change record and a risk class; deploy passes the change gate first (ADR 0010). Performance method and numbers: ADR 0011.
 
-| Package | Role | May import |
-|---|---|---|
-| `status`, `endpoint`, `topology`, `capacity` | views of the observed fabric | fabric, device |
-| `governance` | change records, risk classes, gate | fabric, device, plan |
-| `internal/parallel` | ordered bounded worker pool | — |
-| `internal/synth` | synthetic fabrics for benchmarks and tests | everything |
-
-## Next stage (designed, not yet built)
-
-### M5.1 Endpoint locator — built in phase 3 (`fabric locate`)
-
-Index `show l2route evpn mac-ip all`, `show l2route evpn mac all` and `show mac address-table` from every switch of every region. For a MAC or IP return: region, VLAN/VNI, the VTEP that learned it locally (`Local`/`HMM` producer), the port or vPC, and every remote VTEP that installed it, with sequence numbers. Flag mobility (rising sequence numbers), duplicates (`Dup`, `PF`) and disagreement between the local table and BGP. Data model: `endpoint.Index{byMAC, byIP}` built from `device.State`; pure, in a new `endpoint` package; CLI reads a snapshot.
-
-### M5.2 Cabling and underlay audit — built in phase 3 (`fabric topology`)
-
-From CDP and configuration: every leaf connects to every spine of its region; fabric links are routed point-to-point /30 or /31 with MTU 9216 on both ends; OSPF area and network type agree on both ends; vPC peers are cabled for keepalive (and peer-link when physical); no leaf-to-leaf links outside vPC pairs. Output both findings (as fabric rules) and a per-region adjacency matrix.
-
-### M5.3 Change impact — built in phase 3 (plan impact and risk)
-
-Before deploy, annotate each plan with the endpoints behind every touched VLAN/VNI and port (from M5.1), and the vPC members affected, so the operator reviews business impact rather than commands.
-
-### Later
-
-Netdisco/inventory sync for switch lists; multisite (BGW) intent; scheduled collection with `--previous` regression alerts; rendering for other NX-OS designs (multicast replication groups, IS-IS underlay) once a corpus exists.
+The assurance pipeline includes `path`, `impact` and `diff`. Missing or partial evidence remains visible. A historical collection without historical cabling cannot prove a healthy cross-switch path. See the [module audit](module-audit.md) for the regression matrix.

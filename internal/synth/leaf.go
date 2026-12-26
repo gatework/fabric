@@ -141,7 +141,7 @@ func (g *gen) leafState(i int, out map[string]string) {
 	out["show port-channel summary"] = "Group Port-       Type     Protocol  Member Ports\n"
 	out["show cdp neighbors detail"] = cdp.String()
 	if _, ok := g.paired(i); ok {
-		out["show vpc brief"] = fmt.Sprintf("vPC domain id                     : %d\nPeer status                       : peer adjacency formed ok\nvPC keep-alive status             : peer is alive\nConfiguration consistency status  : success\nPer-vlan consistency status       : success\nType-2 consistency status         : success\nVirtual-peerlink mode             : Enabled\n", i/2+1)
+		out["show vpc brief"] = fmt.Sprintf("vPC domain id                     : %d\nPeer status                       : peer adjacency formed ok\nvPC keep-alive status             : peer is alive\nConfiguration consistency status  : success\nPer-vlan consistency status       : success\nType-2 consistency status         : success\nNumber of vPCs configured         : 0\nVirtual-peerlink mode             : Enabled\n", i/2+1)
 	}
 }
 

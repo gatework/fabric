@@ -13,22 +13,24 @@ import (
 
 	"github.com/gatework/netops/apply"
 	"github.com/gatework/netops/authz"
+	ndevice "github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store"
 	njournal "github.com/gatework/netops/store/journal"
 	"github.com/gatework/netops/term"
 
-	"github.com/gatework/fabric/internal/workflow"
+	"github.com/gatework/fabric/internal/deploy"
+	"github.com/gatework/fabric/internal/review"
 	"github.com/gatework/fabric/vendors/nxos"
 )
 
-func reviewed(ctx context.Context, root, id string) (*workflow.Bundle, error) {
+func reviewed(ctx context.Context, root, id string) (*review.Bundle, error) {
 	if !evidence.Digest(id).Valid() {
 		return nil, fmt.Errorf("无效计划 ID")
 	}
-	b, err := workflow.ReadBundle(ctx, filepath.Join(root, id))
+	b, err := review.ReadBundle(ctx, filepath.Join(root, id))
 	if err == nil && b.ID != id {
-		return nil, workflow.ErrTampered
+		return nil, review.ErrTampered
 	}
 	return b, err
 }
@@ -69,7 +71,7 @@ func (f *changeOptions) show(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	rep, err := workflow.ReadReport(cmd.Context(), f.ledger, a, b)
+	rep, err := deploy.ReadReport(cmd.Context(), f.ledger, a, b)
 	if err != nil {
 		return err
 	}
@@ -84,7 +86,7 @@ func (f *changeOptions) show(cmd *cobra.Command, e env) error {
 	return err
 }
 
-func showScripts(e env, b *workflow.Bundle) error {
+func showScripts(e env, b *review.Bundle) error {
 	for _, it := range b.Items {
 		if _, err := fmt.Fprintln(e.stdout, it.Member.Name, it.Mgmt); err != nil {
 			return err
@@ -144,14 +146,20 @@ func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	rep := workflow.Deploy(ctx, workflow.DeployRequest{Attempt: a.ID, Bundle: b, Dial: dial, Journal: a,
-		Checkpointed: func(ctx context.Context, r workflow.CheckpointReceipt) error {
-			_, err := st.WriteJSON(ctx, workflow.CheckpointPath(a.ID, r.Mgmt), r)
+	rep := deploy.Deploy(ctx, deploy.Request{Attempt: a.ID, Bundle: b, Dial: dial, Journal: a,
+		ApproveRestore: func(digest evidence.Digest, d ndevice.Device) error {
+			if string(digest) != f.confirm || perm != authz.PermRollback {
+				return review.ErrTampered
+			}
+			return guard.authorize(authz.PermApprove)(d)
+		},
+		Checkpointed: func(ctx context.Context, r deploy.CheckpointReceipt) error {
+			_, err := st.WriteJSON(ctx, deploy.CheckpointPath(a.ID, r.Mgmt), r)
 			return err
 		}, Gate: f.gate.options(), Authorize: guard.authorize(perm), AuthorizePeer: guard.authorize(authz.PermView), Leases: guard.leases, Holder: guard.holder(a.ID), LeaseTTL: f.leaseTTL})
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
 	defer cancel()
-	if _, err := st.WriteJSON(persist, workflow.ReportPath(a.ID), rep); err != nil {
+	if _, err := st.WriteJSON(persist, deploy.ReportPath(a.ID), rep); err != nil {
 		return exit(term.ExitUndecided, "执行 %s 的汇总未能保存：%v", a.ID, err)
 	}
 	if err := e.indexChange(persist, b.ID, a.ID, "reported"); err != nil {
@@ -161,7 +169,7 @@ func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 }
 
 // permissionForPlan binds a native rollback to the original ledger before authorizing it.
-func permissionForPlan(ctx context.Context, plans, ledger string, b *workflow.Bundle) (authz.Permission, error) {
+func permissionForPlan(ctx context.Context, plans, ledger string, b *review.Bundle) (authz.Permission, error) {
 	if len(b.Items) != 1 {
 		return authz.PermDeploy, nil
 	}
@@ -178,7 +186,7 @@ func permissionForPlan(ctx context.Context, plans, ledger string, b *workflow.Bu
 	if err != nil {
 		return authz.PermRollback, err
 	}
-	return authz.PermRollback, workflow.CheckRestore(ctx, ledger, original, source, it, b.RestoreHealth)
+	return authz.PermRollback, deploy.CheckRestore(ctx, ledger, original, source, it, b.RestoreHealth)
 }
 
 func (f *changeOptions) verify(cmd *cobra.Command, e env) error {
@@ -191,7 +199,7 @@ func (f *changeOptions) verify(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	rep, err := workflow.ReadReport(ctx, f.ledger, a, b)
+	rep, err := deploy.ReadReport(ctx, f.ledger, a, b)
 	if err != nil {
 		return err
 	}
@@ -199,7 +207,7 @@ func (f *changeOptions) verify(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	result, ok := workflow.Verify(ctx, f.ledger, b, rep, a, dial)
+	result, ok := deploy.Verify(ctx, f.ledger, b, rep, a, dial)
 	if jsonRequested(cmd) {
 		if err := writeChange(cmd, "verify", map[string]any{"execution_id": a.ID, "plan_id": a.Plan, "switches": result}); err != nil {
 			return err
@@ -217,28 +225,28 @@ func (f *changeOptions) verify(cmd *cobra.Command, e env) error {
 	return nil
 }
 
-func outcomeText(o workflow.Outcome) string {
+func outcomeText(o deploy.Outcome) string {
 	switch o {
-	case workflow.OutcomeVerified:
+	case deploy.OutcomeVerified:
 		return "已验证"
-	case workflow.OutcomeSaveFailed:
+	case deploy.OutcomeSaveFailed:
 		return "运行配置已验证，保存未确认"
-	case workflow.OutcomeSkipped:
+	case deploy.OutcomeSkipped:
 		return "已跳过"
-	case workflow.OutcomeDrifted:
+	case deploy.OutcomeDrifted:
 		return "配置已变化，拒绝执行"
-	case workflow.OutcomeFailed:
+	case deploy.OutcomeFailed:
 		return "失败"
-	case workflow.OutcomeUncertain:
+	case deploy.OutcomeUncertain:
 		return "结果不确定（禁止自动重试）"
-	case workflow.OutcomeDegraded:
+	case deploy.OutcomeDegraded:
 		return "已写入但健康退化"
 	default:
 		return string(o)
 	}
 }
 
-func reportDeploy(cmd *cobra.Command, e env, journal string, rep workflow.DeployReport) error {
+func reportDeploy(cmd *cobra.Command, e env, journal string, rep deploy.Report) error {
 	if jsonRequested(cmd) {
 		if err := writeChange(cmd, "apply", map[string]any{"execution_id": journal, "report": rep}); err != nil {
 			return err
@@ -249,7 +257,7 @@ func reportDeploy(cmd *cobra.Command, e env, journal string, rep workflow.Deploy
 	}
 	if !rep.OK() {
 		for _, r := range rep.Results {
-			if r.Outcome == workflow.OutcomeUncertain || r.Outcome == workflow.OutcomeDegraded || r.Outcome == workflow.OutcomeSaveFailed {
+			if r.Outcome == deploy.OutcomeUncertain || r.Outcome == deploy.OutcomeDegraded || r.Outcome == deploy.OutcomeSaveFailed {
 				return exit(term.ExitUndecided, "变更需要复核")
 			}
 		}
@@ -258,7 +266,33 @@ func reportDeploy(cmd *cobra.Command, e env, journal string, rep workflow.Deploy
 	return nil
 }
 
-func printDeploy(e env, rep workflow.DeployReport) {
+func deploymentNotices(rep deploy.Report) []string {
+	var notices []string
+	for _, target := range rep.Denied {
+		notices = append(notices, "变更未获准执行 "+target)
+	}
+	if rep.Interrupted {
+		notices = append(notices, "执行中断，显示已持久化的回执")
+	} else if !rep.Decision.Allowed {
+		notices = append(notices, "变更闸门拒绝："+strings.Join(rep.Decision.Refusals, "；"))
+	}
+	if rep.ExecutionFailure != "" {
+		notices = append(notices, "执行失败 "+string(rep.ExecutionFailure))
+	}
+	return notices
+}
+
+func recoveryAdvice(attempt string, r deploy.SwitchResult) string {
+	if r.Checkpoint == "" || r.Outcome == deploy.OutcomeVerified || r.Outcome == deploy.OutcomeSkipped {
+		return ""
+	}
+	if r.CanPlanRestore() {
+		return "生成恢复计划：fabric change --plan --rollback-from " + attempt + " --switch " + r.Mgmt
+	}
+	return "先只读复核 fabric change --verify " + attempt + "，凭据不足时按现场流程人工恢复"
+}
+
+func printDeploy(e env, rep deploy.Report) {
 	w := e.stdout
 	if !rep.Decision.Allowed {
 		_, _ = fmt.Fprintln(w, "\n变更闸门拒绝执行，未连接任何设备：")
@@ -271,6 +305,9 @@ func printDeploy(e env, rep workflow.DeployReport) {
 		_, _ = fmt.Fprintf(w, "\n⚠ 紧急变更，已绕过：%s（原因：%s）\n", b, rep.Decision.Reason)
 	}
 	_, _ = fmt.Fprintln(w, "\n下发结果：")
+	for _, notice := range deploymentNotices(rep) {
+		_, _ = fmt.Fprintln(w, notice)
+	}
 	for _, r := range rep.Results {
 		line := fmt.Sprintf("  第 %d 批 %s：%s", r.Wave, r.Switch, outcomeText(r.Outcome))
 		if r.Detail != "" {
@@ -279,8 +316,8 @@ func printDeploy(e env, rep workflow.DeployReport) {
 		if len(r.Lost) > 0 {
 			line += " 丢失：" + strings.Join(r.Lost, "、")
 		}
-		if r.Checkpoint != "" && r.Outcome != workflow.OutcomeVerified {
-			line += " 生成恢复计划：fabric change --plan --rollback-from " + rep.Attempt + " --switch " + r.Mgmt
+		if advice := recoveryAdvice(rep.Attempt, r); advice != "" {
+			line += " " + advice
 		}
 		_, _ = fmt.Fprintln(w, line)
 	}
@@ -308,7 +345,15 @@ func (f *changeOptions) planRollback(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	restore, err := workflow.PlanRestore(ctx, f.ledger, source, b, f.rollbackSwitch, dial(f.rollbackSwitch), f.save, record, now)
+	actor := operator.ManagedActor(ctx)
+	if actor == "" {
+		actor, _ = e.lookup("USER")
+	}
+	if actor == "" || (f.record.requester != "" && f.record.requester != actor) {
+		return fmt.Errorf("恢复计划申请人必须与当前操作人一致")
+	}
+	record.Requester = actor
+	restore, err := deploy.PlanRestore(ctx, f.ledger, source, b, f.rollbackSwitch, dial(f.rollbackSwitch), f.save, record, now)
 	if err != nil {
 		return err
 	}
@@ -316,7 +361,7 @@ func (f *changeOptions) planRollback(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	if err := workflow.WriteBundle(ctx, st, restore); err != nil {
+	if err := review.WriteBundle(ctx, st, restore); err != nil {
 		return err
 	}
 	if err := e.indexChange(ctx, restore.ID, "", ""); err != nil {

@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/fabric/topology"
+	"github.com/gatework/fabric/internal/topology"
 )
 
 func linkOf(a topology.Audit, name string) (topology.LinkCheck, bool) {
@@ -100,6 +100,7 @@ func TestTopologyFindsSinglePathAndConfigFaults(t *testing.T) {
 	leaf := outputsOf(f, "R00-LEF001")
 	leaf["show running-config"] = strings.Replace(leaf["show running-config"], "interface Ethernet1/50\n  no switchport\n", "interface Ethernet1/50\n  switchport\n", 1)
 	leaf["show ip ospf neighbors"] = strings.Replace(leaf["show ip ospf neighbors"], " 10.0.0.202 1 FULL/ -  1w0d 10.100.0.6 Eth1/50\n", "", 1)
+	leaf["show ip ospf neighbors"] = strings.Replace(leaf["show ip ospf neighbors"], "Total number of neighbors: 2", "Total number of neighbors: 1", 1)
 	two := outputsOf(f, "R00-LEF002")
 	two["show running-config"] = strings.Replace(two["show running-config"], "ip address 10.100.1.1/30", "ip address 10.100.1.9/30", 1)
 	a := topology.Run(f.Intent.Regions[0], assemble(f))

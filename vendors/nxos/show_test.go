@@ -168,8 +168,13 @@ func TestObserveRejectsAndUnknownLines(t *testing.T) {
 		t.Errorf("headerless status = %s", s)
 	}
 	nxos.Observe(t.Context(), sw, device.DimNVEPeers, "")
-	if s := sw.Coverage.Status(device.DimNVEPeers); s != evidence.StatusComplete {
-		t.Errorf("empty status = %s", s)
+	if s := sw.Coverage.Status(device.DimNVEPeers); s != evidence.StatusPartial {
+		t.Errorf("unexplained empty status = %s", s)
+	}
+	nxos.Observe(t.Context(), sw, device.DimConfig, "hostname spine")
+	nxos.Observe(t.Context(), sw, device.DimNVEPeers, "")
+	if !sw.Has(device.DimNVEPeers) || len(sw.Issues[device.DimNVEPeers]) != 0 {
+		t.Error("known absence did not clear previous issues")
 	}
 }
 
@@ -200,4 +205,83 @@ func FuzzObserve(f *testing.F) {
 			t.Fatalf("invalid status for %s", p.Dimension)
 		}
 	})
+}
+
+func TestCountedTablesCannotBeTruncated(t *testing.T) {
+	t.Parallel()
+	ospf := readFixture(t, "ospf.txt")
+	vpc := readFixture(t, "vpc.txt")
+	firstNeighbor, _, _ := strings.Cut(ospf, "10.0.0.2 ")
+	firstMember, _, _ := strings.Cut(vpc, "40    Po40")
+	for _, tc := range []struct {
+		dim  evidence.Dimension
+		body string
+	}{
+		{device.DimOSPF, firstNeighbor},
+		{device.DimOSPF, firstNeighbor + "\n" + strings.Replace(ospf, "VRF default", "VRF red", 1)},
+		{device.DimOSPF, "OSPF Process ID 10 VRF default"},
+		{device.DimVPC, firstMember},
+		{device.DimVPC, "vPC domain id : 10\nPeer status: peer adjacency formed ok\nvPC keep-alive status: peer is alive"},
+		{device.DimVPC, strings.Replace(vpc, "40    Po40", "10    Po40", 1)},
+		{device.DimCDP, "Device ID:unknown"},
+	} {
+		sw := &device.Switch{}
+		nxos.Observe(t.Context(), sw, tc.dim, tc.body)
+		if sw.Coverage.Status(tc.dim) != evidence.StatusPartial || len(sw.Issues[tc.dim]) == 0 {
+			t.Errorf("%s: truncated evidence was accepted: %v", tc.dim, sw.Coverage.Status(tc.dim))
+		}
+	}
+}
+
+func TestCountedTablesAllowKnownEmpty(t *testing.T) {
+	t.Parallel()
+	sw := &device.Switch{}
+	ctx := t.Context()
+	body := "OSPF Process ID 10 VRF blue\nTotal number of neighbors: 0\n" + readFixture(t, "ospf.txt")
+	nxos.Observe(ctx, sw, device.DimOSPF, body)
+	if !sw.Has(device.DimOSPF) || len(sw.State.OSPF) != 2 {
+		t.Fatalf("multiple VRFs: %v", sw.Issues)
+	}
+	zero, _, _ := strings.Cut(readFixture(t, "vpc.txt"), "vPC Peer-link status")
+	nxos.Observe(ctx, sw, device.DimVPC, strings.Replace(zero, ": 2 ", ": 0 ", 1))
+	if !sw.Has(device.DimVPC) || len(sw.State.VPC.Members) != 0 {
+		t.Fatalf("empty domain: %v", sw.Issues)
+	}
+}
+
+func TestMalformedOverlayCannotProvideCompleteConfiguration(t *testing.T) {
+	t.Parallel()
+	for _, body := range []string{
+		"vlan 100,4095",
+		"vlan 100\n  vn-segment 16777216",
+		"vrf context blue\n  vni -1",
+		"evpn\n  vni oops l2",
+		"interface nve1\n  source-interface",
+		"interface nve1\n  member vni 10100-10200",
+		"interface nve1\n  member vni 10100\n    mcast-group 10.0.0.1",
+		"fabric forwarding anycast-gateway-mac oops",
+		"system nve infra-vlans 4095",
+		"vpc domain invalid",
+	} {
+		sw := &device.Switch{}
+		nxos.Observe(t.Context(), sw, device.DimConfig, "hostname leaf\n"+body+"\n")
+		if sw.Configured() || len(sw.Issues[device.DimConfig]) == 0 {
+			t.Errorf("invalid overlay accepted: %q", body)
+		}
+	}
+}
+
+func TestVPCRequiresAffirmativeStatus(t *testing.T) {
+	t.Parallel()
+	if !observe(t, device.DimVPC, "vpc_ready.txt").State.VPC.ReadyForAccess(10) {
+		t.Fatal("healthy vPC pair was rejected")
+	}
+	if observe(t, device.DimVPC, "vpc.txt").State.VPC.ReadyForAccess(10) {
+		t.Fatal("per-VLAN inconsistency authorized access")
+	}
+	sw := &device.Switch{}
+	nxos.Observe(t.Context(), sw, device.DimVPC, "vPC domain id : 10\nPeer status: peer adjacency not formed ok\nvPC keep-alive status: unknown if peer is alive\nNumber of vPCs configured: 0\n")
+	if v := sw.State.VPC; v == nil || v.PeerOK || v.KeepaliveOK {
+		t.Fatalf("ambiguous peer status: %+v", v)
+	}
 }

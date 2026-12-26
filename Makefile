@@ -11,7 +11,7 @@ fuzz:
 	$(GO) test -run '^$$' -fuzz '^FuzzObserve$$' -fuzztime=10s ./vendors/nxos
 	$(GO) test -run '^$$' -fuzz '^FuzzDecodeIntent$$' -fuzztime=10s .
 	$(GO) test -run '^$$' -fuzz '^FuzzAssignmentInput$$' -fuzztime=10s ./internal/cli
-	$(GO) test -run '^$$' -fuzz '^FuzzSubnet$$' -fuzztime=10s ./numbering
+	$(GO) test -run '^$$' -fuzz '^FuzzSubnet$$' -fuzztime=10s ./internal/numbering
 
 # Runs the closed loops on the private capture corpus named by
 # FABRIC_CORPUS (one directory per switch). Tests print aggregates only.
@@ -36,3 +36,8 @@ synth:
 .PHONY: build
 build:
 	$(GO) build -o bin/fabric ./cmd/fabric
+
+# Exercise the local siblings before their APIs are tagged.
+.PHONY: check-integration
+check-integration:
+	@GO="$(GO)" MAKE="$(MAKE)" sh qa/check-integration.sh

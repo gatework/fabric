@@ -5,7 +5,7 @@ import (
 	"strconv"
 
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/plan"
+	"github.com/gatework/fabric/internal/plan"
 )
 
 func renderInterface(s *script, o plan.InterfaceOp) {

@@ -9,7 +9,7 @@ import (
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/provision"
+	"github.com/gatework/fabric/internal/provision"
 )
 
 func accessSwitch(ports int) *device.Switch {

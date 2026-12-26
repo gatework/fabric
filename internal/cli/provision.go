@@ -13,16 +13,13 @@ import (
 
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/set"
 	"github.com/gatework/netops/store/disk"
 
 	"github.com/gatework/fabric"
-	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/bootstrap"
-	"github.com/gatework/fabric/internal/workflow"
-	"github.com/gatework/fabric/plan"
-	"github.com/gatework/fabric/provision"
-	"github.com/gatework/fabric/vendors/nxos"
+	inventory "github.com/gatework/fabric/internal/fleet"
+	"github.com/gatework/fabric/internal/provision"
+	"github.com/gatework/fabric/internal/review"
 )
 
 // changeFlags are shared by every intent-changing command.
@@ -71,7 +68,7 @@ func (f *changeFlags) readIntent(cmd *cobra.Command) (reviewedIntent, error) {
 			return file, exit(ExitError, "--revision 需要预览回执中的 64 位小写 SHA-256")
 		}
 		if file.revision != f.revision {
-			return file, intentSaveError(cmd, workflow.ErrIntentChanged)
+			return file, intentSaveError(cmd, review.ErrIntentChanged)
 		}
 	}
 	file.model, err = fabric.DecodeIntent(file.original)
@@ -79,7 +76,7 @@ func (f *changeFlags) readIntent(cmd *cobra.Command) (reviewedIntent, error) {
 }
 
 func intentSaveError(cmd *cobra.Command, err error) error {
-	if !errors.Is(err, workflow.ErrIntentChanged) {
+	if !errors.Is(err, review.ErrIntentChanged) {
 		return err
 	}
 	const message = "正式意图已改变，请先核对当前意图及上次保存结果"
@@ -101,15 +98,15 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	if err != nil {
 		return err
 	}
-	preq := workflow.ProvisionRequest{Intent: file.model, Snapshot: snapshotDigest(f.snapshot), Request: req, Now: now, Change: rec}
+	preq := review.ProvisionRequest{Intent: file.model, Snapshot: snapshotDigest(f.snapshot), Request: req, Now: now, Change: rec}
 	if f.snapshot != "" {
-		if preq.Fleet, err = workflow.LoadSnapshot(cmd.Context(), f.snapshot, file.model, workflow.LoadOptions{Set: e.sets[f.snapshot],
-			Dimensions: workflow.AssignmentDimensions(),
+		if preq.Fleet, err = inventory.LoadSnapshot(cmd.Context(), f.snapshot, file.model, inventory.LoadOptions{Set: e.sets[f.snapshot],
+			Dimensions: inventory.AssignmentDimensions(),
 		}); err != nil {
 			return err
 		}
 	}
-	out, err := workflow.ProvisionContext(cmd.Context(), preq)
+	out, err := review.ProvisionContext(cmd.Context(), preq)
 	if err != nil {
 		return err
 	}
@@ -136,7 +133,7 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	if bundle != nil && len(bundle.Items) == 0 {
 		bundle = nil
 	}
-	path, err := workflow.SaveProvision(cmd.Context(), file.path, f.output, file.original, out.Intent, bundle)
+	path, err := review.SaveProvision(cmd.Context(), file.path, f.output, file.original, out.Intent, bundle)
 	if err != nil {
 		return intentSaveError(cmd, err)
 	}
@@ -155,7 +152,7 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	return nil
 }
 
-func (f *changeFlags) writeResult(cmd *cobra.Command, out *workflow.Provisioned, revision, path string, saved bool) error {
+func (f *changeFlags) writeResult(cmd *cobra.Command, out *review.Provisioned, revision, path string, saved bool) error {
 	doc := map[string]any{
 		"changes": out.Result, "dry_run": f.dryRun, "saved": saved, "plan_path": path, "unobserved": out.Unobserved, "revision": revision,
 	}
@@ -169,7 +166,7 @@ func (f *changeFlags) writeResult(cmd *cobra.Command, out *workflow.Provisioned,
 	return writeJSON(cmd, doc)
 }
 
-func printProvisioned(e env, p *workflow.Provisioned) {
+func printProvisioned(e env, p *review.Provisioned) {
 	w := e.stdout
 	_, _ = fmt.Fprintf(w, "区域 %s 的意图变更：\n", p.Result.Region)
 	for _, c := range p.Result.Changes {
@@ -387,14 +384,10 @@ func newSwitchDay0(e env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			r, s, ok := in.Locate(name)
-			if !ok {
-				return exit(ExitError, "意图中没有交换机 %s", name)
+			text, err := review.Day0(in, name)
+			if errors.Is(err, provision.ErrNotFound) || errors.Is(err, provision.ErrUnderlay) || errors.Is(err, review.ErrNoIntent) {
+				return exit(ExitError, "%s", err)
 			}
-			if r.Underlay == nil {
-				return exit(ExitError, "区域 %s 未纳管 underlay，无法生成 day-0 配置", r.Name)
-			}
-			text, err := nxos.Day0(plan.Compile(r, s))
 			if err != nil {
 				return err
 			}
@@ -411,62 +404,7 @@ func newSwitchDay0(e env) *cobra.Command {
 
 func newPort(e env) *cobra.Command {
 	c := &cobra.Command{Use: "port", Short: "接入端口分配、回收与空闲端口查询"}
-	c.AddCommand(newPortAssign(e), newPortRelease(e), newPortFree(e))
-	return c
-}
-
-func newPortAssign(e env) *cobra.Command {
-	var f changeFlags
-	var q provision.AssignPort
-	var vpc, mode, vlans string
-	var members []string
-	var po uint
-	c := &cobra.Command{
-		Use:   "assign",
-		Short: "分配接入端口：单口、单机 LACP 聚合或跨 vPC 聚合（所需网络自动扩展到该交换机）",
-		Example: "  fabric port assign --intent i.yaml --switch LEF01 --port Ethernet1/10 --profile app-access\n" +
-			"  fabric port assign --intent i.yaml --vpc LEF01 --member LEF01:Eth1/10 --member LEF02:Eth1/10 --vlans 100,300 --mode trunk",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := q.Mode.UnmarshalText([]byte(mode)); err != nil {
-				return exit(ExitError, "模式应为 access 或 trunk")
-			}
-			nets, err := set.Parse[uint16](vlans)
-			if err != nil {
-				return exit(ExitError, "VLAN 列表 %q 无效", vlans)
-			}
-			for r := range nets.All() {
-				for v := uint32(r.Min); v <= uint32(r.Max); v++ {
-					q.Networks = append(q.Networks, fabric.VLAN(v))
-				}
-			}
-			if q.Members, err = parseMembers(members); err != nil {
-				return err
-			}
-			q.PortChannel = int(po)
-			switch {
-			case vpc != "":
-				q.Kind, q.Switch = fabric.AttachVPC, vpc
-			case len(q.Members) > 0:
-				q.Kind = fabric.AttachPortChannel
-			default:
-				q.Kind = fabric.AttachPort
-			}
-			return f.run(cmd, e, q)
-		},
-	}
-	f.bind(c)
-	c.Flags().StringVar(&q.Switch, "switch", "", "交换机（单口或单机聚合）")
-	c.Flags().StringVar(&q.Interface, "port", "", "端口（单口）")
-	c.Flags().StringVar(&vpc, "vpc", "", "vPC 对中的任一交换机（跨 vPC 聚合）")
-	c.Flags().StringSliceVar(&members, "member", nil, "聚合成员口：交换机:端口，可重复")
-	c.Flags().UintVar(&po, "port-channel", 0, "port-channel / vPC 号（省略则自动分配）")
-	c.Flags().StringVar(&q.Profile, "profile", "", "端口模板")
-	c.Flags().StringVar(&mode, "mode", "access", "access 或 trunk（未用模板时）")
-	c.Flags().StringVar(&vlans, "vlans", "", "承载的 VLAN，如 100,300-302（未用模板时）")
-	c.Flags().IntVar(&q.MTU, "mtu", 0, "MTU")
-	c.Flags().BoolVar(&q.Edge, "edge", false, "spanning-tree port type edge")
-	c.Flags().StringVar(&q.Description, "description", "", "端口描述")
-	c.Flags().BoolVar(&q.Adopt, "adopt", false, "纳管已接入的端口：允许端口 up 或已学到 MAC（默认拒绝，以免改掉在线服务器的端口）")
+	c.AddCommand(newPortRelease(e), newPortFree(e))
 	return c
 }
 
@@ -491,8 +429,8 @@ func newPortFree(e env) *cobra.Command {
 	var name string
 	c := &cobra.Command{
 		Use:   "free",
-		Short: "列出可分配端口：空闲、已接入未纳管（up 或学到 MAC）、有描述的预留口分组显示",
-		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs}, func(cmd *cobra.Command, _ []string, fleet *workflow.Fleet) error {
+		Short: "列出可分配端口：空闲、已接入未纳管（up 或学到 MAC）、已预留或证据不足的端口分组显示",
+		RunE: ff.query(e, inventory.AssignmentDimensions(), func(cmd *cobra.Command, _ []string, fleet *inventory.Fleet) error {
 			free, err := provision.Free(fleet.Intent, provision.NewObservation(fleet.Switches), name)
 			if err != nil {
 				return err
@@ -518,7 +456,7 @@ func orDashCLI(s string) string {
 }
 
 // printFreePorts groups the ports nothing configures: quiet ones can be
-// assigned, connected ones need --adopt, described ones are probably
+// assigned, connected ones need identity checks, described ones are probably
 // reserved.
 func printFreePorts(w io.Writer, name string, free []provision.FreePort) {
 	var quiet, connected, reserved []string
@@ -530,7 +468,7 @@ func printFreePorts(w io.Writer, name string, free []provision.FreePort) {
 				s += fmt.Sprintf("，%d 个 MAC", p.MACs)
 			}
 			connected = append(connected, s)
-		case p.Status == "" || p.Status == "down" || strings.HasPrefix(p.Status, "notconn") || strings.HasPrefix(p.Status, "sfp"):
+		case p.Available:
 			if p.Described {
 				reserved = append(reserved, p.Interface)
 			} else {
@@ -540,14 +478,14 @@ func printFreePorts(w io.Writer, name string, free []provision.FreePort) {
 			reserved = append(reserved, p.Interface+" "+p.Status)
 		}
 	}
-	_, _ = fmt.Fprintf(w, "%s：可直接分配 %d 个，已接入未纳管 %d 个，有描述的预留口 %d 个\n", name, len(quiet), len(connected), len(reserved))
+	_, _ = fmt.Fprintf(w, "%s：可直接分配 %d 个，已接入未纳管 %d 个，已预留或证据不足的端口 %d 个\n", name, len(quiet), len(connected), len(reserved))
 	if len(quiet) > 0 {
 		_, _ = fmt.Fprintf(w, "  可直接分配：%s\n", strings.Join(quiet, " "))
 	}
 	if len(connected) > 0 {
-		_, _ = fmt.Fprintf(w, "  已接入未纳管（分配需 --adopt，先确认接的是谁：fabric locate）：\n    %s\n", strings.Join(connected, "\n    "))
+		_, _ = fmt.Fprintf(w, "  已接入未纳管（使用 fabric locate 核对身份后指定 --expect-mac 或 --expect-neighbor）：\n    %s\n", strings.Join(connected, "\n    "))
 	}
 	if len(reserved) > 0 {
-		_, _ = fmt.Fprintf(w, "  有描述但未接入（可能是预留口，分配前核对描述）：%s\n", strings.Join(reserved, " "))
+		_, _ = fmt.Fprintf(w, "  预留或证据不足：%s\n", strings.Join(reserved, " "))
 	}
 }

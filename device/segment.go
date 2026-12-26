@@ -37,13 +37,15 @@ func (l Layer) String() string {
 // member and an EVPN instance; a complete L3 segment has a VRF, a VLAN, an
 // associate-vrf NVE member and an SVI in that VRF.
 type Segment struct {
-	VNI    fabric.VNI    `json:"vni"`
-	Layer  Layer         `json:"layer"`
-	VLANs  []fabric.VLAN `json:"vlans,omitempty"`
-	VRF    string        `json:"vrf,omitempty"`
-	Member *NVEMember    `json:"member,omitempty"`
-	EVPN   *EVPNVNI      `json:"evpn,omitempty"`
-	SVI    *Interface    `json:"svi,omitempty"`
+	VNI   fabric.VNI    `json:"vni"`
+	Layer Layer         `json:"layer"`
+	VLANs []fabric.VLAN `json:"vlans,omitempty"`
+	// VRF names the sole routing owner. VRFs records all conflicting owners.
+	VRF    string     `json:"vrf,omitempty"`
+	VRFs   []string   `json:"vrfs,omitempty"`
+	Member *NVEMember `json:"member,omitempty"`
+	EVPN   *EVPNVNI   `json:"evpn,omitempty"`
+	SVI    *Interface `json:"svi,omitempty"`
 }
 
 // VLAN returns the single VLAN mapped to the segment.
@@ -61,6 +63,9 @@ func (s Segment) Gaps() []string {
 	if len(s.VLANs) == 0 {
 		gaps = append(gaps, "vlan")
 	}
+	if len(s.VLANs) > 1 {
+		gaps = append(gaps, "multiple_vlans")
+	}
 	if s.Member == nil {
 		gaps = append(gaps, "nve_member")
 	}
@@ -70,8 +75,16 @@ func (s Segment) Gaps() []string {
 			gaps = append(gaps, "evpn")
 		}
 	case LayerL3:
+		switch {
+		case len(s.VRFs) > 1:
+			gaps = append(gaps, "multiple_vrfs")
+		case s.VRF == "":
+			gaps = append(gaps, "vrf")
+		}
 		if s.SVI == nil {
 			gaps = append(gaps, "svi")
+		} else if !s.SVI.IPForward || s.SVI.VRF != s.VRF {
+			gaps = append(gaps, "svi_vrf")
 		}
 		if s.Member != nil && !s.Member.AssociateVRF {
 			gaps = append(gaps, "associate_vrf")
@@ -102,7 +115,7 @@ func (c *Config) Segments() []Segment {
 	for name, vrf := range c.VRFs {
 		if vrf.VNI != 0 {
 			s := get(vrf.VNI)
-			s.VRF = name
+			s.VRFs = append(s.VRFs, name)
 			s.Layer = LayerL3
 		}
 	}
@@ -121,30 +134,43 @@ func (c *Config) Segments() []Segment {
 	}
 	out := make([]Segment, 0, len(byVNI))
 	for _, s := range byVNI {
-		slices.Sort(s.VLANs)
-		if s.Layer == LayerUnknown && (s.EVPN != nil || s.Member != nil) {
-			s.Layer = LayerL2
-		}
-		if v, ok := s.VLAN(); ok {
-			if svi, ok := c.Interfaces[v.SVI()]; ok {
-				s.SVI = &svi
-			}
-		}
-		if s.Layer == LayerUnknown && len(s.VLANs) > 0 {
-			s.Layer = LayerL2
-		}
+		c.completeSegment(s)
 		out = append(out, *s)
 	}
 	slices.SortFunc(out, func(a, b Segment) int { return cmp.Compare(a.VNI, b.VNI) })
 	return out
 }
 
-// L3VNIs returns the VNIs claimed by VRFs.
+func (c *Config) completeSegment(s *Segment) {
+	slices.Sort(s.VLANs)
+	if len(s.VRFs) == 1 {
+		s.VRF, s.VRFs = s.VRFs[0], nil
+	} else {
+		slices.Sort(s.VRFs)
+	}
+	if s.Layer == LayerUnknown && (s.EVPN != nil || s.Member != nil) {
+		s.Layer = LayerL2
+	}
+	if v, ok := s.VLAN(); ok {
+		if svi, ok := c.Interfaces[v.SVI()]; ok {
+			s.SVI = &svi
+		}
+	}
+	if s.Layer == LayerUnknown && len(s.VLANs) > 0 {
+		s.Layer = LayerL2
+	}
+}
+
+// L3VNIs returns the VNIs claimed by VRFs. Multiple owners have an empty name.
 func (c *Config) L3VNIs() map[fabric.VNI]string {
 	out := map[fabric.VNI]string{}
 	for name, v := range c.VRFs {
 		if v.VNI != 0 {
-			out[v.VNI] = name
+			if _, seen := out[v.VNI]; seen {
+				out[v.VNI] = ""
+			} else {
+				out[v.VNI] = name
+			}
 		}
 	}
 	return out
