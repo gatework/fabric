@@ -53,7 +53,7 @@ func (f *changeOptions) show(cmd *cobra.Command, e env) error {
 			return operator.ReviewChange(cmd.Context(), b.ID, ds, string(perm), reviewBundle(b))
 		}
 		if f.repairIndex {
-			if err := e.indexSavedPlan(cmd, b.ID, f.plans); err != nil {
+			if err := e.indexSavedPlan(cmd, b.ID); err != nil {
 				return err
 			}
 		}
@@ -67,6 +67,7 @@ func (f *changeOptions) show(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
+	defer a.Close()
 	b, err := reviewed(cmd.Context(), f.plans, a.Plan)
 	if err != nil {
 		return err
@@ -117,7 +118,7 @@ func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	dial, err := f.changeDialer(ctx, e, b)
+	dial, devices, err := f.changeDialer(ctx, e, b)
 	if err != nil {
 		return err
 	}
@@ -125,6 +126,7 @@ func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
+	guard.bind(ctx, devices)
 	if actor := operator.ManagedActor(ctx); actor != "" {
 		guard.actor = actor
 	}
@@ -136,6 +138,7 @@ func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
+	defer a.Close()
 	if err := e.indexChange(ctx, b.ID, a.ID, "started"); err != nil {
 		return err
 	}
@@ -156,7 +159,13 @@ func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 		Checkpointed: func(ctx context.Context, r deploy.CheckpointReceipt) error {
 			_, err := st.WriteJSON(ctx, deploy.CheckpointPath(a.ID, r.Mgmt), r)
 			return err
-		}, Gate: f.gate.options(), Authorize: guard.authorize(perm), AuthorizePeer: guard.authorize(authz.PermView), Leases: guard.leases, Holder: guard.holder(a.ID), LeaseTTL: f.leaseTTL})
+		}, Gate: f.gate.options(), Authorize: guard.authorize(perm), Reauthorize: guard.recheck(ctx, e, b, f.authzPath, perm), AuthorizePeer: guard.authorize(authz.PermView), Leases: guard.leases, Holder: guard.holder(a.ID), LeaseTTL: f.leaseTTL})
+	for _, item := range rep.Results {
+		if item.Record != nil && item.Record.Sent() || item.Saved || item.Checkpoint != "" {
+			e.delivery.Sent(a.ID)
+			break
+		}
+	}
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
 	defer cancel()
 	if _, err := st.WriteJSON(persist, deploy.ReportPath(a.ID), rep); err != nil {
@@ -182,6 +191,7 @@ func permissionForPlan(ctx context.Context, plans, ledger string, b *review.Bund
 	if err != nil {
 		return authz.PermRollback, err
 	}
+	defer original.Close()
 	source, err := reviewed(ctx, plans, original.Plan)
 	if err != nil {
 		return authz.PermRollback, err
@@ -195,6 +205,7 @@ func (f *changeOptions) verify(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
+	defer a.Close()
 	b, err := reviewed(ctx, f.plans, a.Plan)
 	if err != nil {
 		return err
@@ -203,7 +214,7 @@ func (f *changeOptions) verify(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	dial, err := f.changeDialer(ctx, e, b)
+	dial, _, err := f.changeDialer(ctx, e, b)
 	if err != nil {
 		return err
 	}
@@ -332,11 +343,12 @@ func (f *changeOptions) planRollback(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
+	defer source.Close()
 	b, err := reviewed(ctx, f.plans, source.Plan)
 	if err != nil {
 		return err
 	}
-	dial, err := f.changeDialer(ctx, e, b)
+	dial, _, err := f.changeDialer(ctx, e, b)
 	if err != nil {
 		return err
 	}

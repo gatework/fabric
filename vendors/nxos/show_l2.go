@@ -1,11 +1,11 @@
 package nxos
 
 import (
-	"net/netip"
 	"regexp"
 	"strings"
 
 	"github.com/gatework/netops/parse"
+	nxparse "github.com/gatework/netparse/nxos"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -197,53 +197,23 @@ func interfaceRow(name string, kind device.InterfaceKind, f []string) (device.In
 	return s, true
 }
 
-var poRow = regexp.MustCompile(`^(\d+)\s+(Po\d+)\(([A-Za-z]+)\)\s+(\S+)\s+(\S+)\s*(.*)$`)
-var poMember = regexp.MustCompile(`^(\S+)\(([A-Za-z]+)\)$`)
-
 func parsePortChannels(st *device.State, text string) *result {
-	r := &result{}
-	st.PortChannels = []device.PortChannel{}
-	legend := true
-	for line := range parse.Lines(text) {
-		t := strings.TrimSpace(line.Text)
-		switch {
-		case t == "" || dashes(t):
-		case strings.HasPrefix(t, "Group") && strings.Contains(t, "Protocol") && strings.Contains(t, "Member") && strings.Contains(t, "Ports"):
-			r.header, legend = true, false
-		case legend || t == "Channel":
-		case poRow.MatchString(t):
-			m := poRow.FindStringSubmatch(t)
-			pc := device.PortChannel{Group: atoi(m[1]), Flags: m[3], Up: strings.Contains(m[3], "U"), Protocol: m[5]}
-			pc.Name, _ = device.CanonicalInterface(m[2])
-			pc.Members = addMembers(nil, m[6], &r.scan, line.Number)
-			st.PortChannels = append(st.PortChannels, pc)
-		case len(st.PortChannels) > 0 && poMember.MatchString(strings.Fields(t)[0]):
-			last := &st.PortChannels[len(st.PortChannels)-1]
-			last.Members = addMembers(last.Members, t, &r.scan, line.Number)
-		default:
-			r.scan.Issue(parse.IssueUnparsed, line.Number)
+	summary := nxparse.DecodePortChannels(parse.Lines(text))
+	r := &result{header: summary.Header}
+	for _, n := range summary.IssueLines {
+		r.scan.Issue(parse.IssueUnparsed, n)
+	}
+	st.PortChannels = make([]device.PortChannel, 0, len(summary.Groups))
+	for _, g := range summary.Groups {
+		pc := device.PortChannel{Group: g.Number, Flags: g.Flags, Up: strings.Contains(g.Flags, "U"), Protocol: g.Protocol, Members: make([]device.PortChannelMember, 0, len(g.Members))}
+		pc.Name, _ = device.CanonicalInterface(g.Name)
+		for _, m := range g.Members {
+			port, _ := device.CanonicalInterface(m.Name)
+			pc.Members = append(pc.Members, device.PortChannelMember{Port: port, Flag: m.Flag, Bundled: m.Flag == "P"})
 		}
+		st.PortChannels = append(st.PortChannels, pc)
 	}
 	return r
-}
-
-func addMembers(ms []device.PortChannelMember, text string, scan *parse.Scanner, line int) []device.PortChannelMember {
-	if ms == nil {
-		ms = []device.PortChannelMember{}
-	}
-	if text == "--" {
-		return ms
-	}
-	for tok := range strings.FieldsSeq(text) {
-		m := poMember.FindStringSubmatch(tok)
-		if m == nil {
-			scan.Issue(parse.IssueUnparsed, line)
-			continue
-		}
-		port, _ := device.CanonicalInterface(m[1])
-		ms = append(ms, device.PortChannelMember{Port: port, Flag: m[2], Bundled: m[2] == "P"})
-	}
-	return ms
 }
 
 func parseMACs(st *device.State, text string) *result {
@@ -304,7 +274,8 @@ func macRow(f []string) (device.MACEntry, bool) {
 		if !ok || !isDigits(strings.TrimPrefix(name, "nve")) {
 			return e, false
 		}
-		if _, err := netip.ParseAddr(remote); err != nil {
+		remote, ok = endpointAddress(remote)
+		if !ok {
 			return e, false
 		}
 		e.RemoteVTEP = remote

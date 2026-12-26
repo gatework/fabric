@@ -330,6 +330,7 @@ func nvePeers(sw *device.Switch, vteps map[string]netip.Addr, known bool) Ratio 
 	up := 0
 	for _, p := range sw.State.NVEPeers {
 		if a, err := netip.ParseAddr(p.Peer); err == nil && p.Up && want[a] {
+			want[a] = false
 			up++
 		}
 	}

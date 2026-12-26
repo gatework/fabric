@@ -94,12 +94,12 @@ func TestPlanIndexesSelectedEnvironment(t *testing.T) {
 	if code := run(t.Context(), args, e); code != ExitOK {
 		t.Fatalf("plan exit %d: %s", code, diag.String())
 	}
-	entries, err := os.ReadDir(plans)
+	entries, err := os.ReadDir(filepath.Join(plans, "v1"))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("issued plans: %v %v", entries, err)
 	}
 	var module string
-	path, err := environment.Path(data, "fixture")
+	path, err := environment.Path(filepath.Join(data, "v1"), "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestPlanIndexesSelectedEnvironment(t *testing.T) {
 	}); err != nil || module != "fabric" {
 		t.Fatalf("owner index: %s %v", module, err)
 	}
-	if _, err := os.Stat(filepath.Join(data, "default.sqlite")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(data, "v1", "default.sqlite")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unexpected default environment: %v", err)
 	}
 }

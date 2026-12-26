@@ -24,6 +24,7 @@ import (
 	ncli "github.com/gatework/netops/cli"
 	nd "github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/operator"
 	"github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/disk"
 	"github.com/gatework/netops/store/environment"
@@ -170,7 +171,21 @@ func lazyCollector(ctx context.Context, e env, ssh bootstrap.SSH) inventory.Coll
 	}
 }
 
+func authorizeCollection(ctx context.Context, targets []nd.Device) error {
+	if allow := operator.DeviceAuthorization(ctx); allow != nil {
+		for _, d := range targets {
+			if !allow("fabric", d.Clone()) {
+				return errors.New("fabric: collection target outside authorized scope")
+			}
+		}
+	}
+	return ctx.Err()
+}
+
 func previewCollection(cmd *cobra.Command, targets []nd.Device) error {
+	if err := authorizeCollection(cmd.Context(), targets); err != nil {
+		return err
+	}
 	if jsonRequested(cmd) {
 		if targets == nil {
 			targets = []nd.Device{}
@@ -186,6 +201,9 @@ func previewCollection(cmd *cobra.Command, targets []nd.Device) error {
 }
 
 func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string, workers int, fetch inventory.Collector) error {
+	if err := authorizeCollection(cmd.Context(), targets); err != nil {
+		return err
+	}
 	started := time.Now().UTC()
 	maxAge, _ := cmd.Flags().GetDuration("max-age")
 	reuse, err := collectionReuse(cmd.Context(), e, targets, output, started, maxAge)

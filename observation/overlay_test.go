@@ -16,6 +16,7 @@ import (
 	"github.com/gatework/fabric/vendors/nxos"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/evidence"
+	wire "github.com/gatework/netparse/observation"
 )
 
 func overlayCapture(t *testing.T, files map[evidence.Dimension]string) capture.Capture {
@@ -129,6 +130,23 @@ func TestOverlayRequiresConsistentVPCMembership(t *testing.T) {
 		got, err := observation.ProjectOverlay(t.Context(), c)
 		if err != nil || got.VTEP == nil || !got.VTEP.PeerOK || len(got.VTEP.Members) != tc.want {
 			t.Errorf("%+v: VTEP %+v, error %v", tc, got.VTEP, err)
+		}
+	}
+}
+
+func TestInvalidNVEClaimsDoNotBecomeOverlayFacts(t *testing.T) {
+	t.Parallel()
+	c := overlayCapture(t, map[evidence.Dimension]string{device.DimNVEPeers: ""})
+	for _, rows := range []string{"nve1 192.0.2.20 UNKNOWN", "nve1 192.0.2.20 Up\nnve1 192.0.2.20 Down"} {
+		c.Outputs[0].Raw = "Interface Peer-IP State\n" + rows
+		p, err := observation.Project(t.Context(), c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(p.Snapshot.Peers) != 0 || !slices.ContainsFunc(p.Snapshot.Evidence, func(e wire.Evidence) bool {
+			return e.Dimension == device.DimNVEPeers && e.Status == evidence.StatusPartial
+		}) {
+			t.Fatal("unconfirmed peer became overlay evidence")
 		}
 	}
 }

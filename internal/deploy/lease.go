@@ -107,7 +107,7 @@ func recordLeaseLoss(ctx context.Context, req Request, results []SwitchResult) e
 		r.Outcome = OutcomeUncertain
 		rec := r.Record
 		if rec.Status != apply.StatusUncertain {
-			rec.Status, rec.Failure, rec.Stage = apply.StatusUncertain, failure.CodeUnconfirmed, stageLease
+			rec.Status, rec.Failure, rec.Stage = apply.StatusUncertain, failure.CodeUnconfirmed, apply.StageLease
 		}
 		it := req.itemsByName[r.Switch]
 		rec.Unconfirmed = false
@@ -147,21 +147,8 @@ func leaseWave(ctx context.Context, req Request, w rollout.Wave) (lease.Set, []S
 		}
 		out = append(out, r)
 	}
-	if onlyConflict(err) {
+	if errors.Is(err, lease.ErrHeld) && !errors.Is(err, lease.ErrCleanup) {
 		return lease.Set{}, out, nil
 	}
 	return lease.Set{}, out, failure.Wrap(failure.CodeStorage, "acquire leases", err)
-}
-
-// A failed partial acquisition joins any cleanup failure to the conflict.
-// A conflict alone is expected contention. A cleanup failure stops the wave.
-func onlyConflict(err error) bool {
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		parts := joined.Unwrap()
-		return len(parts) == 1 && onlyConflict(parts[0])
-	}
-	if next := errors.Unwrap(err); next != nil {
-		return onlyConflict(next)
-	}
-	return errors.Is(err, lease.ErrHeld)
 }

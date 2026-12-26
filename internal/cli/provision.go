@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	nboot "github.com/gatework/netops/bootstrap"
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store/disk"
@@ -44,6 +45,13 @@ func (f *changeFlags) bindInputs(c *cobra.Command) {
 	c.Flags().StringVarP(&f.output, "output", "o", "plans", "计划根目录")
 	_ = c.MarkFlagRequired("intent")
 	f.record.bind(c)
+}
+
+func (f *changeFlags) planRoot(cmd *cobra.Command) string {
+	if cmd.Flags().Changed("output") {
+		return nboot.VersionedDir(f.output)
+	}
+	return f.output
 }
 
 type reviewedIntent struct {
@@ -133,12 +141,12 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	if bundle != nil && len(bundle.Items) == 0 {
 		bundle = nil
 	}
-	path, err := review.SaveProvision(cmd.Context(), file.path, f.output, file.original, out.Intent, bundle)
+	path, err := review.SaveProvision(cmd.Context(), file.path, f.planRoot(cmd), file.original, out.Intent, bundle)
 	if err != nil {
 		return intentSaveError(cmd, err)
 	}
 	if path != "" {
-		if err := e.indexSavedPlan(cmd, bundle.ID, f.output); err != nil {
+		if err := e.indexSavedPlan(cmd, bundle.ID); err != nil {
 			return err
 		}
 	}

@@ -134,6 +134,9 @@ type Request struct {
 	// Authorize, when set, must allow every switch of the bundle before
 	// any device is contacted; one refusal refuses the bundle.
 	Authorize func(ndevice.Device) error
+	// Reauthorize runs on the reviewed item before each write, after the
+	// durable intent. It must be safe for concurrent wave members.
+	Reauthorize func(ndevice.Device) error
 	// ApproveRestore confirms the full recovery bundle digest for the
 	// authenticated holder, who must be independent of its requester.
 	ApproveRestore func(evidence.Digest, ndevice.Device) error
@@ -303,7 +306,26 @@ func deploySwitch(ctx context.Context, req Request, it *review.Item) (res Switch
 		res.Outcome, res.Detail = OutcomeFailed, string(failure.CodeStorage)
 		return res
 	}
-	a, err := beginAttempt(ctx, req, it)
+	var plan apply.Plan[*device.Config] = it.Plan
+	if restore, ok := it.Plan.Change().(nxos.CheckpointRestore); ok {
+		plan = approvedRestore{Plan: it.Plan, name: restore.Name}
+	}
+	a, err := apply.Begin(ctx, apply.Request[*device.Config]{
+		Plan: plan, Mode: apply.ModeExecute,
+		Reauthorize: func(d ndevice.Device) error {
+			if !samePlanTarget(it, d) {
+				return review.ErrTampered
+			}
+			if err := req.checkWindow(); err != nil {
+				return err
+			}
+			if req.Reauthorize != nil {
+				return req.Reauthorize(ItemDevice(it))
+			}
+			return nil
+		},
+		Journal: req.Journal.Execution(it.Plan.Meta().ID, it.Plan.Target().ID), Now: req.Now,
+	})
 	if err != nil {
 		res.Outcome, res.Detail = OutcomeFailed, code(err)
 		return res
@@ -312,8 +334,8 @@ func deploySwitch(ctx context.Context, req Request, it *review.Item) (res Switch
 	err = state.deploy(ctx, req, it, &res)
 	rec, finalErr := a.Finalize(ctx, state.stage, err, state.closeErr)
 	res.Record = &rec
-	// A native save may succeed even when its first receipt write fails.
-	// The final durable record is authoritative. A storage error still stops the wave.
+	// Save may succeed before a journal ACK fails. Only the durable final
+	// record establishes that it completed, without retrying the device save.
 	res.Saved = !rec.Unconfirmed && saved(rec)
 	if finalErr != nil {
 		if res.Outcome == "" || res.Outcome == OutcomeVerified {
@@ -328,7 +350,7 @@ func deploySwitch(ctx context.Context, req Request, it *review.Item) (res Switch
 }
 
 type memberAttempt struct {
-	attempt  *deviceAttempt
+	attempt  *apply.Attempt[*device.Config]
 	stage    apply.Stage
 	closeErr error
 }
@@ -359,7 +381,7 @@ func (m *memberAttempt) deploy(ctx context.Context, req Request, it *review.Item
 		res.Outcome = preconditionOutcome(err)
 		return err
 	}
-	m.stage = stageHealth
+	m.stage = apply.StageHealth
 	before, err := health(ctx, sw, cfg, it, req.Bundle)
 	if err != nil {
 		return err
@@ -397,7 +419,7 @@ func (s observedConfig) Read(context.Context) (*device.Config, error) { return s
 func (observedConfig) Write(context.Context, change.Command) error    { return apply.ErrProtocol }
 
 func (m *memberAttempt) execute(ctx context.Context, req Request, it *review.Item, sw Switch, res *SwitchResult) error {
-	m.stage = stageOpen
+	m.stage = apply.StageOpen
 	opErr, closeErr := sw.Apply(ctx, func(ctx context.Context, s apply.Session[*device.Config]) error {
 		if err := req.checkWindow(); err != nil {
 			return err
@@ -412,7 +434,7 @@ func (m *memberAttempt) execute(ctx context.Context, req Request, it *review.Ite
 		}
 		return opErr
 	}
-	rec := m.attempt.record
+	rec := m.attempt.Record()
 	if rec.Status == apply.StatusSatisfied {
 		// The checkpoint matched the baseline. A later satisfied state
 		// means another writer intervened before our first command.
@@ -423,7 +445,7 @@ func (m *memberAttempt) execute(ctx context.Context, req Request, it *review.Ite
 		return apply.ErrProtocol
 	}
 	res.observed = rec.Observed
-	m.stage = stageHealth
+	m.stage = apply.StageHealth
 	cfg, err := sw.Read(ctx)
 	if err != nil {
 		return err
@@ -440,19 +462,20 @@ func (m *memberAttempt) execute(ctx context.Context, req Request, it *review.Ite
 		return err
 	}
 	if req.Bundle.Save {
-		m.stage = stageSave
+		m.stage = apply.StageSave
 		if err := m.attempt.Save(ctx, func(ctx context.Context) error {
 			return sw.Save(ctx, rec.Observed)
 		}); err != nil {
 			res.Outcome = OutcomeSaveFailed
 			return err
 		}
+		res.Saved = true
 	}
 	return nil
 }
 
 func (m *memberAttempt) checkHealth(ctx context.Context, req Request, it *review.Item, res *SwitchResult, after rollout.Health) error {
-	m.stage = stageHealth
+	m.stage = apply.StageHealth
 	res.After, res.Lost = &after, healthLoss(it, *res.Before, after)
 	if req.Bundle.RestoreHealth != nil {
 		res.Lost = append(res.Lost, rollout.Gate(*req.Bundle.RestoreHealth, after)...)
@@ -480,7 +503,7 @@ func (m *memberAttempt) prepare(ctx context.Context, req Request, it *review.Ite
 	}
 	name := CheckpointName(cmp.Or(req.Attempt, req.Bundle.ID), req.Now())
 	var cfg *device.Config
-	m.stage = stageCheckpoint
+	m.stage = apply.StageCheckpoint
 	if err := m.attempt.Checkpoint(ctx, name, func(ctx context.Context) error {
 		var err error
 		cfg, err = sw.CheckpointFor(ctx, name, it.Plan.Baseline(), it.Plan.Commands(), req.Bundle.Save)
@@ -523,6 +546,16 @@ func preconditionOutcome(err error) Outcome {
 	}
 	return OutcomeFailed
 }
+
+// approvedRestore sends the frozen checkpoint name through the driver's
+// native rollback dialogue. The reviewed digest remains the bundle's plan.
+type approvedRestore struct {
+	apply.Plan[*device.Config]
+	name string
+}
+
+func (approvedRestore) Commands() []change.Command  { return nil }
+func (r approvedRestore) RestoreCheckpoint() string { return r.name }
 
 // code is the stable failure code of err for reports.
 func code(err error) string { return string(failure.Primary(err)) }

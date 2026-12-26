@@ -129,6 +129,9 @@ func TestValueParsers(t *testing.T) {
 	if a, err := fabric.ParseASN("1.10"); err != nil || a != 65546 {
 		t.Errorf("asdot = %v %v", a, err)
 	}
+	if _, err := fabric.ParseMAC("0000.2222-3333"); err == nil {
+		t.Fatal("accepted mixed MAC separators")
+	}
 	if m, err := fabric.ParseMAC("00:00:22:22:33:33"); err != nil || m != "0000.2222.3333" {
 		t.Errorf("mac = %v %v", m, err)
 	}

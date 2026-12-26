@@ -15,6 +15,7 @@ import (
 
 	domain "github.com/gatework/fabric/internal/cli"
 	"github.com/gatework/netops/bootstrap"
+	op "github.com/gatework/netops/operator"
 	"github.com/gatework/netops/store/artifact"
 )
 
@@ -99,16 +100,8 @@ func (c *invocation) run(args []string, out, errOut io.Writer) int {
 	if c.task.path == "change" && c.task.action == "show" && c.input["format"] == "markdown" {
 		args = slices.DeleteFunc(args, func(flag string) bool { return flag == "--json" })
 	}
-	pos := slices.Index(args, "--")
-	if pos < 0 {
-		pos = len(args)
-	}
 	flags := append([]string{"--environment=" + c.environment}, c.extra...)
-	args = slices.Insert(args, pos, flags...)
-	if len(c.operands) > 0 {
-		args = append(args, "--")
-		args = append(args, c.operands...)
-	}
+	args = op.NativeArguments(args, flags, c.operands)
 	return domain.RunOperatorEnvironment(c.ctx, c.environment, args, out, errOut)
 }
 

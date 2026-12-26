@@ -7,7 +7,11 @@ import (
 	"io/fs"
 	"net/netip"
 	"path/filepath"
+	"sync"
 	"time"
+
+	"github.com/gatework/net-connector/driver"
+	"github.com/gatework/net-connector/vendors/cisco"
 
 	fd "github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/vendors/nxos"
@@ -50,7 +54,10 @@ func collectionReuse(ctx context.Context, e env, targets []device.Device, output
 			continue
 		}
 		delete(wanted, m.Receipt.DeviceKey())
-		if m.Receipt.Stored && m.Receipt.Failure == "" && m.Capture.DeviceKey == m.Receipt.DeviceKey() && completeWithin(ctx, m.Capture, now, maxAge) {
+		if !m.Receipt.Stored || m.Receipt.Failure != "" || m.Receipt.StorageFailure != "" || m.Receipt.CloseFailure != "" || m.Capture.DeviceKey != m.Receipt.DeviceKey() {
+			continue
+		}
+		if _, err := environment.MatchCommands(m.Receipt, m.Capture); err == nil && completeWithin(ctx, m.Capture, now, maxAge) {
 			result[d.Mgmt] = m.Capture
 		}
 	}
@@ -105,12 +112,14 @@ func legacyCollectionReuse(ctx context.Context, output, name string, wanted map[
 			continue
 		}
 		c, err := snapshot.ReadLegacyDir(ctx, filepath.Join(dir, d.Mgmt.String()), nil)
-		if err == nil && (c.DeviceKey == "" || c.DeviceKey == row.DeviceKey()) && completeWithin(ctx, c, now, maxAge) {
+		if err == nil && c.DeviceKey == row.DeviceKey() && completeWithin(ctx, c, now, maxAge) {
 			result[d.Mgmt] = c
 		}
 	}
 	return result, ctx.Err()
 }
+
+var configPlan = sync.OnceValues(func() (driver.ConfigPlan, error) { return driver.ReadConfigPlan(cisco.NewNXOS()) })
 
 func completeWithin(ctx context.Context, c capture.Capture, now time.Time, maxAge time.Duration) bool {
 	if c.Empty() {
@@ -121,7 +130,21 @@ func completeWithin(ctx context.Context, c capture.Capture, now time.Time, maxAg
 			return false
 		}
 	}
-	sw := nxos.Assemble(ctx, fd.Identity{Mgmt: c.Host}, nxos.Outputs(ctx, c))
+	recorded, ok := c.Answer(nxos.RunningConfig)
+	if !ok {
+		return false
+	}
+	plan, err := configPlan()
+	if err != nil {
+		return false
+	}
+	text, err := plan.VerifyOutput(ctx, recorded)
+	if err != nil || text == "" {
+		return false
+	}
+	answers := nxos.Outputs(ctx, c)
+	answers[nxos.RunningConfig] = text
+	sw := nxos.Assemble(ctx, fd.Identity{Mgmt: c.Host}, answers)
 	for _, p := range nxos.Probes() {
 		if !sw.Has(p.Dimension) {
 			return false

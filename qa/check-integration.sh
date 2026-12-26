@@ -11,10 +11,10 @@ export GOWORK="$tmp/go.work"
 unset FABRIC_CORPUS FABRIC_SYNTH_OUT
 # archcheck expects "go list -m" to identify just the module being audited.
 "$go" work init "$root"
-for module in expect net-connector netops; do
+for module in expect net-connector netops netparse; do
     "$go" work edit "-replace=github.com/gatework/$module=$root/../$module"
 done
 "$go" list -m -f '{{.Path}} {{.Dir}}' github.com/gatework/fabric \
-    github.com/gatework/netops github.com/gatework/net-connector github.com/gatework/expect
+    github.com/gatework/netops github.com/gatework/net-connector github.com/gatework/expect github.com/gatework/netparse
 # Tidy always checks the standalone graph and belongs to make check.
 "${MAKE:-make}" --no-print-directory GOWORK="$GOWORK" standard fmt vet lint arch test vuln fuzz

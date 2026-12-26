@@ -12,6 +12,7 @@ import (
 	domain "github.com/gatework/fabric/internal/cli"
 	"github.com/gatework/netops/evidence"
 	op "github.com/gatework/netops/operator"
+	"github.com/gatework/netops/operator/replay"
 	"github.com/gatework/netops/store/artifact"
 )
 
@@ -102,6 +103,8 @@ func catalog(s scope) []op.Operation {
 			configure(&ops[i], s, t)
 		}
 	}
+	ops = append(ops, replay.Operations(ops, "fabric", s.environment, s.bound)...)
+	ops = append(ops, modelOperation(s))
 	if s.bound {
 		return managedAccess(ops)
 	}

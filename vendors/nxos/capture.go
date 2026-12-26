@@ -52,12 +52,14 @@ func Clean(raw, command, prompt string) string {
 	}
 }
 
-// Outputs returns the text of every successful output of c, by command.
+// Outputs returns each command’s last answer only if that attempt succeeded.
 func Outputs(ctx context.Context, c capture.Capture) map[string]string {
 	out := make(map[string]string, len(c.Outputs))
 	for _, o := range c.Outputs {
 		if o.OK() {
 			out[o.Command] = Text(ctx, o)
+		} else {
+			delete(out, o.Command)
 		}
 	}
 	return out

@@ -123,8 +123,8 @@ func (c *Client) Read(ctx context.Context) (*device.Config, error) {
 	return cfg, err
 }
 
-// Apply lends one session to netops the deployment runner. It returns the operation
-// error and the close error separately, for the deployment runner.Finalize.
+// Apply lends one session to netops apply.Attempt. It returns the operation
+// error and the close error separately, for apply.Attempt.Finalize.
 func (c *Client) Apply(ctx context.Context, run func(context.Context, apply.Session[*device.Config]) error) (opErr, closeErr error) {
 	return c.d.Open(ctx, c.dev, func(ctx context.Context, s *connector.Session) error {
 		return run(ctx, session{s})
@@ -141,6 +141,7 @@ func (c *Client) with(ctx context.Context, fn func(context.Context, *connector.S
 type session struct{ s *connector.Session }
 
 var _ apply.Session[*device.Config] = session{}
+var _ apply.WritePreparer = session{}
 
 func (a session) Read(ctx context.Context) (*device.Config, error) { return readConfig(ctx, a.s) }
 

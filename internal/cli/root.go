@@ -42,6 +42,7 @@ func exit(code int, format string, args ...any) error {
 
 // env abstracts process state for tests.
 type env struct {
+	delivery        *ncli.Delivery
 	operatorNetwork string
 	environmentName string
 	collectionID    string
@@ -65,9 +66,10 @@ func Run(ctx context.Context, args []string) int {
 }
 
 func run(ctx context.Context, args []string, e env) (exitCode int) {
-	out := ncli.CheckedWriter(e.stdout)
-	output := term.NewCommandOutput(out)
-	defer output.Finish(&exitCode)
+	delivery := ncli.NewDelivery(e.stdout, e.stderr)
+	output := delivery.Output
+	defer delivery.Finish(&exitCode)
+	e.delivery = delivery
 	e.stdout = output
 	var path, envFile string
 	var disabled bool
@@ -119,7 +121,7 @@ func run(ctx context.Context, args []string, e env) (exitCode int) {
 	root.SetErr(e.stderr)
 	cmd, err := ncli.Execute(ctx, root)
 	ncli.ConfigureFailure(output, cmd, args, err)
-	if writeErr := out.Err(); writeErr != nil {
+	if writeErr := delivery.Err(); writeErr != nil {
 		fmt.Fprintln(e.stderr, output.Diagnostic(ncli.ExitCode(writeErr), writeErr.Error()))
 		return ncli.ExitCode(writeErr)
 	}

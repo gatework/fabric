@@ -132,7 +132,7 @@ func (f *assignFlags) runAssign(cmd *cobra.Command, e env) error {
 	}
 	path := ""
 	if f.save {
-		path, err = review.SaveAssignment(ctx, file.path, f.output, file.original, out)
+		path, err = review.SaveAssignment(ctx, file.path, f.planRoot(cmd), file.original, out)
 		if err != nil {
 			return intentSaveError(cmd, fmt.Errorf("保存分配：%w", err))
 		}
@@ -142,7 +142,7 @@ func (f *assignFlags) runAssign(cmd *cobra.Command, e env) error {
 		result.Commands[it.Member.Name] = it.Review
 	}
 	if path != "" {
-		if err := e.indexSavedPlan(cmd, out.Bundle.ID, f.output); err != nil {
+		if err := e.indexSavedPlan(cmd, out.Bundle.ID); err != nil {
 			return err
 		}
 		result.PlanID = out.Bundle.ID

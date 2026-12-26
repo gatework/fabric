@@ -1,0 +1,168 @@
+package operator
+
+import (
+	"encoding/json"
+	"net/netip"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gatework/fabric/vendors/nxos"
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	op "github.com/gatework/netops/operator"
+	"github.com/gatework/netops/operator/replay"
+	"github.com/gatework/netops/operator/replay/replaytest"
+	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/store/environment"
+)
+
+const vniBody = `Interface VNI Multicast-group State Mode Type [BD/VRF] Flags
+nve1 10100 UnicastBGP Up CP L2 [100] SA
+nve1 50000 n/a Down CP L3 [PRIVATE_VALUE]
+`
+
+func TestModelTables(t *testing.T) {
+	for _, tc := range []struct {
+		table     string
+		dim       evidence.Dimension
+		raw, want string
+	}{
+		{"nve_vnis", "nve_vnis", vniBody, `"vlan":100`},
+		{"nve_peers", "nve_peers", "Interface Peer-IP State\nnve1 192.0.2.20 Down\n", `"up":false`},
+		{"bgp", "bgp_evpn", "Neighbor V AS MsgRcvd MsgSent TblVer InQ OutQ Up/Down State/PfxRcd\n192.0.2.20 4 65101 2 3 1 0 0 43w0d 0\n", `"prefixes":0`},
+		{"port_channels", "port_channels", "Group Port- Type Protocol Member Ports\n101 Po101(SU) Eth LACP Eth1/1(P) Eth1/2(D)\n", `"bundled":1`},
+		{"mac", "macs", "VLAN MAC Address Type age Secure NTFY Ports\nC 100 5254.00aa.0001 dynamic NA F F nve1(192.0.2.20)\n", `"remote_vtep":"192.0.2.20"`},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			req := modelRequest(t, tc.table, tc.dim, tc.raw)
+			page, err := decodeModel(t.Context(), req)
+			if err != nil || len(page.Gaps) != 0 || len(page.Rows) == 0 {
+				t.Fatalf("page=%+v err=%v", page, err)
+			}
+			assertPublicRows(t, req, page, tc.want)
+			replaytest.ModelTable(t, req, Operations(), OperationsForEnvironment(req.Ref.Environment, t.TempDir()), page, "PRIVATE_VALUE")
+		})
+	}
+}
+
+func defaultRequest(t *testing.T) replay.Request {
+	t.Helper()
+	return modelRequest(t, "nve_vnis", "nve_vnis", vniBody)
+}
+
+func TestModelInvalidPeers(t *testing.T) {
+	t.Parallel()
+	req := modelRequest(t, "nve_peers", "nve_peers", "Interface Peer-IP State\nnve1 192.0.2.1 UNKNOWN\nnve1 fe80::1%PRIVATE_VALUE Up\n")
+	page, err := decodeModel(t.Context(), req)
+	if err != nil || page.Total != 0 || len(page.Gaps) == 0 {
+		t.Fatalf("untrusted peers: %+v %v", page, err)
+	}
+}
+
+func modelRequest(t *testing.T, table string, dim evidence.Dimension, body string) replay.Request {
+	t.Helper()
+	cmd, err := (nxos.Profile{}).Command(dim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := device.Device{ID: "leaf1", Mgmt: netip.MustParseAddr("192.0.2.10"), Platform: "cisco_nxos", Name: "PRIVATE_VALUE"}
+	at := time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC)
+	c := capture.Capture{Host: d.Mgmt, Prompt: "PRIVATE_VALUE#", Outputs: []capture.Output{
+		{Command: nxos.RunningConfig, Raw: "PRIVATE_VALUE", RecordedAt: at},
+		{Command: cmd, Raw: body, RecordedAt: at},
+	}}
+	plan := ops.CommandSet{"config": {nxos.RunningConfig}, dim: {cmd}}
+	rc := ops.Receipt(d, plan, []evidence.Dimension{"config", dim}, c, cache.SourceCollected, nil)
+	rc.Stored = true
+	m, err := environment.AttestedMember(rc, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return replay.Request{Ref: environment.CollectionRef{Environment: "lab", Module: "fabric", ID: "fabric-audit-run"}, DeviceKey: rc.DeviceKey(), Member: m, Table: table, Limit: 25}
+}
+
+func assertPublicRows(t *testing.T, req replay.Request, page replay.Page[modelRow], want string) {
+	t.Helper()
+	if !slices.Equal(page.Evidence, []string{environment.ObservationID(req.Ref.ID, req.DeviceKey, 1)}) {
+		t.Fatalf("wrong command evidence: %q", page.Evidence)
+	}
+	body, err := json.Marshal(page.Rows)
+	if err != nil || !strings.Contains(string(body), want) || strings.Contains(string(body), "PRIVATE_VALUE") {
+		t.Fatalf("unexpected projection %s: %v", body, err)
+	}
+}
+
+func TestModelEvidenceFailures(t *testing.T) {
+	t.Parallel()
+	replaytest.EvidenceFailures(t, defaultRequest(t), "nve_vnis", decodeModel)
+}
+
+func TestModelPartialAndEmptyPage(t *testing.T) {
+	t.Parallel()
+	req := defaultRequest(t)
+	req.Member.Receipt.Dimensions[1].Status = evidence.StatusPartial
+	req.Limit = 1
+	for _, offset := range []int{0, 1, 2, 2147483647} {
+		req.Offset = offset
+		page, err := decodeModel(t.Context(), req)
+		if err != nil || !slices.Contains(page.Gaps, "table_partial") || page.Total != 2 || len(page.Rows) != min(1, max(0, 2-offset)) {
+			t.Fatalf("offset %d: %+v %v", offset, page, err)
+		}
+	}
+}
+
+func TestModelPinnedRegistryCall(t *testing.T) {
+	req := defaultRequest(t)
+	replaytest.Publish(t, req)
+	registry := func(items []op.Operation) *op.Registry {
+		t.Helper()
+		r, err := op.NewRegistry(items)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	r := registry(OperationsForEnvironment(req.Ref.Environment, t.TempDir()))
+	replaytest.Access(t, r, req.Ref.Module, "read")
+	replaytest.Isolation(t, r, req)
+	input := replaytest.Discover(t, r, req, "PRIVATE_VALUE")
+	input["offset"], input["limit"] = 1, 1
+	check := func(r *op.Registry) {
+		t.Helper()
+		doc, err := r.Call(t.Context(), "fabric.model", input, nil)
+		body, encodeErr := json.Marshal(doc)
+		if err != nil || encodeErr != nil || doc["status"] != "ok" || !strings.Contains(string(body), `"up":false`) || !strings.Contains(string(body), `"total":2`) || strings.Contains(string(body), "PRIVATE_VALUE") {
+			t.Fatalf("invalid model response: %v %v", err, encodeErr)
+		}
+	}
+	check(r)
+	other := registry(OperationsForEnvironment("other", t.TempDir()))
+	if doc, err := other.Call(t.Context(), "fabric.model", input, nil); err != nil || doc["status"] != "partial" {
+		t.Fatalf("foreign environment: %v", err)
+	}
+	input["environment"] = req.Ref.Environment
+	check(registry(Operations()))
+}
+
+func TestReviewedCatalog(t *testing.T) {
+	t.Parallel()
+	replaytest.Catalog(t, Operations(), OperationsForEnvironment("lab", t.TempDir()), 51)
+}
+
+func TestModelConditionalReceipt(t *testing.T) {
+	t.Parallel()
+	req := defaultRequest(t)
+	group := req.Member.Receipt.Dimensions[1]
+	group.Dimension = "commands"
+	group.Commands = append(slices.Clone(req.Member.Receipt.Dimensions[0].Commands), group.Commands...)
+	req.Member.Receipt.Dimensions = []cache.DimensionReceipt{group}
+	page, err := decodeModel(t.Context(), req)
+	if err != nil || page.Total != 2 || len(page.Gaps) != 0 {
+		t.Fatalf("conditional receipt: %+v %v", page, err)
+	}
+	assertPublicRows(t, req, page, `"layer":"L3"`)
+}

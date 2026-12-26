@@ -3,6 +3,7 @@ package nxos
 import (
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -12,9 +13,26 @@ import (
 	"github.com/gatework/fabric/device"
 )
 
+var nveInterface = regexp.MustCompile("^nve[0-9]{1,8}$")
+
+func validNVEState(state string) bool { return state == "Up" || state == "Down" }
+
+func endpointAddress(text string) (string, bool) {
+	addr, err := netip.ParseAddr(text)
+	if err != nil || addr.Zone() != "" {
+		return "", false
+	}
+	addr = addr.Unmap()
+	if addr.IsUnspecified() || addr.IsMulticast() {
+		return "", false
+	}
+	return addr.String(), true
+}
+
 func parseNVEPeers(st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
 	st.NVEPeers = []device.NVEPeer{}
+	counts := map[string]int{}
 	for line := range parse.Lines(text) {
 		t := strings.TrimSpace(line.Text)
 		f := strings.Fields(t)
@@ -23,7 +41,17 @@ func parseNVEPeers(st *device.State, text string) *result {
 		case strings.HasPrefix(t, "Interface") && strings.Contains(t, "Peer-IP"):
 			r.header = true
 		case r.header && len(f) >= 3 && strings.HasPrefix(f[0], "nve"):
-			p := device.NVEPeer{Interface: f[0], Peer: f[1], State: f[2], Up: f[2] == "Up"}
+			peer, ok := endpointAddress(f[1])
+			if !ok {
+				r.scan.Issue(parse.IssueUnparsed, line.Number)
+				continue
+			}
+			counts[peer]++
+			if counts[peer] > 1 || !nveInterface.MatchString(f[0]) || !validNVEState(f[2]) {
+				r.scan.Issue(parse.IssueUnparsed, line.Number)
+				continue
+			}
+			p := device.NVEPeer{Interface: f[0], Peer: peer, State: f[2], Up: f[2] == "Up"}
 			if len(f) > 3 {
 				p.LearnType = f[3]
 			}
@@ -38,6 +66,8 @@ func parseNVEPeers(st *device.State, text string) *result {
 			r.scan.Issue(parse.IssueUnparsed, line.Number)
 		}
 	}
+	// Competing claims cannot establish either an up or a down peer.
+	st.NVEPeers = slices.DeleteFunc(st.NVEPeers, func(p device.NVEPeer) bool { return counts[p.Peer] > 1 })
 	// Spines with NVE enabled but no peers print only the header.
 	return r
 }
@@ -47,6 +77,7 @@ var nveVNIRow = regexp.MustCompile(`^(nve\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+
 func parseNVEVNIs(st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
 	st.NVEVNIs = []device.NVEVNI{}
+	counts := map[fabric.VNI]int{}
 	legend := true
 	for line := range parse.Lines(text) {
 		t := strings.TrimSpace(line.Text)
@@ -67,6 +98,17 @@ func parseNVEVNIs(st *device.State, text string) *result {
 				r.scan.Issue(parse.IssueUnparsed, line.Number)
 				continue
 			}
+			counts[vni]++
+			if counts[vni] > 1 || !nveInterface.MatchString(m[1]) || !validNVEState(m[4]) || strings.TrimSpace(m[7]) == "" {
+				r.scan.Issue(parse.IssueUnparsed, line.Number)
+				continue
+			}
+			if m[6] == "L2" {
+				if _, err := fabric.ParseVLAN(m[7]); err != nil {
+					r.scan.Issue(parse.IssueUnparsed, line.Number)
+					continue
+				}
+			}
 			st.NVEVNIs = append(st.NVEVNIs, device.NVEVNI{
 				Interface: m[1], VNI: vni, McastGroup: m[3], State: m[4], Up: m[4] == "Up",
 				Mode: m[5], Layer: m[6], Domain: m[7], Flags: m[8],
@@ -75,6 +117,7 @@ func parseNVEVNIs(st *device.State, text string) *result {
 			r.scan.Issue(parse.IssueUnparsed, line.Number)
 		}
 	}
+	st.NVEVNIs = slices.DeleteFunc(st.NVEVNIs, func(v device.NVEVNI) bool { return counts[v.VNI] > 1 })
 	return r
 }
 

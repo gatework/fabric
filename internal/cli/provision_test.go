@@ -169,7 +169,7 @@ func TestSavedPlanIndexRecovery(t *testing.T) {
 	e.home = t.TempDir()
 	e.environ = map[string]string{"GATEWORK_DATA_HOME": data, "GATEWORK_ENVIRONMENT": "fixture"}
 	args := []string{"network", "add", "--intent", intentCopy(t), "<capture>", snapshotDir(t), "-o", plans, "--region", "dc1", "--name", "db", "--tenant", "PROD", "--gateway", "10.10.60.1/24", "--json"}
-	path, err := environment.Path(data, "fixture")
+	path, err := environment.Path(filepath.Join(data, "v1"), "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}

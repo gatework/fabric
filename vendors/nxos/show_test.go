@@ -4,7 +4,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/vendors/nxos"
@@ -114,6 +116,15 @@ func TestPortChannelEmptySummaryRequiresHeader(t *testing.T) {
 	nxos.Observe(t.Context(), sw, device.DimPortChannels, header+"10 Po10(SU) Eth LACP Eth1/1(P) Eth1/2(?)\n")
 	if sw.Has(device.DimPortChannels) {
 		t.Fatal("accepted unknown member in port-channel summary")
+	}
+	for _, tc := range []struct {
+		tail     string
+		complete bool
+	}{{" --", true}, {"", false}, {" Eth1/9(P) garbage", false}, {" Eth1/9(P) Ethernet1/9(P)", false}, {"\n  Eth1/9(P)", true}} {
+		nxos.Observe(t.Context(), sw, device.DimPortChannels, header+"10 Po10(SU) Eth LACP"+tc.tail+"\n")
+		if sw.Has(device.DimPortChannels) != tc.complete {
+			t.Errorf("tail %q: %v", tc.tail, sw.Coverage.Status(device.DimPortChannels))
+		}
 	}
 }
 
@@ -283,5 +294,60 @@ func TestVPCRequiresAffirmativeStatus(t *testing.T) {
 	nxos.Observe(t.Context(), sw, device.DimVPC, "vPC domain id : 10\nPeer status: peer adjacency not formed ok\nvPC keep-alive status: unknown if peer is alive\nNumber of vPCs configured: 0\n")
 	if v := sw.State.VPC; v == nil || v.PeerOK || v.KeepaliveOK {
 		t.Fatalf("ambiguous peer status: %+v", v)
+	}
+}
+
+func TestNVERejectsConflictingAndMalformedFacts(t *testing.T) {
+	t.Parallel()
+	for _, rows := range []string{
+		"nve1 192.0.2.1 UNKNOWN",
+		"nve1 fe80::1%local Up",
+		"nve1 192.0.2.1 Up\nnve1 192.0.2.1 Up",
+		"nve1 192.0.2.1 Up\nnve1 192.0.2.1 Down",
+		"nve1 192.0.2.1 Down\nnve1 192.0.2.1 Up",
+	} {
+		sw := &device.Switch{}
+		nxos.Observe(t.Context(), sw, device.DimNVEPeers, "Interface Peer-IP State\n"+rows)
+		if sw.Has(device.DimNVEPeers) || len(sw.State.NVEPeers) != 0 || len(sw.Issues[device.DimNVEPeers]) == 0 {
+			t.Fatalf("accepted %q", rows)
+		}
+	}
+	for _, rows := range []string{
+		"nve1 10100 UnicastBGP Unknown CP L2 [100]",
+		"nve1 10100 UnicastBGP Up CP L2 [4095]",
+		"nve1 10100 UnicastBGP Up CP L2 [xyz]",
+		"nve1 10100 UnicastBGP Up CP L2 [100]\nnve1 10100 UnicastBGP Down CP L2 [100]",
+	} {
+		sw := &device.Switch{}
+		nxos.Observe(t.Context(), sw, device.DimNVEVNIs, "Interface VNI State\n"+rows)
+		if sw.Has(device.DimNVEVNIs) || len(sw.State.NVEVNIs) != 0 || len(sw.Issues[device.DimNVEVNIs]) == 0 {
+			t.Fatalf("accepted %q", rows)
+		}
+	}
+}
+
+func TestFailedRetryClearsPriorAnswer(t *testing.T) {
+	t.Parallel()
+	cmd := "show nve peers"
+	c := capture.Capture{Outputs: []capture.Output{
+		{Command: cmd, Raw: "Interface Peer-IP State\nnve1 192.0.2.2 Up"},
+		{Command: cmd, Failure: failure.CodeUnreachable},
+	}}
+	if _, ok := nxos.Outputs(t.Context(), c)[cmd]; ok {
+		t.Fatal("failed retry retained successful answer")
+	}
+}
+
+func TestControllerLocalAddressesDoNotBecomeForwardingEvidence(t *testing.T) {
+	t.Parallel()
+	for dim, raw := range map[evidence.Dimension]string{
+		device.DimMACIPs: "Topology MAC Address Host IP Prod Flags Seq No Next-Hops\n100 AABC.0000.DDEF fe80::1%private HMM L 0 Local",
+		device.DimMACs:   "VLAN MAC Address Type age Secure NTFY Ports\nC 100 5254.00aa.0001 dynamic NA F F nve1(fe80::1%private)",
+	} {
+		sw := &device.Switch{}
+		nxos.Observe(t.Context(), sw, dim, raw)
+		if sw.Has(dim) || len(sw.State.MACs)+len(sw.State.MACIPs) > 0 {
+			t.Fatalf("unusable address retained in %s", dim)
+		}
 	}
 }

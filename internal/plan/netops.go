@@ -33,7 +33,11 @@ func NewPlan(meta change.Meta, target ndevice.Device, cfg *device.Config, cs *Ch
 	if cs == nil {
 		return nil, change.ErrInvalid
 	}
-	p, err := change.NewPlan(meta, target, cfg, change.Change[*device.Config](cs), Fingerprint)
+	codec, err := Codec(cs.render)
+	if err != nil {
+		return nil, err
+	}
+	p, err := codec.NewPlan(meta, target, cfg, cs)
 	if err != nil {
 		return nil, fmt.Errorf("plan: %w", err)
 	}

@@ -235,12 +235,23 @@ func resolveSnapshots(ctx context.Context, cmd *cobra.Command, env nboot.Env, co
 
 // indexSavedPlan records only a published, reviewable plan. The authorized
 // operator can rebuild a missing index without repeating an intent change.
-func (e env) indexSavedPlan(cmd *cobra.Command, plan, plans string) error {
+func (e env) indexSavedPlan(cmd *cobra.Command, plan string) error {
 	name, _ := cmd.Flags().GetString("environment")
 	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
 	e.environmentName = cmp.Or(e.operatorNetwork, name, layout.EnvironmentName(nil))
 	if err := e.indexChange(cmd.Context(), plan, "", ""); err != nil {
-		route := []string{"fabric", "change", "--show", plan, "--repair-index", "--plans", plans, "--environment", e.environmentName}
+		route := []string{"fabric", "change", "--show", plan, "--repair-index", "--environment", e.environmentName}
+		// Persist the original flag. Passing the resolved store path as a new
+		// root would add the runtime version twice on recovery.
+		for _, name := range []string{"plans", "output"} {
+			if f := cmd.Flags().Lookup(name); f != nil && f.Changed {
+				route = append(route, "--plans", f.Value.String())
+				break
+			}
+		}
+		if f := cmd.Flags().Lookup("settings"); f != nil && f.Changed {
+			route = append(route, "--settings", f.Value.String())
+		}
 		if jsonRequested(cmd) {
 			if writeErr := writeJSON(cmd, map[string]any{"saved": true, "indexed": false, "plan_id": plan, "code": "plan_index_pending", "repair_route": route}); writeErr != nil {
 				return writeErr

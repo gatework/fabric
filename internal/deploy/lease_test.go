@@ -88,6 +88,7 @@ func TestFinalWaveReportAndIndependentVerification(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { _ = a.Close() })
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			last, _ := b.Item(b.Waves[len(b.Waves)-1].Switches[0].Name)
