@@ -13,7 +13,7 @@ import (
 	"github.com/gatework/netops/evidence"
 
 	"github.com/gatework/fabric/internal/bootstrap"
-	"github.com/gatework/fabric/rollout"
+	"github.com/gatework/fabric/internal/rollout"
 )
 
 // changeOptions binds each operation once. The selected action determines which

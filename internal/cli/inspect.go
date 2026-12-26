@@ -12,10 +12,11 @@ import (
 	"github.com/gatework/netops/term"
 
 	"github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/internal/assure"
 	"github.com/gatework/fabric/internal/bootstrap"
-	"github.com/gatework/fabric/internal/workflow"
-	"github.com/gatework/fabric/report"
-	"github.com/gatework/fabric/topology"
+	inventory "github.com/gatework/fabric/internal/fleet"
+	"github.com/gatework/fabric/internal/report"
+	"github.com/gatework/fabric/internal/topology"
 )
 
 func newSwitchShow(e env) *cobra.Command {
@@ -28,12 +29,12 @@ func newSwitchShow(e env) *cobra.Command {
 		Example:           "  fabric switch show SHA2-BDR02\n  fabric switch show SHA2-BDR02 --json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: switchArg(e),
-		RunE: ff.query(e, nil, func(cmd *cobra.Command, args []string, fleet *workflow.Fleet) error {
+		RunE: ff.query(e, nil, func(cmd *cobra.Command, args []string, fleet *inventory.Fleet) error {
 			base, err := bootstrap.ReadBaseline(basePath)
 			if err != nil {
 				return err
 			}
-			d, err := workflow.Inspect(cmd.Context(), workflow.CheckRequest{Fleet: fleet, Baseline: base}, args[0])
+			d, err := assure.Inspect(cmd.Context(), assure.CheckRequest{Fleet: fleet, Baseline: base}, args[0])
 			if err != nil {
 				return exit(ExitError, "%v（可用 Tab 补全交换机名）", err)
 			}
@@ -51,7 +52,7 @@ func newSwitchShow(e env) *cobra.Command {
 	return c
 }
 
-func printSwitchDetail(w io.Writer, d workflow.SwitchDetail, verbose bool) {
+func printSwitchDetail(w io.Writer, d assure.SwitchDetail, verbose bool) {
 	sw, h := d.Switch, d.Health
 	model := ""
 	if sw.Model != "" {
@@ -80,7 +81,7 @@ func printSwitchDetail(w io.Writer, d workflow.SwitchDetail, verbose bool) {
 	_ = term.Printf(w, "\n下一步：%s\n", strings.Join(next, " · "))
 }
 
-func printUplinks(w io.Writer, d workflow.SwitchDetail, verbose bool) {
+func printUplinks(w io.Writer, d assure.SwitchDetail, verbose bool) {
 	audits := onlySwitch([]topology.Audit{d.Topology}, d.Switch.Name)
 	if len(audits) == 0 && len(d.Topology.Neighbors) == 0 {
 		return
@@ -112,14 +113,14 @@ func printUplinks(w io.Writer, d workflow.SwitchDetail, verbose bool) {
 // unless -v asks for them.
 const compactRows = 6
 
-func peerName(d workflow.SwitchDetail, addr string) string {
+func peerName(d assure.SwitchDetail, addr string) string {
 	if n, ok := d.Peers[addr]; ok {
 		return n + " " + addr
 	}
 	return addr
 }
 
-func printSessions(w io.Writer, d workflow.SwitchDetail, limit int, verbose bool) {
+func printSessions(w io.Writer, d assure.SwitchDetail, limit int, verbose bool) {
 	if d.Switch.Has(device.DimOSPF) {
 		printOSPF(w, d, verbose)
 	}
@@ -129,7 +130,7 @@ func printSessions(w io.Writer, d workflow.SwitchDetail, limit int, verbose bool
 	printOverlay(w, d, limit)
 }
 
-func printOSPF(w io.Writer, d workflow.SwitchDetail, verbose bool) {
+func printOSPF(w io.Writer, d assure.SwitchDetail, verbose bool) {
 	st := d.Switch.State
 	t := term.NewTable("OSPF 邻居", "状态", "接口", "地址", "进程")
 	compact := !verbose && len(st.OSPF) > compactRows
@@ -142,7 +143,7 @@ func printOSPF(w io.Writer, d workflow.SwitchDetail, verbose bool) {
 	renderCompact(w, t, compact)
 }
 
-func printBGP(w io.Writer, d workflow.SwitchDetail, verbose bool) {
+func printBGP(w io.Writer, d assure.SwitchDetail, verbose bool) {
 	bgp := d.Switch.State.BGP
 	t := term.NewTable("BGP EVPN 邻居", "AS", "状态", "时长", "前缀")
 	compact := !verbose && len(bgp.Neighbors) > compactRows
@@ -161,7 +162,7 @@ func printBGP(w io.Writer, d workflow.SwitchDetail, verbose bool) {
 	renderCompact(w, t, compact)
 }
 
-func printOverlay(w io.Writer, d workflow.SwitchDetail, limit int) {
+func printOverlay(w io.Writer, d assure.SwitchDetail, limit int) {
 	st := d.Switch.State
 	if d.Switch.Has(device.DimNVEPeers) && d.Switch.Role.VTEP() {
 		var down []string

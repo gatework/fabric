@@ -12,8 +12,9 @@ import (
 	"github.com/gatework/netops/term"
 
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/internal/workflow"
-	"github.com/gatework/fabric/maintenance"
+	"github.com/gatework/fabric/internal/assure"
+	inventory "github.com/gatework/fabric/internal/fleet"
+	"github.com/gatework/fabric/internal/maintenance"
 )
 
 func newImpact(e env) *cobra.Command {
@@ -29,8 +30,8 @@ func newImpact(e env) *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: switchArg(e),
 		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimCDP, device.DimInterfaces, device.DimOSPF,
-			device.DimBGP, device.DimPortChannels, device.DimVPC, device.DimMACs, device.DimMACIPs}, func(cmd *cobra.Command, args []string, fleet *workflow.Fleet) error {
-			rep, err := workflow.Maintenance(fleet, args[0])
+			device.DimBGP, device.DimPortChannels, device.DimVPC, device.DimMACs, device.DimMACIPs}, func(cmd *cobra.Command, args []string, fleet *inventory.Fleet) error {
+			rep, err := assure.Maintenance(fleet, args[0])
 			if err != nil {
 				return exit(ExitError, "%v（可用 Tab 补全交换机名）", err)
 			}

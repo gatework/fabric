@@ -1,7 +1,9 @@
 package nxos
 
 import (
+	"net/netip"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/gatework/netops/parse"
@@ -134,15 +136,12 @@ func bgpNeighbor(f []string) device.BGPNeighbor {
 
 // atoiStrict returns the number or -1.
 func atoiStrict(s string) int {
-	if s == "" {
+	if !isDigits(s) {
 		return -1
 	}
-	n := 0
-	for _, c := range s {
-		if c < '0' || c > '9' {
-			return -1
-		}
-		n = n*10 + int(c-'0')
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return -1
 	}
 	return n
 }
@@ -156,25 +155,47 @@ func parseOSPF(st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
 	st.OSPF = []device.OSPFNeighbor{}
 	process, vrf := "", ""
+	start, expected := 0, -1
+	seen := map[string]bool{}
+	finish := func() {
+		if process != "" && expected != len(st.OSPF)-start {
+			r.scan.Issue(IssueCountMismatch, 0)
+		}
+	}
 	for line := range parse.Lines(text) {
 		t := strings.TrimSpace(line.Text)
 		switch {
 		case t == "":
 		case ospfProcess.MatchString(t):
+			finish()
+			start, expected = len(st.OSPF), -1
 			m := ospfProcess.FindStringSubmatch(t)
 			process, vrf = m[1], m[2]
 			r.header = true
-		case strings.HasPrefix(t, "Total number of neighbors"), strings.HasPrefix(t, "Neighbor ID"):
+		case process != "" && strings.HasPrefix(t, "Total number of neighbors"):
+			_, count, ok := strings.Cut(t, ":")
+			if !ok || expected != -1 {
+				r.scan.Issue(parse.IssueUnparsed, line.Number)
+			}
+			expected = atoiStrict(strings.TrimSpace(count))
+		case process != "" && strings.HasPrefix(t, "Neighbor ID"):
 		case process != "" && ospfRow.MatchString(t):
 			m := ospfRow.FindStringSubmatch(t)
 			name, _ := device.CanonicalInterface(m[6])
-			st.OSPF = append(st.OSPF, device.OSPFNeighbor{
+			n := device.OSPFNeighbor{
 				Process: process, VRF: vrf, RouterID: m[1], State: m[3],
 				Full: strings.HasPrefix(m[3], "FULL"), Address: m[5], Interface: name,
-			})
+			}
+			if _, err := netip.ParseAddr(n.RouterID); err != nil || seen[n.Key()] {
+				r.scan.Issue(parse.IssueUnparsed, line.Number)
+				continue
+			}
+			seen[n.Key()] = true
+			st.OSPF = append(st.OSPF, n)
 		default:
 			r.scan.Issue(parse.IssueUnparsed, line.Number)
 		}
 	}
+	finish()
 	return r
 }

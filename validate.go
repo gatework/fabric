@@ -41,26 +41,26 @@ func (in *Intent) Validate() error {
 
 var accessPortName = regexp.MustCompile(`(?i)^eth(ernet)?[0-9]+(/[0-9]+){1,2}$`)
 
-func (v *validator) accessPolicy(path string, a *Attachment) {
+func (v *validator) accessPolicy(path string, a *Attachment, spec PortSpec) {
 	p := a.Access
 	if mapped, err := p.PlaneVLANs(a.Networks); err != nil {
 		v.add(path, "%s", err)
 	} else if len(mapped) > 0 && len(a.Networks) == 0 {
 		v.add(path, "mapped plane VLANs must be recorded in networks")
 	}
-	if a.Profile != "" || a.Edge {
+	if a.Profile != "" || a.Edge != nil {
 		v.add(path, "explicit access policy conflicts with profile or edge")
 	}
-	if p.NativeVLAN != 0 && !p.NativeVLAN.Valid() || (p.NativeVLAN != 0 || p.AllVLANs) && a.Mode != PortTrunk {
+	if p.NativeVLAN != 0 && !p.NativeVLAN.Valid() || (p.NativeVLAN != 0 || p.AllVLANs) && spec.Mode != PortTrunk {
 		v.add(path, "native VLAN and all VLANs require a valid trunk policy")
 	}
-	if a.Mode == PortTrunk && !p.AllVLANs && len(a.Networks) == 0 {
+	if spec.Mode == PortTrunk && !p.AllVLANs && len(a.Networks) == 0 {
 		v.add(path, "trunk requires an explicit VLAN list or all VLANs")
 	}
 	if a.Kind == AttachPort && (p.ChannelMode != "" || p.MemberSTP != "") {
 		v.add(path, "member settings require a bundle")
 	}
-	if a.PortChannel > 4096 || a.MTU < 0 || a.MTU > 9216 || a.MTU > 0 && a.MTU < 576 {
+	if a.PortChannel > 4096 || spec.MTU < 0 || spec.MTU > 9216 || spec.MTU > 0 && spec.MTU < 576 {
 		v.add(path, "port-channel or MTU out of range")
 	}
 	if !slices.Contains([]string{"", "active", "passive", "static", "on"}, p.ChannelMode) {
@@ -510,6 +510,9 @@ func (v *validator) attachmentShape(ap string, r *Region, a *Attachment) bool {
 
 func (v *validator) attachmentNetworks(ap string, r *Region, a *Attachment) {
 	spec := r.Spec(a)
+	if a.Networks != nil && len(a.Networks) == 0 && a.Profile != "" {
+		v.add(ap, "an empty network override would discard the profile networks")
+	}
 	if spec.Mode == PortAccess && len(spec.Networks) != 1 {
 		v.add(ap, "an access port carries exactly one network")
 	}
@@ -525,7 +528,7 @@ func (v *validator) attachmentNetworks(ap string, r *Region, a *Attachment) {
 				}
 			}
 		}
-		v.accessPolicy(ap, a)
+		v.accessPolicy(ap, a, spec)
 		return
 	}
 	for _, vlan := range spec.Networks {

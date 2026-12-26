@@ -5,8 +5,8 @@ import (
 
 	"strings"
 
-	"github.com/gatework/fabric/internal/workflow"
-	"github.com/gatework/fabric/rollout"
+	"github.com/gatework/fabric/internal/deploy"
+	"github.com/gatework/fabric/internal/rollout"
 )
 
 func healthDelta(before, after *rollout.Health) string {
@@ -17,7 +17,7 @@ func healthDelta(before, after *rollout.Health) string {
 		len(before.BGPSessions), len(after.BGPSessions), len(before.OSPF), len(after.OSPF))
 }
 
-func renderPIR(rep workflow.DeployReport, md bool) string {
+func renderPIR(rep deploy.Report, md bool) string {
 	var b strings.Builder
 	h := func(s string) {
 		if md {
@@ -41,16 +41,14 @@ func renderPIR(rep workflow.DeployReport, md bool) string {
 	h("概况")
 	line("工单：%s；申请人：%s；原因：%s", orDashCLI(rep.Change.Ticket), orDashCLI(rep.Change.Requester), orDashCLI(rep.Change.Reason))
 	line("等级：%s；执行：%s — %s（%s）", rep.Risk.Class, rep.Started.Local().Format("2006-01-02 15:04:05"), rep.Ended.Local().Format("15:04:05"), rep.Ended.Sub(rep.Started).Round(1e9))
-	counts := map[workflow.Outcome]int{}
+	counts := map[deploy.Outcome]int{}
 	for _, r := range rep.Results {
 		counts[r.Outcome]++
 	}
-	line("结果：已验证 %d，失败 %d，不确定 %d，健康退化 %d，配置已变化 %d，跳过 %d，保存失败 %d", counts[workflow.OutcomeVerified], counts[workflow.OutcomeFailed],
-		counts[workflow.OutcomeUncertain], counts[workflow.OutcomeDegraded], counts[workflow.OutcomeDrifted], counts[workflow.OutcomeSkipped], counts[workflow.OutcomeSaveFailed])
-	if rep.Interrupted {
-		line("执行中断，显示已持久化的回执")
-	} else if !rep.Decision.Allowed {
-		line("变更闸门拒绝：%s", strings.Join(rep.Decision.Refusals, "；"))
+	line("结果：已验证 %d，失败 %d，不确定 %d，健康退化 %d，配置已变化 %d，跳过 %d，保存失败 %d", counts[deploy.OutcomeVerified], counts[deploy.OutcomeFailed],
+		counts[deploy.OutcomeUncertain], counts[deploy.OutcomeDegraded], counts[deploy.OutcomeDrifted], counts[deploy.OutcomeSkipped], counts[deploy.OutcomeSaveFailed])
+	for _, notice := range deploymentNotices(rep) {
+		line("%s", notice)
 	}
 	for _, x := range rep.Decision.Bypassed {
 		line("紧急变更绕过：%s（%s）", x, rep.Decision.Reason)
@@ -77,8 +75,8 @@ func renderPIR(rep workflow.DeployReport, md bool) string {
 		} else {
 			line("第 %d 批 %-16s %-10s %-8s %s %s", r.Wave, r.Switch, outcomeText(r.Outcome), dur, healthDelta(r.Before, r.After), note)
 		}
-		if r.Checkpoint != "" && r.Outcome != workflow.OutcomeVerified && r.Outcome != workflow.OutcomeSkipped {
-			rollbacks = append(rollbacks, fmt.Sprintf("fabric change --plan --rollback-from %s --switch %s", rep.Attempt, r.Mgmt))
+		if advice := recoveryAdvice(rep.Attempt, r); advice != "" {
+			rollbacks = append(rollbacks, advice)
 		}
 	}
 	if len(rollbacks) > 0 {

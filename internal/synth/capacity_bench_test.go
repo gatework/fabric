@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/gatework/fabric/capacity"
 	"github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/internal/capacity"
 	"github.com/gatework/netops/evidence"
 )
 

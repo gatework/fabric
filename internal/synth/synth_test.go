@@ -8,10 +8,10 @@ import (
 	"github.com/gatework/netops/assess"
 
 	"github.com/gatework/fabric"
-	"github.com/gatework/fabric/check"
 	"github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/internal/check"
+	"github.com/gatework/fabric/internal/plan"
 	"github.com/gatework/fabric/internal/synth"
-	"github.com/gatework/fabric/plan"
 	"github.com/gatework/fabric/vendors/nxos"
 )
 

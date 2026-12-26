@@ -14,24 +14,26 @@ import (
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/adapter/snapshot"
-	"github.com/gatework/fabric/check"
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/governance"
-	"github.com/gatework/fabric/internal/workflow"
-	"github.com/gatework/fabric/maintenance"
-	"github.com/gatework/fabric/plan"
-	"github.com/gatework/fabric/provision"
-	"github.com/gatework/fabric/status"
+	"github.com/gatework/fabric/internal/assure"
+	"github.com/gatework/fabric/internal/check"
+	inventory "github.com/gatework/fabric/internal/fleet"
+	"github.com/gatework/fabric/internal/governance"
+	"github.com/gatework/fabric/internal/maintenance"
+	"github.com/gatework/fabric/internal/plan"
+	"github.com/gatework/fabric/internal/provision"
+	"github.com/gatework/fabric/internal/review"
+	"github.com/gatework/fabric/internal/status"
 	"github.com/gatework/fabric/vendors/nxos"
 )
 
-func corpus(t *testing.T) *workflow.Fleet {
+func corpus(t *testing.T) *inventory.Fleet {
 	t.Helper()
 	dir := os.Getenv("FABRIC_CORPUS")
 	if dir == "" {
 		t.Skip("FABRIC_CORPUS not set")
 	}
-	f, err := workflow.LoadSnapshot(t.Context(), dir, nil, workflow.LoadOptions{SubnetBits: 24})
+	f, err := inventory.LoadSnapshot(t.Context(), dir, nil, inventory.LoadOptions{SubnetBits: 24})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +115,7 @@ func TestCorpusParse(t *testing.T) {
 // plan must converge in simulation, be safe, render, and parse back.
 func TestCorpusAdoptPlanLoop(t *testing.T) {
 	f := corpus(t)
-	in, conflicts := workflow.Adopt(f)
+	in, conflicts := assure.Adopt(f)
 	if err := in.Validate(); err != nil {
 		t.Fatalf("adopted intent invalid: %v", err)
 	}
@@ -173,10 +175,10 @@ var underlayKinds = []plan.Kind{plan.KindInterface, plan.KindOSPF, plan.KindBGPT
 // requires the simulated result to satisfy the baseline.
 func TestCorpusBaselineLoop(t *testing.T) {
 	f := corpus(t)
-	in, _ := workflow.Adopt(f)
+	in, _ := assure.Adopt(f)
 	f.Intent = in
-	prof := workflow.DeriveBaseline(f)
-	b, err := workflow.Plan(workflow.PlanRequest{Fleet: f, Baseline: prof})
+	prof := assure.DeriveBaseline(f)
+	b, err := review.Plan(review.PlanRequest{Fleet: f, Baseline: prof})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +191,7 @@ func TestCorpusBaselineLoop(t *testing.T) {
 	t.Logf("baseline remediation: %d switches change, %d conform, %d waves", len(b.Items), b.Unchanged, len(b.Waves))
 }
 
-func checkRollout(b *workflow.Bundle) error {
+func checkRollout(b *review.Bundle) error {
 	seen := map[string]bool{}
 	for _, w := range b.Waves {
 		for _, m := range w.Switches {
@@ -205,9 +207,9 @@ func checkRollout(b *workflow.Bundle) error {
 // TestCorpusCheck requires each rule to run or explain its exact missing receipt.
 func TestCorpusCheck(t *testing.T) {
 	f := corpus(t)
-	in, _ := workflow.Adopt(f)
+	in, _ := assure.Adopt(f)
 	f.Intent = in
-	rep, err := workflow.Check(t.Context(), workflow.CheckRequest{Fleet: f, Baseline: workflow.DeriveBaseline(f)})
+	rep, err := assure.Check(t.Context(), assure.CheckRequest{Fleet: f, Baseline: assure.DeriveBaseline(f)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +251,7 @@ func TestCorpusCheck(t *testing.T) {
 // the new leaf's day-0 configuration must parse back to its desired state.
 func TestCorpusProvisioning(t *testing.T) {
 	f := corpus(t)
-	in, _ := workflow.Adopt(f)
+	in, _ := assure.Adopt(f)
 	f.Intent = in
 	for _, sw := range f.Switches {
 		if r, s, ok := in.Locate(sw.Name); ok {
@@ -265,7 +267,7 @@ func TestCorpusProvisioning(t *testing.T) {
 		if r.Numbering.L2VNIBase == 0 {
 			gw.VNI = fabric.VNI(7_000_000 + i)
 		}
-		p, err := workflow.Provision(workflow.ProvisionRequest{Intent: in, Request: gw, Fleet: f})
+		p, err := review.Provision(review.ProvisionRequest{Intent: in, Request: gw, Fleet: f})
 		if err != nil {
 			t.Errorf("region %d gateway: %v", i, err)
 			continue
@@ -297,7 +299,7 @@ func TestCorpusProvisioning(t *testing.T) {
 		}
 		leaf := provision.AddSwitch{Region: r.Name, Name: fmt.Sprintf("CORPUS-LEF%02d", i), Role: fabric.RoleLeaf,
 			Mgmt: netip.MustParseAddr(fmt.Sprintf("198.19.%d.1", i)), Uplinks: uplinks}
-		p, err = workflow.Provision(workflow.ProvisionRequest{Intent: in, Request: leaf, Fleet: f})
+		p, err = review.Provision(review.ProvisionRequest{Intent: in, Request: leaf, Fleet: f})
 		if err != nil {
 			t.Errorf("region %d leaf: %v", i, err)
 			continue
@@ -330,7 +332,7 @@ func allocatedValue(r provision.Result, what string) string {
 	return ""
 }
 
-func checkBundle(t *testing.T, p *workflow.Provisioned) int {
+func checkBundle(t *testing.T, p *review.Provisioned) int {
 	t.Helper()
 	if p.Bundle == nil {
 		return 0
@@ -348,7 +350,7 @@ func BenchmarkCorpusLoad(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := workflow.LoadSnapshot(b.Context(), dir, nil, workflow.LoadOptions{SubnetBits: 24}); err != nil {
+		if _, err := inventory.LoadSnapshot(b.Context(), dir, nil, inventory.LoadOptions{SubnetBits: 24}); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -358,14 +360,14 @@ func BenchmarkCorpusLoad(b *testing.B) {
 // complete evidence nothing may be unknown.
 func TestCorpusAssurance(t *testing.T) {
 	f := corpus(t)
-	in, _ := workflow.Adopt(f)
+	in, _ := assure.Adopt(f)
 	f.Intent = in
 	for _, sw := range f.Switches {
 		if r, s, ok := in.Locate(sw.Name); ok {
 			sw.Region, sw.Role = r.Name, s.Role
 		}
 	}
-	rep, _, err := workflow.Status(t.Context(), workflow.CheckRequest{Fleet: f})
+	rep, _, err := assure.Status(t.Context(), assure.CheckRequest{Fleet: f})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,7 +380,7 @@ func TestCorpusAssurance(t *testing.T) {
 	states := map[string]int{}
 	verdicts := map[maintenance.Verdict]int{}
 	templates, samples, review := 0, 0, 0
-	for _, a := range workflow.Topology(f, "") {
+	for _, a := range assure.Topology(f, "") {
 		region, _ := in.Region(a.Region)
 		switches := f.Members(a.Region)
 		catalog, discoveryErr := provision.DiscoverPortStyles(in, switches)
@@ -419,6 +421,6 @@ func TestCorpusAssurance(t *testing.T) {
 	}
 	t.Logf("maintenance %v; regional styles %d, samples %d, styles requiring review %d", verdicts, templates, samples, review)
 	t.Logf("cabling %v", states)
-	macs, ips := workflow.Endpoints(f).Count()
+	macs, ips := assure.Endpoints(f).Count()
 	t.Logf("endpoints indexed: %d MACs, %d IPs", macs, ips)
 }

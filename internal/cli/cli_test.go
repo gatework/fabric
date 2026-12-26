@@ -94,6 +94,16 @@ func TestParseCommand(t *testing.T) {
 	}
 }
 
+// peerConfig swaps local and remote addresses, keeping the anycast VTEP.
+func peerConfig(cfg string) string {
+	return strings.NewReplacer(
+		"DC1-LEF01", "DC1-LEF02",
+		"198.51.100.11", "198.51.100.12", "198.51.100.12", "198.51.100.11",
+		"10.0.0.11", "10.0.0.12", "10.0.0.12", "10.0.0.11",
+		"10.0.1.11", "10.0.1.12",
+	).Replace(cfg)
+}
+
 // snapshotDir lays out two leaves in the capture format.
 func snapshotDir(t *testing.T) string {
 	t.Helper()
@@ -107,24 +117,42 @@ func snapshotDir(t *testing.T) string {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		text := strings.ReplaceAll(string(cfg), "DC1-LEF01", []string{"DC1-LEF01", "DC1-LEF02"}[i])
+		text := string(cfg)
+		if i == 1 {
+			text = peerConfig(text)
+		}
 		_ = os.WriteFile(filepath.Join(dir, "03-show-running-config.txt"), []byte(text), 0o600)
 		_ = os.WriteFile(filepath.Join(dir, "03-show-running-config.json"), []byte(`{"command":"show running-config","recorded_at":"2026-01-01T00:00:00Z"}`), 0o600)
 	}
 	return root
 }
 
-// snapshotWithMACs adds the forwarding evidence needed for changing existing objects.
+// snapshotWithMACs adds forwarding, physical port and vPC evidence for deployment.
 func snapshotWithMACs(t *testing.T) string {
 	t.Helper()
 	root := snapshotDir(t)
+	vpc, err := os.ReadFile("../../vendors/nxos/testdata/vpc_ready.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tables := map[string]string{
+		"show interface brief": "Ethernet VLAN Type Mode Status Reason Speed Port\n" +
+			"Eth1/3 1 eth access down Link not connected auto --\n" +
+			"Eth1/20 1 eth access down Link not connected auto --\n",
+		"show mac address-table":    "VLAN MAC Address Type age Secure NTFY Ports\n",
+		"show port-channel summary": "Group Port-channel Type Protocol Member Ports\n",
+		"show vpc brief":            string(vpc),
+	}
 	for _, ip := range []string{"198.51.100.11", "198.51.100.12"} {
-		base := filepath.Join(root, ip, "04-show-mac-address-table")
-		if err := os.WriteFile(base+".txt", []byte("VLAN MAC Address Type age Secure NTFY Ports\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(base+".json", []byte(`{"command":"show mac address-table","recorded_at":"2026-01-01T00:00:00Z"}`), 0o600); err != nil {
-			t.Fatal(err)
+		for command, body := range tables {
+			base := filepath.Join(root, ip, "04-"+strings.ReplaceAll(command, " ", "-"))
+			if err := os.WriteFile(base+".txt", []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			metadata := `{"command":"` + command + `","recorded_at":"2026-01-01T00:00:00Z"}`
+			if err := os.WriteFile(base+".json", []byte(metadata), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	return root

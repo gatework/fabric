@@ -134,7 +134,7 @@ func (p *configParser) ifaceL2(i *device.Interface, c *node) bool {
 		}
 	case c.has("spanning-tree", "port", "type"):
 		i.STPPortType = joinFrom(c.fields, 3)
-		if !slices.Contains([]string{"edge", "edge trunk", "normal"}, i.STPPortType) {
+		if !slices.Contains([]string{"edge", "edge trunk", "normal", "network"}, i.STPPortType) {
 			unsupported(i, "spanning-tree port type")
 		}
 	case c.text == "no spanning-tree port type":

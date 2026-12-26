@@ -13,13 +13,29 @@ import (
 func (p *configParser) anycastMAC(n *node) {
 	if mac, err := fabric.ParseMAC(n.arg(3)); err == nil {
 		p.cfg.AnycastGatewayMAC = mac
+	} else {
+		p.malformed = true
 	}
 }
 
+func (p *configParser) vlanSet(text string) *set.Set[uint16] {
+	s, err := set.Parse[uint16](text)
+	if err != nil || s.IsEmpty() {
+		p.malformed = true
+		return nil
+	}
+	for r := range s.All() {
+		if !fabric.VLAN(r.Min).Valid() || !fabric.VLAN(r.Max).Valid() {
+			p.malformed = true
+			return nil
+		}
+	}
+	return &s
+}
+
 func (p *configParser) infraVLANs(n *node) {
-	s, err := set.Parse[uint16](n.rest(3))
-	if err != nil {
-		p.unparsed(n)
+	s := p.vlanSet(n.rest(3))
+	if s == nil {
 		return
 	}
 	if p.infra == nil {
@@ -28,43 +44,44 @@ func (p *configParser) infraVLANs(n *node) {
 			p.infra.AddSet(*p.cfg.NVEInfraVLANs)
 		}
 	}
-	p.infra.AddSet(s)
-}
-
-func parseVLANList(text string) ([]fabric.VLAN, error) {
-	s, err := set.Parse[uint16](text)
-	if err != nil {
-		return nil, err
-	}
-	var out []fabric.VLAN
-	for r := range s.All() {
-		for v := uint32(r.Min); v <= uint32(r.Max); v++ {
-			if fabric.VLAN(v).Valid() {
-				out = append(out, fabric.VLAN(v))
-			}
-		}
-	}
-	return out, nil
+	p.infra.AddSet(*s)
 }
 
 func (p *configParser) vlan(n *node) {
-	if n.has("vlan", "configuration") || len(n.fields) != 2 {
+	if n.has("vlan", "configuration") {
 		p.unparsed(n)
 		return
 	}
-	ids, err := parseVLANList(n.arg(1))
-	if err != nil {
-		p.unparsed(n)
+	ids := p.vlanSet(n.rest(1))
+	if ids == nil {
 		return
 	}
-	for _, id := range ids {
-		v := p.cfg.VLANs[id]
-		readVLAN(&v, n)
-		p.cfg.VLANs[id] = v
+	for r := range ids.All() {
+		for id := fabric.VLAN(r.Min); id <= fabric.VLAN(r.Max); id++ {
+			v := p.cfg.VLANs[id]
+			p.readVLAN(&v, n)
+			p.cfg.VLANs[id] = v
+		}
 	}
 }
 
-func readVLAN(v *device.VLAN, n *node) {
+func (p *configParser) overlayVNI(text string) (fabric.VNI, bool) {
+	vni, err := fabric.ParseVNI(text)
+	if err != nil {
+		p.malformed = true
+	}
+	return vni, err == nil
+}
+
+func (p *configParser) mcastGroup(text string) string {
+	group, err := netip.ParseAddr(text)
+	if err != nil || !group.Is4() || !group.IsMulticast() {
+		p.malformed = true
+	}
+	return text
+}
+
+func (p *configParser) readVLAN(v *device.VLAN, n *node) {
 	for _, c := range n.children {
 		switch {
 		case c.text == "no name":
@@ -74,7 +91,7 @@ func readVLAN(v *device.VLAN, n *node) {
 		case c.has("name"):
 			v.Name = c.rest(1)
 		case c.has("vn-segment"):
-			if vni, err := fabric.ParseVNI(c.arg(1)); err == nil {
+			if vni, ok := p.overlayVNI(c.arg(1)); ok {
 				v.VNI = vni
 			}
 		case c.has("state"):
@@ -89,11 +106,15 @@ func readVLAN(v *device.VLAN, n *node) {
 
 func (p *configParser) vrf(n *node) {
 	name := n.arg(2)
+	if name == "" {
+		p.malformed = true
+		return
+	}
 	v := p.cfg.VRFs[name]
 	for _, c := range n.children {
 		switch {
 		case c.has("vni"):
-			if vni, err := fabric.ParseVNI(c.arg(1)); err == nil {
+			if vni, ok := p.overlayVNI(c.arg(1)); ok {
 				v.VNI = vni
 			}
 		case c.has("no", "vni") && c.arg(2) == v.VNI.String():
@@ -175,7 +196,11 @@ func (p *configParser) nve(n *node, name string) {
 		case c.has("description"):
 			nve.Description = c.rest(1)
 		case c.has("source-interface"):
-			nve.SourceInterface, _ = device.CanonicalInterface(c.arg(1))
+			name, kind := device.CanonicalInterface(c.arg(1))
+			if kind != device.KindLoopback || !isDigits(strings.TrimPrefix(name, "loopback")) {
+				p.malformed = true
+			}
+			nve.SourceInterface = name
 		case c.has("host-reachability", "protocol", "bgp"):
 			nve.HostReachabilityBGP = true
 		case c.has("advertise", "virtual-rmac"):
@@ -185,7 +210,7 @@ func (p *configParser) nve(n *node, name string) {
 		case c.has("global", "ingress-replication", "protocol", "bgp"):
 			nve.GlobalIngressBGP = true
 		case c.has("global", "mcast-group"):
-			nve.GlobalMcastGroup = c.arg(2)
+			nve.GlobalMcastGroup = p.mcastGroup(c.arg(2))
 		case c.text == "no host-reachability protocol bgp":
 			nve.HostReachabilityBGP = false
 		case c.text == "no advertise virtual-rmac":
@@ -193,7 +218,7 @@ func (p *configParser) nve(n *node, name string) {
 		case c.text == "no source-interface":
 			nve.SourceInterface = ""
 		case c.has("no", "member", "vni"):
-			if id, err := fabric.ParseVNI(c.arg(3)); err == nil {
+			if id, ok := p.overlayVNI(c.arg(3)); ok {
 				delete(nve.Members, id)
 			}
 		case c.has("member", "vni"):
@@ -203,14 +228,14 @@ func (p *configParser) nve(n *node, name string) {
 }
 
 func (p *configParser) nveMember(nve *device.NVE, c *node) {
-	vni, err := fabric.ParseVNI(c.arg(2))
-	if err != nil {
+	vni, ok := p.overlayVNI(c.arg(2))
+	if !ok {
 		return
 	}
 	m := nve.Members[vni]
 	m.AssociateVRF = contains(c.fields, "associate-vrf")
-	if g := after(c.fields, "mcast-group"); g != "" {
-		m.McastGroup = g
+	if contains(c.fields, "mcast-group") {
+		m.McastGroup = p.mcastGroup(after(c.fields, "mcast-group"))
 	}
 	for _, o := range c.children {
 		switch {
@@ -225,7 +250,7 @@ func (p *configParser) nveMember(nve *device.NVE, c *node) {
 		case o.has("ingress-replication", "protocol", "bgp"):
 			m.IngressBGP = true
 		case o.has("mcast-group"):
-			m.McastGroup = o.arg(1)
+			m.McastGroup = p.mcastGroup(o.arg(1))
 		}
 	}
 	nve.Members[vni] = m
@@ -234,7 +259,7 @@ func (p *configParser) nveMember(nve *device.NVE, c *node) {
 func (p *configParser) evpn(n *node) {
 	for _, c := range n.children {
 		if c.has("no", "vni") {
-			if id, err := fabric.ParseVNI(c.arg(2)); err == nil {
+			if id, ok := p.overlayVNI(c.arg(2)); ok {
 				delete(p.cfg.EVPN, id)
 			}
 			continue
@@ -242,8 +267,8 @@ func (p *configParser) evpn(n *node) {
 		if !c.has("vni") {
 			continue
 		}
-		vni, err := fabric.ParseVNI(c.arg(1))
-		if err != nil {
+		vni, ok := p.overlayVNI(c.arg(1))
+		if !ok {
 			continue
 		}
 		e := p.cfg.EVPN[vni]
@@ -264,9 +289,14 @@ func (p *configParser) evpn(n *node) {
 }
 
 func (p *configParser) vpc(n *node) {
+	id := atoiStrict(n.arg(2))
+	if id < 1 {
+		p.malformed = true
+		return
+	}
 	d := p.cfg.VPC
-	if d == nil || d.ID != atoi(n.arg(2)) {
-		d = &device.VPCDomain{ID: atoi(n.arg(2))}
+	if d == nil || d.ID != id {
+		d = &device.VPCDomain{ID: id}
 	}
 	for _, c := range n.children {
 		switch {

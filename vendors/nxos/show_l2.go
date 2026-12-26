@@ -17,6 +17,8 @@ func parseVPC(st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
 	v := &device.VPCStatus{PeerLinks: []device.VPCLink{}, Members: []device.VPCMember{}}
 	section := "head"
+	expected := -1
+	st.VPC = nil
 	var cols columns
 	for line := range parse.Lines(text) {
 		raw := strings.TrimRight(line.Text, " ")
@@ -32,8 +34,12 @@ func parseVPC(st *device.State, text string) *result {
 			section = "note"
 		case section == "head" && vpcField.MatchString(t):
 			m := vpcField.FindStringSubmatch(t)
-			vpcHead(v, strings.ToLower(m[1]), strings.TrimSpace(m[2]))
-			r.header = true
+			key, value := strings.ToLower(m[1]), strings.TrimSpace(m[2])
+			if key == "number of vpcs configured" {
+				expected = atoiStrict(value)
+			}
+			vpcHead(v, key, value)
+			r.header = v.DomainID > 0
 		case section == "peer" && strings.HasPrefix(t, "id"):
 			cols, _ = newColumns(raw, "id", "Port", "Status", "Active vlans")
 		case section == "members" && strings.HasPrefix(t, "Id"):
@@ -49,6 +55,16 @@ func parseVPC(st *device.State, text string) *result {
 		}
 	}
 	if r.header {
+		if v.PeerStatus == "" || v.KeepaliveStatus == "" {
+			r.scan.Issue(IssueHeaderMissing, 0)
+		}
+		ids := map[int]bool{}
+		for _, m := range v.Members {
+			ids[m.ID] = true
+		}
+		if len(ids) != len(v.Members) || expected != len(ids) {
+			r.scan.Issue(IssueCountMismatch, 0)
+		}
 		st.VPC = v
 	}
 	return r
@@ -77,7 +93,7 @@ func vpcMemberRow(v *device.VPCStatus, c []string) bool {
 		}
 		return true
 	}
-	if atoiStrict(c[0]) < 0 {
+	if atoiStrict(c[0]) <= 0 || c[1] == "" || c[2] == "" || c[3] == "" {
 		return false
 	}
 	m := device.VPCMember{ID: atoi(c[0]), Up: c[2] == "up", Consistent: c[3] == "success", Reason: c[4], VLANs: c[5]}
@@ -92,9 +108,9 @@ func vpcHead(v *device.VPCStatus, key, val string) {
 	case "vpc domain id":
 		v.DomainID = atoi(strings.Fields(val + " 0")[0])
 	case "peer status":
-		v.PeerStatus, v.PeerOK = val, strings.Contains(lower, "formed ok")
+		v.PeerStatus, v.PeerOK = val, lower == "peer adjacency formed ok"
 	case "vpc keep-alive status":
-		v.KeepaliveStatus, v.KeepaliveOK = val, strings.Contains(lower, "peer is alive")
+		v.KeepaliveStatus, v.KeepaliveOK = val, lower == "peer is alive"
 	case "configuration consistency status":
 		v.ConsistencyOK = lower == "success"
 	case "per-vlan consistency status":

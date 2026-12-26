@@ -10,7 +10,7 @@ import (
 
 	"github.com/xuri/excelize/v2"
 
-	"github.com/gatework/fabric/provision"
+	"github.com/gatework/fabric/internal/provision"
 )
 
 func TestAssignmentWorkbookAndYAMLRoundTrip(t *testing.T) {

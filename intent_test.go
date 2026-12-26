@@ -189,3 +189,30 @@ regions:
 		t.Fatal("VXLAN leaf accepted without ASN")
 	}
 }
+
+func TestOverridePresenceSurvivesRoundTrip(t *testing.T) {
+	t.Parallel()
+	in := loadIntent(t)
+	a := in.Regions[0].Attachments[2]
+	a.Edge, a.Mode, a.MTU = new(false), new(fabric.PortAccess), new(0)
+	if err := in.Validate(); err == nil {
+		t.Fatal("access override with three template networks was ignored")
+	}
+	a.Networks = []fabric.VLAN{100}
+	body, err := fabric.EncodeIntent(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := fabric.DecodeIntent(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	region := decoded.Regions[0]
+	got := region.Spec(region.Attachments[2])
+	if got.Mode != fabric.PortAccess || got.Edge || got.MTU != 0 || len(got.Networks) != 1 {
+		t.Fatal(got)
+	}
+	if _, err = fabric.DecodeIntent(append(body, []byte("\n---\nschema: 999\n")...)); err == nil {
+		t.Fatal("ignored second document")
+	}
+}

@@ -21,12 +21,12 @@ import (
 	"github.com/gatework/netops/cli/cachecmd"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/inventory"
+	ndinventory "github.com/gatework/netops/inventory"
 	"github.com/gatework/netops/store/snapshot"
 	"github.com/gatework/netops/term"
 
 	"github.com/gatework/fabric/internal/bootstrap"
-	"github.com/gatework/fabric/internal/workflow"
+	inventory "github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/vendors/nxos"
 )
 
@@ -56,7 +56,7 @@ func newCache(e env, group cachecmd.Factory) *cobra.Command {
 	return parent
 }
 
-func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOptions, dims []evidence.Dimension) (*workflow.Fleet, error) {
+func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOptions, dims []evidence.Dimension) (*inventory.Fleet, error) {
 	ctx := cmd.Context()
 	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
 	profile, err := layout.ReadEnvironment(ctx, read.Environment, "")
@@ -77,7 +77,7 @@ func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOp
 	if err != nil {
 		return nil, err
 	}
-	inv, err := inventory.ReadFile(ctx, profile.Inventory)
+	inv, err := ndinventory.ReadFile(ctx, profile.Inventory)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +85,7 @@ func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOp
 	if read.Mode() == cache.ModeLive && (cmd.Name() == "check" || cmd.Name() == "status") {
 		region, _ := cmd.Flags().GetString("region")
 		name, _ := cmd.Flags().GetString("switch")
-		targets = workflow.ScopeInspection(inv.All(), intent, sel, region, name, ff.bits)
+		targets = inventory.ScopeInspection(inv.All(), intent, sel, region, name, ff.bits)
 	} else {
 		targets = nxosTargets(inv, sel)
 	}
@@ -99,11 +99,11 @@ func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOp
 			return nil, err
 		}
 	}
-	report, err := batch.Run(ctx, targets, batch.Options[workflow.Observation]{Task: readDevice})
+	report, err := batch.Run(ctx, targets, batch.Options[inventory.Observation]{Task: readDevice})
 	if err != nil {
 		return nil, err
 	}
-	f := workflow.LiveFleet(ctx, intent, ff.bits, report.Results, cmd.Name() == "diff")
+	f := inventory.LiveFleet(ctx, intent, ff.bits, report.Results, cmd.Name() == "diff")
 	f.SourceEnvironment = profile.Name
 	for _, row := range report.Results {
 		if row.State != batch.StateSucceeded {
@@ -146,7 +146,7 @@ func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Enviro
 	if override, _ := cmd.Flags().GetString("env-file"); override != "" {
 		p.EnvFile = override
 	}
-	inv, err := inventory.ReadFile(cmd.Context(), p.Inventory)
+	inv, err := ndinventory.ReadFile(cmd.Context(), p.Inventory)
 	if err != nil {
 		return err
 	}

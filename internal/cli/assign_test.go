@@ -14,13 +14,16 @@ import (
 
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/store/journal"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/governance"
-	"github.com/gatework/fabric/internal/workflow"
-	"github.com/gatework/fabric/plan"
-	"github.com/gatework/fabric/provision"
+	"github.com/gatework/fabric/internal/deploy"
+	inventory "github.com/gatework/fabric/internal/fleet"
+	"github.com/gatework/fabric/internal/governance"
+	"github.com/gatework/fabric/internal/plan"
+	"github.com/gatework/fabric/internal/provision"
+	"github.com/gatework/fabric/internal/review"
 	"github.com/gatework/netops/store/snapshot"
 )
 
@@ -40,14 +43,19 @@ func assignmentFixture(t *testing.T) (string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vpc, err := os.ReadFile("../../vendors/nxos/testdata/vpc.txt")
+	vpc, err := os.ReadFile("../../vendors/nxos/testdata/vpc_ready.txt")
 	if err != nil {
 		t.Fatal(err)
 	}
-	other := strings.NewReplacer("DC1-LEF01", "DC1-LEF02", ".0.11", ".0.12", ".0.12", ".0.11", ".100.11", ".100.12", ".100.12", ".100.11").Replace(string(leaf))
+	other := peerConfig(string(leaf))
 	for addr, cfg := range map[string]string{"198.51.100.11": string(leaf), "198.51.100.12": other, "192.0.2.8": "hostname OOB01\nvlan 100\n"} {
 		c := capture.Capture{Host: netip.MustParseAddr(addr)}
 		status := "Ethernet VLAN Type Mode Status Reason Speed Port\n"
+		if addr != "192.0.2.8" {
+			// Physical ports already declared by the original leaf intent.
+			status += "Eth1/3 1 eth access down Link not connected auto --\n" +
+				"Eth1/20 1 eth access down Link not connected auto --\n"
+		}
 		for _, port := range []string{"Ethernet1/8", "Ethernet1/9", "Ethernet1/10", "Ethernet1/11"} {
 			cfg += "\ninterface " + port + "\n  shutdown\n"
 			status += port + " 1 eth access down Link not connected auto --\n"
@@ -125,7 +133,7 @@ func TestServerWiringAcrossFormats(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &saved); err != nil {
 		t.Fatal(err)
 	}
-	b, err := workflow.ReadBundle(t.Context(), saved.Result.PlanPath)
+	b, err := review.ReadBundle(t.Context(), saved.Result.PlanPath)
 	if err != nil || !saved.Result.Saved || b.ID != saved.Result.PlanID || len(b.Wiring) != 3 || len(b.Waves) < 2 {
 		t.Fatalf("saved bundle %v: %v", b, err)
 	}
@@ -186,12 +194,12 @@ func TestAssignmentReplanChecksBothPeers(t *testing.T) {
 	if err := in.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	f, err := workflow.LoadSnapshot(t.Context(), dir, in, workflow.LoadOptions{Dimensions: workflow.AssignmentDimensions()})
+	f, err := inventory.LoadSnapshot(t.Context(), dir, in, inventory.LoadOptions{Dimensions: inventory.AssignmentDimensions()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := workflow.PlanRequest{Fleet: f, Switches: []string{first}}
-	if b, err := workflow.PlanContext(t.Context(), req); err == nil || b != nil {
+	req := review.PlanRequest{Fleet: f, Switches: []string{first}}
+	if b, err := review.PlanContext(t.Context(), req); err == nil || b != nil {
 		t.Fatalf("one-sided abbreviated vPC accepted: %v", err)
 	}
 	peer, err := f.Switch(second)
@@ -205,7 +213,7 @@ func TestAssignmentReplanChecksBothPeers(t *testing.T) {
 		}
 	}
 	req.Switches = []string{first, second}
-	b, err := workflow.PlanContext(t.Context(), req)
+	b, err := review.PlanContext(t.Context(), req)
 	if err != nil || len(b.Items) != 1 || b.Unchanged != 1 || len(b.Refused) != 0 {
 		t.Fatalf("one-sided repair with converged peer: %+v, %v", b, err)
 	}
@@ -213,33 +221,37 @@ func TestAssignmentReplanChecksBothPeers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := workflow.WriteBundle(t.Context(), st, b); err != nil {
+	if err := review.WriteBundle(t.Context(), st, b); err != nil {
 		t.Fatal(err)
 	}
-	saved, err := workflow.ReadBundle(t.Context(), st.Root())
+	saved, err := review.ReadBundle(t.Context(), st.Root())
 	if err != nil || saved.Items[0].Peer == nil || saved.Items[0].Peer.Device.Mgmt != peer.Mgmt {
 		t.Fatalf("lost unchanged peer baseline: %+v %v", saved, err)
 	}
 	drifted := peer.Config.Clone()
 	drifted.Fingerprint = "changed-after-review"
-	rep := workflow.Deploy(t.Context(), workflow.DeployRequest{Bundle: saved, Gate: governance.GateOptions{AckRisk: true},
-		Dial: func(mgmt netip.Addr) workflow.Switch {
+	attempt, err := journal.StartAttempt(t.Context(), t.TempDir(), saved.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := deploy.Deploy(t.Context(), deploy.Request{Bundle: saved, Attempt: attempt.ID, Journal: attempt, Gate: governance.GateOptions{AckRisk: true},
+		Dial: func(mgmt netip.Addr) deploy.Switch {
 			if mgmt != peer.Mgmt {
 				t.Errorf("reached writing switch %v before guarding unchanged peer", mgmt)
 			}
 			return &unchangedPeer{cfg: drifted}
 		}})
-	if len(rep.Results) != 1 || rep.Results[0].Outcome != workflow.OutcomeDrifted || rep.Results[0].Checkpoint != "" {
+	if len(rep.Results) != 1 || rep.Results[0].Outcome != deploy.OutcomeDrifted || rep.Results[0].Checkpoint != "" {
 		t.Fatalf("changed peer allowed deployment: %+v", rep)
 	}
 	peer.Config.Interfaces["Ethernet1/88"] = device.Interface{Kind: device.KindEthernet, ChannelGroup: 78, Layer2: true}
-	if b, err := workflow.PlanContext(t.Context(), req); err == nil || b != nil {
+	if b, err := review.PlanContext(t.Context(), req); err == nil || b != nil {
 		t.Fatalf("accepted foreign bundle member on unchanged peer: %v", err)
 	}
 }
 
 type unchangedPeer struct {
-	workflow.Switch
+	deploy.Switch
 	cfg *device.Config
 }
 

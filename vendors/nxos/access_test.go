@@ -7,7 +7,7 @@ import (
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/plan"
+	"github.com/gatework/fabric/internal/plan"
 	"github.com/gatework/fabric/vendors/nxos"
 )
 
@@ -24,7 +24,7 @@ func TestAccessAssignmentRoundTrip(t *testing.T) {
 				}
 				sw := &fabric.Switch{Name: "A", Role: fabric.RoleOOB}
 				p := &fabric.AccessPolicy{STP: "edge"}
-				a := &fabric.Attachment{Kind: kind, Mode: mode, Switch: "A", Description: "server", Networks: []fabric.VLAN{100}, Access: p}
+				a := &fabric.Attachment{Kind: kind, Mode: new(mode), Switch: "A", Description: "server", Networks: []fabric.VLAN{100}, Access: p}
 				if mode == fabric.PortTrunk {
 					a.Networks = append(a.Networks, 200)
 					p.NativeVLAN = 100

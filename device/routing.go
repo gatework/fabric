@@ -28,7 +28,7 @@ func (b *BGP) clone() *BGP {
 	out.Neighbors = clonePeers(b.Neighbors)
 	out.VRFs = make(map[string]BGPVRF, len(b.VRFs))
 	for k, v := range b.VRFs {
-		out.VRFs[k] = v.clone()
+		out.VRFs[k] = v.Clone()
 	}
 	return &out
 }
@@ -73,7 +73,8 @@ type BGPVRF struct {
 	Neighbors        map[string]BGPPeer `json:"neighbors,omitempty"`
 }
 
-func (v BGPVRF) clone() BGPVRF {
+// Clone returns a BGP VRF with independent policies and neighbors.
+func (v BGPVRF) Clone() BGPVRF {
 	v.Redistribute = maps.Clone(v.Redistribute)
 	v.Networks = slices.Clone(v.Networks)
 	v.Neighbors = clonePeers(v.Neighbors)

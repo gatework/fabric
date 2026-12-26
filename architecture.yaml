@@ -1,32 +1,37 @@
 # fabric import boundaries (STANDARD.md ARC-1), enforced by archcheck in `make check`.
-# Direction: cmd -> internal/cli -> internal/bootstrap -> internal/workflow
+# Direction: cmd -> internal/cli -> internal/bootstrap -> internal/{deploy,review,assure,fleet}
 #            -> rollout/check/adopt -> plan/baseline -> device -> fabric;
 #            vendors and adapters point inward.
 declared:
+  - ./observation
+  - ./review
   - ./operator
   - .
   - ./device
-  - ./plan
-  - ./baseline
-  - ./adopt
-  - ./numbering
-  - ./status
-  - ./endpoint
-  - ./topology
-  - ./maintenance
-  - ./reach
-  - ./delta
-  - ./capacity
-  - ./governance
-  - ./provision
-  - ./check
-  - ./rollout
-  - ./report
+  - ./internal/plan
+  - ./internal/baseline
+  - ./internal/adopt
+  - ./internal/numbering
+  - ./internal/status
+  - ./internal/endpoint
+  - ./internal/topology
+  - ./internal/maintenance
+  - ./internal/reach
+  - ./internal/delta
+  - ./internal/capacity
+  - ./internal/governance
+  - ./internal/provision
+  - ./internal/check
+  - ./internal/rollout
+  - ./internal/report
   - ./vendors/nxos
   - ./adapter/snapshot
   - ./adapter/netconnector
   - ./internal/bootstrap
-  - ./internal/workflow
+  - ./internal/fleet
+  - ./internal/assure
+  - ./internal/review
+  - ./internal/deploy
   - ./internal/cli
   - ./internal/corpus
   - ./internal/parallel
@@ -35,9 +40,21 @@ declared:
 
 rules:
   - name: domain packages stay free of I/O
-    packages: [., ./device, ./plan, ./baseline, ./adopt, ./check, ./rollout, ./report, ./numbering, ./provision, ./status, ./endpoint, ./topology, ./maintenance, ./reach, ./delta, ./capacity, ./governance, ./vendors/...]
+    packages: [., ./device, ./review, ./observation, ./internal/plan, ./internal/baseline, ./internal/adopt, ./internal/check, ./internal/rollout, ./internal/report, ./internal/numbering, ./internal/provision, ./internal/status, ./internal/endpoint, ./internal/topology, ./internal/maintenance, ./internal/reach, ./internal/delta, ./internal/capacity, ./internal/governance, ./vendors/...]
     deny: [os, os/exec, io/fs, net, net/http, database/sql, path/filepath, syscall,
-           github.com/gatework/net-connector/..., github.com/gatework/go-expect/...]
+           github.com/gatework/net-connector/..., github.com/gatework/expect/...]
+
+  - name: public observations read only parsed facts and assessments
+    packages: [./observation]
+    only_local: [., ./device, ./vendors/nxos, ./internal/check, ./internal/capacity]
+
+  - name: public review accepts constrained increments only
+    packages: [./review]
+    only_local: [., ./device, ./internal/plan, ./vendors/nxos]
+
+  - name: operator does not hold device sessions
+    packages: [./operator]
+    deny: [./adapter/netconnector, github.com/gatework/net-connector/..., github.com/gatework/expect/...]
 
   - name: the intent model is the base
     packages: [.]
@@ -48,64 +65,64 @@ rules:
     only_local: [.]
 
   - name: planning works on intent and observation
-    packages: [./plan]
+    packages: [./internal/plan]
     only_local: [., ./device]
 
   - name: baselines plan through the planner
-    packages: [./baseline]
-    only_local: [., ./device, ./plan]
+    packages: [./internal/baseline]
+    only_local: [., ./device, ./internal/plan]
 
   - name: adoption reads observation into intent
-    packages: [./adopt]
+    packages: [./internal/adopt]
     only_local: [., ./device]
 
   - name: numbering is pure allocation
-    packages: [./numbering]
+    packages: [./internal/numbering]
     deny: [./...]
 
   - name: provisioning edits intent with allocation, never plans or renders
-    packages: [./provision]
-    only_local: [., ./device, ./numbering]
+    packages: [./internal/provision]
+    only_local: [., ./device, ./internal/numbering]
 
   - name: governance classifies plans without devices
-    packages: [./governance]
-    only_local: [., ./plan, ./device]
+    packages: [./internal/governance]
+    only_local: [., ./internal/plan, ./device]
 
   - name: views of the observed fabric depend on the models only
-    packages: [./status, ./endpoint, ./topology, ./capacity]
+    packages: [./internal/status, ./internal/endpoint, ./internal/topology, ./internal/capacity]
     only_local: [., ./device]
 
   - name: maintenance impact reads the topology audit and the observed switches
-    packages: [./maintenance]
-    only_local: [., ./device, ./topology]
+    packages: [./internal/maintenance]
+    only_local: [., ./device, ./internal/topology]
 
   - name: path traces read endpoints, the topology audit and the observed switches
-    packages: [./reach]
-    only_local: [., ./device, ./endpoint, ./topology]
+    packages: [./internal/reach]
+    only_local: [., ./device, ./internal/endpoint, ./internal/topology]
 
   - name: collection comparisons read the observed model only
-    packages: [./delta]
+    packages: [./internal/delta]
     only_local: [., ./device]
 
   - name: checks assess observation against intent and baseline
-    packages: [./check]
-    only_local: [., ./device, ./plan, ./baseline, ./endpoint, ./topology, ./capacity]
+    packages: [./internal/check]
+    only_local: [., ./device, ./internal/plan, ./internal/baseline, ./internal/endpoint, ./internal/topology, ./internal/capacity]
 
   - name: rollout schedules plans without syntax
-    packages: [./rollout]
-    only_local: [., ./device, ./plan]
+    packages: [./internal/rollout]
+    only_local: [., ./device, ./internal/plan]
 
   - name: reports describe results without device syntax
-    packages: [./report]
-    only_local: [., ./device, ./plan, ./baseline, ./adopt, ./check, ./rollout, ./provision, ./status, ./endpoint, ./topology, ./capacity, ./governance]
+    packages: [./internal/report]
+    only_local: [., ./device, ./internal/plan, ./internal/baseline, ./internal/adopt, ./internal/check, ./internal/rollout, ./internal/provision, ./internal/status, ./internal/endpoint, ./internal/topology, ./internal/capacity, ./internal/governance]
 
   - name: vendors own device syntax
     packages: [./vendors/...]
-    only_local: [., ./device, ./plan]
+    only_local: [., ./device, ./internal/plan]
 
   - name: adapters depend only on the observed model and vendors
     packages: [./adapter/...]
-    only_local: [., ./device, ./plan, ./vendors/nxos]
+    only_local: [., ./device, ./internal/plan, ./vendors/nxos]
 
   - name: only the netconnector adapter talks to devices
     packages: [./adapter/snapshot]
@@ -116,8 +133,20 @@ rules:
     deny: [./...]
 
   - name: workflows do not reach the command line
-    packages: [./internal/workflow, ./internal/bootstrap]
+    packages: [./internal/deploy, ./internal/review, ./internal/fleet, ./internal/assure, ./internal/bootstrap]
     deny: [./internal/cli, ./cmd/..., github.com/spf13/...]
+
+  - name: fleet has no dependency on approval or execution
+    packages: [./internal/fleet]
+    deny: [./internal/deploy, ./internal/review, ./internal/assure, ./internal/bootstrap]
+
+  - name: assessment and review cannot deploy or open sessions
+    packages: [./internal/assure, ./internal/review]
+    deny: [./internal/deploy, ./internal/bootstrap, ./adapter/netconnector, github.com/gatework/net-connector/connector]
+
+  - name: deployment never imports presentation
+    packages: [./internal/deploy]
+    deny: [./internal/bootstrap, ./internal/assure]
 
   - name: commands only wire the cli package
     packages: [./cmd/...]

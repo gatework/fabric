@@ -10,7 +10,7 @@ import (
 
 	"github.com/xuri/excelize/v2"
 
-	"github.com/gatework/fabric/provision"
+	"github.com/gatework/fabric/internal/provision"
 )
 
 const (
@@ -19,7 +19,7 @@ const (
 	bookRowsLimit = 10000
 )
 
-var linkHeadings = []string{"接线组", "服务器", "平面", "接入方式", "模式", "VLAN", "Native VLAN", "MTU", "STP", "成员 STP", "聚合模式", "端口描述", "聚合号", "全 VLAN", "确认全 VLAN", "待处理差异"}
+var linkHeadings = []string{"接线组", "服务器", "平面", "接入方式", "模式", "VLAN", "Native VLAN", "MTU", "STP", "成员 STP", "聚合模式", "端口描述", "聚合号", "全 VLAN", "确认全 VLAN", "待处理差异", "端口模板", "边缘端口"}
 var memberHeadings = []string{"接线组", "目标交换机", "物理端口", "服务器网卡", "预期 MAC", "预期邻居", "成员口描述", "所属服务器"}
 
 func encodeAssignmentBook(sheet provision.AssignmentSheet) ([]byte, error) {
@@ -34,8 +34,12 @@ func encodeAssignmentBook(sheet provision.AssignmentSheet) ([]byte, error) {
 	links := [][]string{linkHeadings}
 	members := [][]string{memberHeadings}
 	for _, l := range sheet.Links {
+		edge := ""
+		if l.Edge != nil {
+			edge = strconv.FormatBool(*l.Edge)
+		}
 		links = append(links, []string{l.ID, l.Server, l.Plane, l.Kind, l.Mode, l.VLANs, optionalNumber(l.NativeVLAN), optionalNumber(l.MTU), l.STP, l.MemberSTP, l.ChannelMode,
-			l.Description, optionalNumber(l.PortChannel), strconv.FormatBool(l.AllVLANs), strconv.FormatBool(l.ConfirmAll), strings.Join(l.Issues, "\n")})
+			l.Description, optionalNumber(l.PortChannel), strconv.FormatBool(l.AllVLANs), strconv.FormatBool(l.ConfirmAll), strings.Join(l.Issues, "\n"), l.Profile, edge})
 		for _, m := range l.Members {
 			members = append(members, []string{l.ID, m.Switch, m.Port, m.NIC, m.ExpectedMAC, m.ExpectedNeighbor, m.Description, l.Server})
 		}
@@ -152,7 +156,14 @@ func decodeAssignmentBook(raw []byte) (provision.AssignmentSheet, error) {
 
 func excelLink(source string, r []string) (provision.AccessLink, error) {
 	l := provision.AccessLink{Source: source, ID: r[0], Server: r[1], Plane: r[2], Kind: r[3], Mode: r[4], VLANs: r[5],
-		STP: r[8], MemberSTP: r[9], ChannelMode: r[10], Description: r[11]}
+		STP: r[8], MemberSTP: r[9], ChannelMode: r[10], Description: r[11], Profile: r[16]}
+	if r[17] != "" {
+		edge, err := strconv.ParseBool(r[17])
+		if err != nil {
+			return l, fmt.Errorf("%s: invalid edge value", source)
+		}
+		l.Edge = new(edge)
+	}
 	for _, f := range []struct {
 		col   int
 		value *int

@@ -1,0 +1,20 @@
+#!/bin/sh
+# Validate sibling APIs without changing the release graph or the user's workspace.
+set -eu
+go=${GO:-go}
+root=$(pwd -P)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/fabric-integration.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+tmp=$(cd "$tmp" && pwd -P)
+export GOWORK="$tmp/go.work"
+unset FABRIC_CORPUS FABRIC_SYNTH_OUT
+# archcheck expects "go list -m" to identify just the module being audited.
+"$go" work init "$root"
+for module in expect net-connector netops; do
+    "$go" work edit "-replace=github.com/gatework/$module=$root/../$module"
+done
+"$go" list -m -f '{{.Path}} {{.Dir}}' github.com/gatework/fabric \
+    github.com/gatework/netops github.com/gatework/net-connector github.com/gatework/expect
+# Tidy always checks the standalone graph and belongs to make check.
+"${MAKE:-make}" --no-print-directory GOWORK="$GOWORK" standard fmt vet lint arch test vuln fuzz

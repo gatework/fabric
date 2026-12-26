@@ -11,8 +11,8 @@ import (
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/internal/bootstrap"
-	"github.com/gatework/fabric/internal/workflow"
-	"github.com/gatework/fabric/provision"
+	inventory "github.com/gatework/fabric/internal/fleet"
+	"github.com/gatework/fabric/internal/provision"
 )
 
 func newTemplate(e env) *cobra.Command {
@@ -35,7 +35,7 @@ func newTemplate(e env) *cobra.Command {
 					return exit(ExitError, "意图文件：%s", err)
 				}
 			}
-			fleet, err := workflow.LoadSnapshot(cmd.Context(), snapshot, in, workflow.LoadOptions{Set: e.sets[snapshot], Dimensions: workflow.ConfigOnly()})
+			fleet, err := inventory.LoadSnapshot(cmd.Context(), snapshot, in, inventory.LoadOptions{Set: e.sets[snapshot], Dimensions: inventory.ConfigOnly()})
 			if err != nil {
 				return exit(ExitIncomplete, "读取备份：%s", err)
 			}

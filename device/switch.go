@@ -39,7 +39,7 @@ type Identity struct {
 	// Region and Role come from the intent or inventory; they are empty for
 	// a switch nobody declared.
 	Region string      `json:"region,omitempty"`
-	Role   fabric.Role `json:"role"`
+	Role   fabric.Role `json:"role,omitzero"`
 	Model  string      `json:"model,omitempty"`
 }
 

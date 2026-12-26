@@ -13,9 +13,9 @@ import (
 	"github.com/gatework/netops/diff"
 	"github.com/gatework/netops/term"
 
-	"github.com/gatework/fabric/delta"
+	"github.com/gatework/fabric/internal/assure"
 	"github.com/gatework/fabric/internal/bootstrap"
-	"github.com/gatework/fabric/internal/workflow"
+	"github.com/gatework/fabric/internal/delta"
 )
 
 func newDiff(e env) *cobra.Command {
@@ -34,7 +34,7 @@ func newDiff(e env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			req := workflow.DiffRequest{From: from, To: ff.snapshot, FromSet: e.sets[from], ToSet: e.sets[ff.snapshot], Intent: in, SubnetBits: ff.bits, Switch: only}
+			req := assure.DiffRequest{From: from, To: ff.snapshot, FromSet: e.sets[from], ToSet: e.sets[ff.snapshot], Intent: in, SubnetBits: ff.bits, Switch: only}
 			if cmd.Flags().Changed("select") || cmd.Flags().Changed("exclude") {
 				sel, err := ncli.DeviceSelector(cmd)
 				if err != nil {
@@ -52,7 +52,7 @@ func newDiff(e env) *cobra.Command {
 				}
 				freshness = req.Current.Freshness
 			}
-			rep, err := workflow.Diff(cmd.Context(), req)
+			rep, err := assure.Diff(cmd.Context(), req)
 			if err != nil {
 				return err
 			}

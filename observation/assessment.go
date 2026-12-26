@@ -1,0 +1,97 @@
+package observation
+
+import (
+	"context"
+	"errors"
+
+	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/evidence"
+
+	"github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/internal/capacity"
+	"github.com/gatework/fabric/internal/check"
+	"github.com/gatework/fabric/vendors/nxos"
+)
+
+// Platform identifies the supported device profile.
+const Platform = nxos.Platform
+
+// Probe returns the required read command. No command is needed when the
+// configuration proves the corresponding feature absent.
+func Probe(sw *device.Switch, dim evidence.Dimension) (string, error) {
+	if sw == nil {
+		return "", errors.New("observation: switch is required")
+	}
+	if sw.Configured() && nxos.Absent(sw.Config, dim) {
+		return "", nil
+	}
+	return (nxos.Profile{}).Command(dim)
+}
+
+// Record adds a single response to the observation under construction.
+func Record(ctx context.Context, sw *device.Switch, dim evidence.Dimension, raw string) error {
+	command, err := Probe(sw, dim)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if command == "" {
+		nxos.Observe(ctx, sw, dim, "")
+		return nil
+	}
+	nxos.Observe(ctx, sw, dim, nxos.Text(ctx, capture.Output{Command: command, Raw: raw}))
+	if dim == device.DimConfig && sw.Has(dim) && (sw.Config == nil || sw.Config.Hostname == "") {
+		sw.Coverage = sw.Coverage.With(dim, evidence.StatusFailed)
+		if sw.Issues == nil {
+			sw.Issues = make(map[evidence.Dimension][]evidence.Issue)
+		}
+		sw.Issues[dim] = append(sw.Issues[dim], evidence.Issue{Code: nxos.IssueConfigMalformed})
+	}
+	return ctx.Err()
+}
+
+// Report separates per-fabric findings from switch findings.
+type Report struct {
+	Fabrics  map[string]assess.Assessment `json:"fabrics"`
+	Switches map[string]assess.Assessment `json:"switches"`
+}
+
+// Assess evaluates only the dimensions available on the supplied switches.
+func Assess(ctx context.Context, name string, switches []*device.Switch) (Report, error) {
+	a, err := check.NewAssessor(assess.Policy{}, nxos.Profile{})
+	if err != nil {
+		return Report{}, err
+	}
+	r, err := a.Run(ctx, []*check.Fabric{{Name: name, Switches: switches}})
+	return Report{Fabrics: r.Fabrics, Switches: r.Switches}, err
+}
+
+// Usage reports one measured resource, with a negative total for unknown capacity.
+type Usage capacity.Usage
+
+// Capacity returns the applicable resource counters with complete evidence.
+func Capacity(sw *device.Switch) []Usage {
+	if sw == nil || !sw.Configured() {
+		return nil
+	}
+	scale := capacity.Compute("", nil, []*device.Switch{sw}, capacity.Limits{}).Switches[0]
+	out := []Usage{Usage(scale.VLANs), Usage(scale.PortChannels)}
+	if sw.Has(device.DimInterfaces) {
+		out = append(out, Usage(scale.Ports))
+	}
+	for _, u := range []capacity.Usage{scale.MACs, scale.NVEPeers} {
+		if u.Used >= 0 {
+			out = append(out, Usage(u))
+		}
+	}
+	return out
+}
+
+// Findings returns fabric and switch findings in stable order.
+func (r Report) Findings() []assess.Finding { return check.Report(r).Findings() }
+
+// Incomplete reports a rule without sufficient evidence or a failed check.
+func (r Report) Incomplete() bool { return check.Report(r).Incomplete() }

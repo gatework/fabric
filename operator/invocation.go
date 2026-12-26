@@ -26,6 +26,8 @@ type invocation struct {
 	environment     string
 	extra, operands []string
 	refs            map[string]string
+	staged          map[string]string
+	layout          bootstrap.Env
 }
 
 func (s scope) prepare(ctx context.Context, t task, in map[string]any) (*invocation, map[string]any, error) {
@@ -43,7 +45,7 @@ func (s scope) prepare(ctx context.Context, t task, in map[string]any) (*invocat
 		s.environment = name
 		s.artifacts = filepath.Join(layout.EnvironmentDir(name), "artifacts")
 	}
-	c := &invocation{ctx: ctx, input: in, task: t, environment: cmp.Or(s.environment, "default"), files: artifact.New(s.artifacts, "fabric", artifact.Options{PreserveTimes: true}), refs: map[string]string{}}
+	c := &invocation{ctx: ctx, staged: map[string]string{}, layout: layout, input: in, task: t, environment: cmp.Or(s.environment, "default"), files: artifact.New(s.artifacts, "fabric", artifact.Options{PreserveTimes: true}), refs: map[string]string{}}
 	args := maps.Clone(in)
 	delete(args, "environment")
 	for field := range t.fields {
@@ -69,6 +71,11 @@ func (s scope) prepare(ctx context.Context, t task, in map[string]any) (*invocat
 			return nil, nil, fmt.Errorf("%w: %w", errArgument, err)
 		}
 		c.refs[local] = ref
+		c.staged[field] = local
+		if t.direct != nil {
+			delete(args, field)
+			continue
+		}
 		if field == "file" && (kind == artifact.DirectoryOnly || strings.HasPrefix(t.path, "settings.")) {
 			c.operands = append(c.operands, local)
 		} else {

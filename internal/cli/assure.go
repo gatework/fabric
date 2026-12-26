@@ -15,14 +15,15 @@ import (
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/term"
 
-	"github.com/gatework/fabric/capacity"
-	"github.com/gatework/fabric/check"
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/endpoint"
+	"github.com/gatework/fabric/internal/assure"
 	"github.com/gatework/fabric/internal/bootstrap"
-	"github.com/gatework/fabric/internal/workflow"
-	"github.com/gatework/fabric/report"
-	"github.com/gatework/fabric/status"
+	"github.com/gatework/fabric/internal/capacity"
+	"github.com/gatework/fabric/internal/check"
+	"github.com/gatework/fabric/internal/endpoint"
+	inventory "github.com/gatework/fabric/internal/fleet"
+	"github.com/gatework/fabric/internal/report"
+	"github.com/gatework/fabric/internal/status"
 )
 
 func newStatus(e env) *cobra.Command {
@@ -33,13 +34,13 @@ func newStatus(e env) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "status",
 		Short: "全网健康总览：控制面指标、合规偏差与健康评分（证据不完整显示未知）",
-		RunE: ff.query(e, nil, func(cmd *cobra.Command, _ []string, fleet *workflow.Fleet) error {
+		RunE: ff.query(e, nil, func(cmd *cobra.Command, _ []string, fleet *inventory.Fleet) error {
 
 			base, err := bootstrap.ReadBaseline(basePath)
 			if err != nil {
 				return err
 			}
-			rep, findings, err := workflow.Status(cmd.Context(), workflow.CheckRequest{Fleet: fleet, Baseline: base, Region: region})
+			rep, findings, err := assure.Status(cmd.Context(), assure.CheckRequest{Fleet: fleet, Baseline: base, Region: region})
 			if err != nil {
 				return err
 			}
@@ -148,8 +149,8 @@ func newLocate(e env) *cobra.Command {
 		Use:   "locate MAC|IP",
 		Short: "终端定位：MAC 或 IP 接在哪台交换机哪个端口，被哪些 VTEP 学到",
 		Args:  cobra.ExactArgs(1),
-		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimMACs, device.DimL2Routes, device.DimMACIPs}, func(cmd *cobra.Command, args []string, fleet *workflow.Fleet) error {
-			res := workflow.Endpoints(fleet).Lookup(args[0])
+		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimMACs, device.DimL2Routes, device.DimMACIPs}, func(cmd *cobra.Command, args []string, fleet *inventory.Fleet) error {
+			res := assure.Endpoints(fleet).Lookup(args[0])
 			if asJSON {
 				if err := ncli.WriteCommandResult(cmd, res, fleet.Freshness); err != nil {
 					return err
@@ -213,8 +214,8 @@ func newCapacity(e env) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "capacity",
 		Short: "容量：区域资源池与单机规模（VLAN、端口、MAC 表、NVE 对端、聚合）",
-		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs, device.DimNVEPeers}, func(cmd *cobra.Command, _ []string, fleet *workflow.Fleet) error {
-			regions := workflow.Capacity(fleet, region, lim)
+		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs, device.DimNVEPeers}, func(cmd *cobra.Command, _ []string, fleet *inventory.Fleet) error {
+			regions := assure.Capacity(fleet, region, lim)
 			if asJSON {
 				return ncli.WriteCommandResult(cmd, regions, fleet.Freshness)
 			}

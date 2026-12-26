@@ -19,7 +19,7 @@ import (
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
 
-	"github.com/gatework/fabric/internal/workflow"
+	inventory "github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/vendors/nxos"
 )
 
@@ -62,7 +62,7 @@ func TestCollectBatchInterrupted(t *testing.T) {
 	}
 	var report struct {
 		Result struct {
-			Devices []workflow.CollectResult
+			Devices []inventory.CollectResult
 			Path    string
 		}
 	}
@@ -73,12 +73,12 @@ func TestCollectBatchInterrupted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var saved struct{ Devices []workflow.CollectResult }
+	var saved struct{ Devices []inventory.CollectResult }
 	if err := json.Unmarshal(data, &saved); err != nil || !reflect.DeepEqual(saved.Devices, report.Result.Devices) {
 		t.Fatalf("interrupted batch summary lost target outcomes: %v", err)
 	}
 	for _, row := range report.Result.Devices {
-		if row.Error == "" && row.Succeeded == 1 && row.Rejected == 1 && len(row.Failures) == 1 && row.Failures[0] == (workflow.CommandFailure{Command: vrf[1], Code: failure.CodeRejected}) {
+		if row.Error == "" && row.Succeeded == 1 && row.Rejected == 1 && len(row.Failures) == 1 && row.Failures[0] == (inventory.CommandFailure{Command: vrf[1], Code: failure.CodeRejected}) {
 			return
 		}
 	}
@@ -91,7 +91,7 @@ func TestCollectSnapshotDirectoryOnOwnLine(t *testing.T) {
 	e := testEnv(&out, &diag)
 	cmd := &cobra.Command{Use: "collect"}
 	path := t.TempDir()
-	if err := reportCollection(cmd, e, path, []workflow.CollectResult{{Succeeded: 1}}); err != nil {
+	if err := reportCollection(cmd, e, path, []inventory.CollectResult{{Succeeded: 1}}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasSuffix(out.String(), "\n快照目录 "+path+"\n") {

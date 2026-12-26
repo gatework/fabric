@@ -149,7 +149,7 @@ func TestEnvironmentQueryUsesSelectedDimensionsAndSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := time.Now().UTC().Add(-time.Minute)
-	c := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{
+	c := capture.Capture{Host: d.Mgmt, DeviceKey: cache.DeviceKey(d, d.Labels["view"]), Outputs: []capture.Output{
 		{Command: "show running-config", Raw: "hostname lab", RecordedAt: at},
 		{Command: "show interface brief", Raw: "Ethernet VLAN Type Mode Status Reason Speed Port\n", RecordedAt: at.Add(time.Second)},
 		{Command: "show mac address-table", Raw: "VLAN MAC Address Type age Secure NTFY Ports\n", RecordedAt: at.Add(time.Second)},

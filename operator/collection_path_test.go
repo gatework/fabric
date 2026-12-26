@@ -6,15 +6,18 @@ import (
 	"net/netip"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/evidence"
-
+	observed "github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/internal/synth"
 	"github.com/gatework/fabric/operator"
+	"github.com/gatework/fabric/vendors/nxos"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store/environment"
 )
 
@@ -46,7 +49,10 @@ interface Ethernet1/1
 	save("later", m)
 	trace := func(path, id string, sel device.Selector) operator.CollectionPath {
 		t.Helper()
-		res, err := operator.TraceCollection(ctx, path, id, "192.0.2.101", "192.0.2.102", "a", "b", sel)
+		res, err := operator.TraceCollection(ctx, operator.TraceCollectionRequest{
+			DBPath: path, CollectionID: id, Selector: sel,
+			Source: "192.0.2.101", Destination: "192.0.2.102", SrcVRF: "a", DstVRF: "b",
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -74,7 +80,61 @@ interface Ethernet1/1
 	if got = trace(pub, "original", device.Selector{}); got.Status != "partial" || !slices.Contains(got.Issues, evidence.CollectionGap{Code: "private_evidence_unavailable"}) {
 		t.Fatalf("public export: %+v", got)
 	}
-	if _, err := operator.TraceCollection(ctx, p, "unknown", "a", "b", "", "", device.Selector{}); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := operator.TraceCollection(ctx, operator.TraceCollectionRequest{DBPath: p, CollectionID: "unknown", Source: "a", Destination: "b"}); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("unknown collection: %v", err)
+	}
+}
+
+func TestHistoricalPathRequiresPinnedTopology(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "lab.sqlite")
+	db, err := environment.OpenWriter(ctx, path, "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	at := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	f := synth.Generate(synth.Spec{Regions: 1, Spines: 2, Leaves: 6, Networks: 4, LocalHosts: 5, RemoteHosts: 20})
+	trace := func(id string, peerDown bool) operator.CollectionPath {
+		t.Helper()
+		col := environment.Collection{ID: id, Module: "fabric", Started: at, Finished: at}
+		for _, sw := range f.Intent.Regions[0].Switches {
+			d := device.Device{ID: sw.Name, Name: sw.Name, Mgmt: sw.Mgmt.Addr, Platform: nxos.Platform}
+			rc := cache.Receipt{Device: d, Source: cache.SourceStored, Stored: true}
+			c := capture.Capture{Host: d.Mgmt, DeviceKey: rc.DeviceKey()}
+			for _, p := range nxos.Probes() {
+				body, ok := f.Outputs[d.Mgmt][p.Command]
+				if !ok {
+					continue
+				}
+				if peerDown && p.Dimension == observed.DimNVEPeers {
+					body = strings.ReplaceAll(body, " Up ", " Down ")
+				}
+				c.Outputs = append(c.Outputs, capture.Output{Command: p.Command, Raw: body, RecordedAt: at})
+			}
+			col.Devices = append(col.Devices, environment.Member{Device: d, Receipt: rc, Capture: c})
+		}
+		if err := db.Save(ctx, col); err != nil {
+			t.Fatal(err)
+		}
+		r, err := operator.TraceCollection(ctx, operator.TraceCollectionRequest{
+			DBPath: path, CollectionID: id, Source: "10.0.10.2", Destination: "10.0.10.6",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(r.Issues, evidence.CollectionGap{Code: "topology_unavailable"}) {
+			t.Fatalf("missing historical topology gap: %v, hops %v", r.Issues, r.Trace.Hops)
+		}
+		return r
+	}
+	got := trace("original", false)
+	if got.Status != "partial" || got.Trace.Verdict != operator.PathVerdictUnknown || got.Trace.Break != nil || len(got.Trace.Spines) != 0 || len(got.SourceCandidates.Attached) == 0 {
+		t.Fatalf("unverified path: %+v", got.Trace)
+	}
+	got = trace("broken", true)
+	if got.Status != "findings" || got.Trace.Verdict != operator.PathVerdictFail || got.Trace.Break == nil || got.Trace.Break.Verdict != operator.PathVerdictFail {
+		t.Fatalf("confirmed failure masked by incomplete topology: %+v", got.Trace)
 	}
 }

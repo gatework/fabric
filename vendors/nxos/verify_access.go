@@ -8,7 +8,7 @@ import (
 	"github.com/gatework/netops/parse"
 
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/plan"
+	"github.com/gatework/fabric/internal/plan"
 )
 
 // VerifyAccessCommands parses the rendered server-port changes against a copy
@@ -55,6 +55,9 @@ func VerifyCommands(ctx context.Context, baseline *device.Config, ops []plan.Op)
 	}
 	p := configParser{cfg: baseline.Clone(), replay: true}
 	p.parse(content)
+	if p.malformed {
+		return fmt.Errorf("%w: invalid rendered overlay configuration", ErrMalformed)
+	}
 	for _, op := range ops {
 		if err := op.Holds(p.cfg); err != nil {
 			return fmt.Errorf("nxos: rendered commands: %w", err)

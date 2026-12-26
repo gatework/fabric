@@ -7,8 +7,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/fabric/governance"
-	"github.com/gatework/fabric/internal/workflow"
+	"github.com/gatework/fabric/internal/governance"
+	"github.com/gatework/fabric/internal/review"
 )
 
 // recordFlags collect the change record of a plan.
@@ -61,7 +61,7 @@ func (f *gateFlags) options() governance.GateOptions {
 	return governance.GateOptions{AckRisk: f.ackRisk, Emergency: f.emergency, Reason: f.reason, RequireTicket: f.requireTicket}
 }
 
-func printGovernance(e env, b *workflow.Bundle) {
+func printGovernance(e env, b *review.Bundle) {
 	w := e.stdout
 	r := b.Risk
 	_, _ = fmt.Fprintf(w, "变更等级：%s（%d 台交换机，%d 个区域，影响在线终端约 %d 个）\n", r.Class, r.Switches, r.Regions, r.Endpoints)
@@ -90,7 +90,7 @@ func printGovernance(e env, b *workflow.Bundle) {
 	}
 }
 
-func impactText(it *workflow.Item) string {
+func impactText(it *review.Item) string {
 	im := it.Impact
 	var parts []string
 	if len(im.VLANs) > 0 {

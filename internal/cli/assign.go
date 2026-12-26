@@ -4,15 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/fabric"
-	"github.com/gatework/fabric/internal/workflow"
-	"github.com/gatework/fabric/provision"
+	inventory "github.com/gatework/fabric/internal/fleet"
+	"github.com/gatework/fabric/internal/provision"
+	"github.com/gatework/fabric/internal/review"
 )
 
 type assignFlags struct {
@@ -20,7 +20,7 @@ type assignFlags struct {
 	file, sw, port, mac, neighbor string
 	members                       []string
 	link                          provision.AccessLink
-	save                          bool
+	save, extend, edge            bool
 }
 
 func newAssign(e env) *cobra.Command {
@@ -35,6 +35,10 @@ func newAssign(e env) *cobra.Command {
 	f.bindInputs(c)
 	c.Flags().Lookup("intent").Usage = "意图文件；--save 时更新并保留 .bak"
 	c.Flags().StringVar(&f.file, "file", "", "已填写的 YAML 或 Excel 文件")
+	c.Flags().BoolVar(&f.extend, "extend-networks", false, "允许本次申请将已声明网络扩展到目标 VTEP")
+	c.Flags().StringVar(&f.link.Profile, "profile", "", "端口模板")
+	c.Flags().IntVar(&f.link.MTU, "mtu", 0, "端口 MTU")
+	c.Flags().BoolVar(&f.edge, "edge", false, "设置生成树边缘端口")
 	c.Flags().BoolVar(&f.save, "save", false, "保存本地意图和计划；设备下发使用 change --apply")
 	c.Flags().StringVar(&f.sw, "switch", "", "普通物理口的交换机")
 	c.Flags().StringVar(&f.port, "port", "", "物理接口名，auto 表示推荐空闲口")
@@ -49,7 +53,7 @@ func newAssign(e env) *cobra.Command {
 	c.Flags().StringVar(&f.link.Description, "description", "", "接入描述")
 	c.Flags().StringVar(&f.mac, "expect-mac", "", "接管指定物理口时须匹配的 MAC")
 	c.Flags().StringVar(&f.neighbor, "expect-neighbor", "", "接管指定物理口时须匹配的邻居名称")
-	for _, flag := range []string{"switch", "port", "member", "link", "server", "plane", "mode", "vlans", "native-vlan", "port-channel", "description", "expect-mac", "expect-neighbor"} {
+	for _, flag := range []string{"profile", "mtu", "edge", "switch", "port", "member", "link", "server", "plane", "mode", "vlans", "native-vlan", "port-channel", "description", "expect-mac", "expect-neighbor"} {
 		c.MarkFlagsMutuallyExclusive("file", flag)
 	}
 	c.MarkFlagsRequiredTogether("switch", "port")
@@ -91,7 +95,14 @@ func (f *assignFlags) sheet() (provision.AssignmentSheet, error) {
 }
 
 func (f *assignFlags) runAssign(cmd *cobra.Command, e env) error {
+	if cmd.Flags().Changed("edge") {
+		f.link.Edge = new(f.edge)
+	}
+	if !cmd.Flags().Changed("mode") && f.link.Profile != "" {
+		f.link.Mode = ""
+	}
 	sheet, err := f.sheet()
+	sheet.ExtendNetworks = f.extend
 	if err != nil {
 		return err
 	}
@@ -103,7 +114,7 @@ func (f *assignFlags) runAssign(cmd *cobra.Command, e env) error {
 	if f.snapshot == "" {
 		return exit(ExitIncomplete, "缺少目标运行快照，请先运行 fabric collect")
 	}
-	fleet, err := workflow.LoadSnapshot(ctx, f.snapshot, file.model, workflow.LoadOptions{Set: e.sets[f.snapshot], Dimensions: workflow.AssignmentDimensions()})
+	fleet, err := inventory.LoadSnapshot(ctx, f.snapshot, file.model, inventory.LoadOptions{Set: e.sets[f.snapshot], Dimensions: inventory.AssignmentDimensions()})
 	if err != nil {
 		return exit(ExitIncomplete, "读取目标运行快照：%v", err)
 	}
@@ -112,7 +123,7 @@ func (f *assignFlags) runAssign(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	out, err := workflow.PrepareAssignment(ctx, fleet, snapshotDigest(f.snapshot), sheet, record, now)
+	out, err := review.PrepareAssignment(ctx, fleet, snapshotDigest(f.snapshot), sheet, record, now)
 	if err != nil {
 		if errors.Is(err, fabric.ErrInvalid) {
 			return exit(ExitError, "申请无效：%v", err)
@@ -121,12 +132,12 @@ func (f *assignFlags) runAssign(cmd *cobra.Command, e env) error {
 	}
 	path := ""
 	if f.save {
-		path, err = workflow.SaveAssignment(ctx, file.path, f.output, file.original, out)
+		path, err = review.SaveAssignment(ctx, file.path, f.output, file.original, out)
 		if err != nil {
 			return intentSaveError(cmd, fmt.Errorf("保存分配：%w", err))
 		}
 	}
-	result := assignmentReport{Saved: f.save, Wiring: out.Result.Wiring, Commands: map[string]string{}, PlanPath: path, Snapshot: string(snapshotDigest(f.snapshot)), Revision: file.revision}
+	result := assignmentReport{Saved: f.save, Wiring: out.Result.Wiring, Extensions: out.Result.Extensions, Commands: map[string]string{}, PlanPath: path, Snapshot: string(snapshotDigest(f.snapshot)), Revision: file.revision}
 	for _, it := range out.Bundle.Items {
 		result.Commands[it.Member.Name] = it.Review
 	}
@@ -139,22 +150,30 @@ func (f *assignFlags) runAssign(cmd *cobra.Command, e env) error {
 	if jsonRequested(cmd) {
 		return writeJSON(cmd, result)
 	}
-	return printAssignment(e.stdout, result, out.Bundle, cmd.Flags().Changed("output"))
+	var root string
+	if cmd.Flags().Changed("output") {
+		root = f.output
+	}
+	return printAssignment(e.stdout, result, out.Bundle, root)
 }
 
 type assignmentReport struct {
-	Saved    bool                   `json:"saved"`
-	Wiring   []provision.AccessLink `json:"wiring"`
-	Commands map[string]string      `json:"commands"`
-	Snapshot string                 `json:"snapshot"`
-	Revision string                 `json:"revision"`
-	PlanPath string                 `json:"plan_path,omitempty"`
-	PlanID   string                 `json:"plan_id,omitempty"`
+	Extensions []provision.Placement  `json:"extensions,omitempty"`
+	Saved      bool                   `json:"saved"`
+	Wiring     []provision.AccessLink `json:"wiring"`
+	Commands   map[string]string      `json:"commands"`
+	Snapshot   string                 `json:"snapshot"`
+	Revision   string                 `json:"revision"`
+	PlanPath   string                 `json:"plan_path,omitempty"`
+	PlanID     string                 `json:"plan_id,omitempty"`
 }
 
-func printAssignment(w io.Writer, result assignmentReport, b *workflow.Bundle, customRoot bool) error {
+func printAssignment(w io.Writer, result assignmentReport, b *review.Bundle, customRoot string) error {
 	var s strings.Builder
 	fmt.Fprintf(&s, "布线清单（运行快照 %s）\n", result.Snapshot)
+	for _, n := range result.Extensions {
+		fmt.Fprintf(&s, "扩展 %s VLAN %s / VNI %s\n", n.Switch, n.VLAN, n.VNI)
+	}
 	for _, link := range result.Wiring {
 		fmt.Fprintf(&s, "%s %s %s  %s %s  VLAN %s", link.Server, link.ID, link.Plane, link.Kind, link.Mode, link.VLANs)
 		if link.PortChannel != 0 {
@@ -172,8 +191,8 @@ func printAssignment(w io.Writer, result assignmentReport, b *workflow.Bundle, c
 		fmt.Fprintf(&s, "意图已保存，计划 %s\n", result.PlanPath)
 		if len(b.Items) > 0 {
 			fmt.Fprintf(&s, "fabric change --apply %s --confirm %s", result.PlanID, result.PlanID)
-			if customRoot {
-				fmt.Fprintf(&s, " --plans %s", quotePath(filepath.Dir(result.PlanPath)))
+			if customRoot != "" {
+				fmt.Fprintf(&s, " --plans %s", quotePath(customRoot))
 			}
 			s.WriteByte('\n')
 		}

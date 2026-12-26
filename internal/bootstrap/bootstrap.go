@@ -31,9 +31,11 @@ import (
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/adapter/netconnector"
-	"github.com/gatework/fabric/baseline"
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/internal/workflow"
+	"github.com/gatework/fabric/internal/baseline"
+	"github.com/gatework/fabric/internal/deploy"
+	inventory "github.com/gatework/fabric/internal/fleet"
+	"github.com/gatework/fabric/internal/review"
 	"github.com/gatework/fabric/vendors/nxos"
 )
 
@@ -152,16 +154,16 @@ func Switch(addr netip.Addr) ndevice.Device {
 }
 
 // Dialer returns the deployment dialer.
-func (s SSH) Dialer(c Credentials) (workflow.Dialer, error) {
+func (s SSH) Dialer(c Credentials) (deploy.Dialer, error) {
 	d, err := s.connector(c)
 	if err != nil {
 		return nil, err
 	}
-	return func(addr netip.Addr) workflow.Switch { return netconnector.New(d, Switch(addr)) }, nil
+	return func(addr netip.Addr) deploy.Switch { return netconnector.New(d, Switch(addr)) }, nil
 }
 
 // Collector returns the collection dialer.
-func (s SSH) Collector(c Credentials) (workflow.Collector, error) {
+func (s SSH) Collector(c Credentials) (inventory.Collector, error) {
 	d, err := s.connector(c)
 	if err != nil {
 		return nil, err
@@ -173,14 +175,14 @@ func (s SSH) Collector(c Credentials) (workflow.Collector, error) {
 
 // EnvironmentReader binds a query's scoped snapshot store and TTLs. Each
 // device opens at most one session, only if NetOps schedules an online read.
-func EnvironmentReader(ctx context.Context, layout nbootstrap.Env, profile nbootstrap.Environment, inv *ndevice.Inventory, mode cache.Mode, dims []evidence.Dimension, extra ...string) func(context.Context, ndevice.Device) (workflow.Observation, error) {
+func EnvironmentReader(ctx context.Context, layout nbootstrap.Env, profile nbootstrap.Environment, inv *ndevice.Inventory, mode cache.Mode, dims []evidence.Dimension, extra ...string) func(context.Context, ndevice.Device) (inventory.Observation, error) {
 	raw := snapshot.NewFleet(profile.CacheDir, inv)
 	open := sync.OnceValues(func() (*connector.Dialer, error) { return ncboot.FromEnvironment(ctx, layout, profile) })
 	policy := cache.Policy{Mode: mode, DefaultTTL: profile.RuntimeTTL,
 		TTL: map[evidence.Dimension]time.Duration{device.DimConfig: profile.ConfigTTL}}
-	return func(ctx context.Context, d ndevice.Device) (workflow.Observation, error) {
+	return func(ctx context.Context, d ndevice.Device) (inventory.Observation, error) {
 		q := &netconnector.Query{Dialer: open, CacheDir: profile.CacheDir, ConfigTTL: profile.ConfigTTL}
-		obs, err := workflow.ReadObservation(ctx, d, dims, raw, q, policy)
+		obs, err := inventory.ReadObservation(ctx, d, dims, raw, q, policy)
 		if len(extra) != 0 && mode == cache.ModeLive && q.CanContinue(ctx, err) {
 			raw, readErr := q.CollectRaw(ctx, extra)
 			obs.Capture.Outputs = append(obs.Capture.Outputs, raw.Outputs...)
@@ -256,7 +258,7 @@ func Leases(environ map[string]string, home string) (*lease.Manager, error) {
 
 // ReviewedDevices binds both delivery and peer-read identities against the
 // inventory recorded in the plan's fixed snapshot and the current environment.
-func ReviewedDevices(ctx context.Context, profile nbootstrap.Environment, inv *ndevice.Inventory, b *workflow.Bundle) ([]ndevice.Device, error) {
+func ReviewedDevices(ctx context.Context, profile nbootstrap.Environment, inv *ndevice.Inventory, b *review.Bundle) ([]ndevice.Device, error) {
 	recorded := map[netip.Addr]string{}
 	if b.Snapshot != "" {
 		set, err := snapshot.OpenSet(ctx, profile.CacheDir, string(b.Snapshot))
@@ -307,7 +309,7 @@ func nativeFabricIdentity(target, current ndevice.Device) bool {
 }
 
 // EnvironmentChangeDialer dials only inventory members validated for this plan.
-func EnvironmentChangeDialer(ctx context.Context, layout nbootstrap.Env, profile nbootstrap.Environment, ds []ndevice.Device) (workflow.Dialer, error) {
+func EnvironmentChangeDialer(ctx context.Context, layout nbootstrap.Env, profile nbootstrap.Environment, ds []ndevice.Device) (deploy.Dialer, error) {
 	devices := make(map[netip.Addr]ndevice.Device, len(ds))
 	for _, d := range ds {
 		devices[d.Mgmt] = d
@@ -316,5 +318,5 @@ func EnvironmentChangeDialer(ctx context.Context, layout nbootstrap.Env, profile
 	if err != nil {
 		return nil, err
 	}
-	return func(addr netip.Addr) workflow.Switch { return netconnector.New(dial, devices[addr]) }, nil
+	return func(addr netip.Addr) deploy.Switch { return netconnector.New(dial, devices[addr]) }, nil
 }

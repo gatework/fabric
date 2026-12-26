@@ -120,3 +120,13 @@ func Assemble(ctx context.Context, id device.Identity, outputs map[string]string
 	}
 	return sw
 }
+
+// Dimension identifies the evidence provided by a supported probe command.
+func Dimension(command string) (evidence.Dimension, bool) {
+	for _, p := range Probes() {
+		if p.Command == command {
+			return p.Dimension, true
+		}
+	}
+	return "", false
+}

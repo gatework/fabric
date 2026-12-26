@@ -64,10 +64,44 @@ func Observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, tex
 	if sw.Issues == nil {
 		sw.Issues = map[evidence.Dimension][]evidence.Issue{}
 	}
+	resetObservation(sw, dim)
 	status, issues := observe(ctx, sw, dim, text)
 	sw.Coverage = sw.Coverage.With(dim, status)
 	if len(issues) > 0 {
 		sw.Issues[dim] = issues
+	} else {
+		delete(sw.Issues, dim)
+	}
+}
+
+// Each response replaces the previous table, including on failed refresh.
+// Otherwise repeated reads can retain a vanished endpoint or healthy neighbor.
+func resetObservation(sw *device.Switch, dim evidence.Dimension) {
+	switch dim {
+	case device.DimConfig:
+		sw.Config = nil
+	case device.DimCDP:
+		sw.State.Neighbors = nil
+	case device.DimNVEPeers:
+		sw.State.NVEPeers = nil
+	case device.DimNVEVNIs:
+		sw.State.NVEVNIs = nil
+	case device.DimBGP:
+		sw.State.BGP = device.BGPSummary{}
+	case device.DimOSPF:
+		sw.State.OSPF = nil
+	case device.DimVPC:
+		sw.State.VPC = nil
+	case device.DimInterfaces:
+		sw.State.Interfaces = nil
+	case device.DimPortChannels:
+		sw.State.PortChannels = nil
+	case device.DimMACs:
+		sw.State.MACs = nil
+	case device.DimL2Routes:
+		sw.State.L2Routes = nil
+	case device.DimMACIPs:
+		sw.State.MACIPs = nil
 	}
 }
 
@@ -89,7 +123,10 @@ func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, tex
 		}
 		return evidence.StatusComplete, nil
 	}
-	if blank(text) && dim == device.DimVPC && !Absent(sw.Config, dim) {
+	if blank(text) {
+		if sw.Configured() && Absent(sw.Config, dim) {
+			return evidence.StatusComplete, nil
+		}
 		return evidence.StatusPartial, []evidence.Issue{{Code: IssueHeaderMissing}}
 	}
 	parse, ok := showParser(dim)

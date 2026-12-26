@@ -74,28 +74,28 @@ func TestDryRunWritesNothing(t *testing.T) {
 
 func TestPortAssignAndRelease(t *testing.T) {
 	t.Parallel()
-	intent, snap := intentCopy(t), snapshotWithMACs(t)
+	intent, snap := assignmentFixture(t)
 	before, err := os.ReadFile(intent)
 	if err != nil {
 		t.Fatal(err)
 	}
-	preview := runOK(t, "port", "assign", "--dry-run", "--intent", intent, "<capture>", snap, "--switch", "DC1-LEF01", "--port", "Ethernet1/2", "--vlans", "100")
+	preview := runOK(t, "assign", "--intent", intent, "<capture>", snap, "--switch", "DC1-LEF01", "--port", "Ethernet1/8", "--vlans", "100")
 	after, err := os.ReadFile(intent)
 	if err != nil || !bytes.Equal(before, after) || !strings.Contains(preview, "预览") {
 		t.Fatalf("port preview changed intent or returned no preview: %v %s", err, preview)
 	}
-	out := runOK(t, "port", "assign", "--intent", intent, "<capture>", snap, "-o", t.TempDir(),
-		"--vpc", "DC1-LEF01", "--member", "DC1-LEF01:Eth1/2", "--member", "DC1-LEF02:Eth1/2",
-		"--vlans", "100,300", "--mode", "trunk", "--description", "APP-07")
-	if !strings.Contains(out, "port-channel = 1") || !strings.Contains(out, "2 台需要变更") {
+	out := runOK(t, "assign", "--save", "--intent", intent, "<capture>", snap, "-o", t.TempDir(),
+		"--member", "DC1-LEF01:Eth1/8", "--member", "DC1-LEF02:Eth1/8",
+		"--vlans", "100,101", "--mode", "trunk", "--description", "APP-07")
+	if !strings.Contains(out, "Po1") || !strings.Contains(out, "DC1-LEF02") {
 		t.Errorf("assign output:\n%s", out)
 	}
-	out = runOK(t, "port", "release", "--intent", intent, "<capture>", snap, "-o", t.TempDir(), "--switch", "DC1-LEF02", "--port", "Ethernet1/2")
+	out = runOK(t, "port", "release", "--intent", intent, "<capture>", snap, "-o", t.TempDir(), "--switch", "DC1-LEF02", "--port", "Ethernet1/8")
 	if !strings.Contains(out, "回收 vpc port-channel1") {
 		t.Errorf("release output:\n%s", out)
 	}
 	free := runOK(t, "port", "free", "--intent", intent, "<capture>", snap, "--switch", "DC1-LEF01")
-	if !strings.Contains(free, "Ethernet1/2") || strings.Contains(free, "Ethernet1/49") {
+	if !strings.Contains(free, "Ethernet1/8") || strings.Contains(free, "Ethernet1/49") {
 		t.Errorf("free output:\n%s", free)
 	}
 }
@@ -144,11 +144,11 @@ func TestRefusedPlanLeavesIntentUntouched(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"change", "--plan", "--plans", plans},
-		{"port", "assign", "--vpc", "DC1-LEF01", "--member", "DC1-LEF01:Eth1/2", "--member", "DC1-LEF02:Eth1/2", "--vlans", "100,300", "--mode", "trunk", "-o", plans},
+		{"assign", "--save", "--member", "DC1-LEF01:Eth1/2", "--member", "DC1-LEF02:Eth1/2", "--vlans", "100,300", "--mode", "trunk", "-o", plans},
 	} {
 		var out, diag bytes.Buffer
 		code := runFixture(t, append(args, "--intent", intent, "<capture>", snapshotDir(t), "--json"), testEnv(&out, &diag))
-		if code != ExitIncomplete || !json.Valid(out.Bytes()) || !strings.Contains(out.String(), "refused") {
+		if code != ExitIncomplete || !json.Valid(out.Bytes()) || args[0] == "change" && !strings.Contains(out.String(), "refused") {
 			t.Fatalf("refused %s: exit %d, stdout %q, stderr %q", args[0], code, out.String(), diag.String())
 		}
 	}
@@ -179,7 +179,7 @@ func TestSavedPlanIndexRecovery(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("preview wrote index: %v", err)
 	}
-	if err := os.Mkdir(path, 0700); err != nil {
+	if err := os.MkdirAll(path, 0700); err != nil {
 		t.Fatal(err)
 	}
 	out.Reset()

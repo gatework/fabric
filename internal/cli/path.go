@@ -11,9 +11,10 @@ import (
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/term"
 
-	"github.com/gatework/fabric/internal/workflow"
-	"github.com/gatework/fabric/reach"
-	"github.com/gatework/fabric/topology"
+	"github.com/gatework/fabric/internal/assure"
+	inventory "github.com/gatework/fabric/internal/fleet"
+	"github.com/gatework/fabric/internal/reach"
+	"github.com/gatework/fabric/internal/topology"
 )
 
 func newPath(e env) *cobra.Command {
@@ -27,8 +28,8 @@ func newPath(e env) *cobra.Command {
 			"路径完整时退出码为 0。",
 		Example: "  fabric path 10.150.93.71 10.150.99.193\n  fabric path e43d.1a1b.d556 10.248.8.10",
 		Args:    cobra.ExactArgs(2),
-		RunE: ff.query(e, nil, func(cmd *cobra.Command, args []string, fleet *workflow.Fleet) error {
-			t, err := workflow.Trace(fleet, args[0], args[1])
+		RunE: ff.query(e, nil, func(cmd *cobra.Command, args []string, fleet *inventory.Fleet) error {
+			t, err := assure.Trace(fleet, args[0], args[1])
 			switch {
 			case errors.Is(err, reach.ErrIncomplete), errors.Is(err, reach.ErrAmbiguous), errors.Is(err, reach.ErrNotFound):
 				reason, code := "endpoint_incomplete", ExitIncomplete

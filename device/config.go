@@ -77,11 +77,11 @@ func (c *Config) Clone() *Config {
 	out.VLANs = maps.Clone(c.VLANs)
 	out.VRFs = make(map[string]VRF, len(c.VRFs))
 	for k, v := range c.VRFs {
-		out.VRFs[k] = v.clone()
+		out.VRFs[k] = v.Clone()
 	}
 	out.Interfaces = make(map[string]Interface, len(c.Interfaces))
 	for k, v := range c.Interfaces {
-		out.Interfaces[k] = v.clone()
+		out.Interfaces[k] = v.Clone()
 	}
 	if c.NVE != nil {
 		n := *c.NVE
@@ -225,7 +225,7 @@ type Interface struct {
 
 // Infrastructure reports configuration that precludes using this interface for a server assignment.
 func (i Interface) Infrastructure() bool {
-	return i.Routed || len(i.Unsupported) > 0 || i.ChannelGroup != 0 || i.PeerLink || i.VPC != 0 || i.VRF != "" ||
+	return i.Routed || i.STPPortType == "network" || len(i.Unsupported) > 0 || i.ChannelGroup != 0 || i.PeerLink || i.VPC != 0 || i.VRF != "" ||
 		len(i.Addresses)+len(i.Secondary) != 0 || i.OSPF != nil || i.Anycast || i.IPForward || i.NoRedirects || len(i.DHCPRelays) != 0 || i.ACLIn != "" || i.ACLOut != ""
 }
 
@@ -338,14 +338,16 @@ func (e EVPNVNI) Equal(o EVPNVNI) bool {
 	return e.RD == o.RD && slices.Equal(e.RouteTargets, o.RouteTargets)
 }
 
-func (v VRF) clone() VRF {
+// Clone returns a VRF with independent route and policy lists.
+func (v VRF) Clone() VRF {
 	v.RouteTargets = slices.Clone(v.RouteTargets)
 	v.Routes = slices.Clone(v.Routes)
 	v.Exports = slices.Clone(v.Exports)
 	return v
 }
 
-func (i Interface) clone() Interface {
+// Clone returns an interface with independent settings.
+func (i Interface) Clone() Interface {
 	i.Unsupported = slices.Clone(i.Unsupported)
 	i.Addresses = slices.Clone(i.Addresses)
 	i.Secondary = slices.Clone(i.Secondary)
