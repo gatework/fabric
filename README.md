@@ -2,6 +2,8 @@
 
 多区域 Cisco Nexus VXLAN EVPN Fabric 控制器。支持采集、巡检、意图与基线规划、逐波下发，以及经独立审阅的单机 checkpoint 恢复。取代 go-vxlan（见 [ADR 0001](docs/adr/0001-replace-go-vxlan.md)）。
 
+[MCP 操作、权限与固定批次示例](docs/mcp-readiness.md)
+
 ## 能做什么
 
 | 能力 | 命令 | 说明 |
@@ -76,9 +78,11 @@ fabric change --apply ROLLBACK_PLAN_ID --confirm ROLLBACK_PLAN_ID
 
 旧脚本的 `fabric report deploy` 复盘入口已迁至 `fabric change --show EXECUTION_ID --format markdown`。执行 ID 由 `change --apply` 返回，可用同一 ID 查看逐台结果、健康变化和回滚指引。
 
+执行配置变更时，连接器核对设备提示符与预期主机名。受管环境同时校验清单 ID、管理地址、平台和逻辑视图。执行前应确保清单主机名可与设备提示符匹配。每次写入前复查变更窗口、环境清单和授权。若发生变更或撤权，请根据执行回执复核已完成的命令，再决定如何恢复。
+
 恢复原生 checkpoint 时，先用 `fabric change --plan --rollback-from EXECUTION_ID --switch IP` 生成恢复计划。请保留原计划、执行记录和 checkpoint 回执，复核会比对交换机身份、配置指纹和变更前的邻接状态。仅在设备上手工创建的 checkpoint 缺少这些证据，需按现场恢复流程处理。
 
-常用文件写进 `~/.gatework/fabric.yml` 后可省略对应参数：`intent`、`baseline`、`policy`、`snapshot`、`known_hosts` 是同名参数的默认值，在 `lab` 环境中，采集批次、计划与执行记录默认写到 `~/.local/share/gatework/environments/lab/tools/fabric/{snapshots,plans,executions}`；凭据放在同目录的 `.env`（0600）。用 `--settings FILE` 指定工具运行设置。省略时按 `$FABRIC_CONFIG` → `./fabric.yml` → `~/.gatework/fabric.yml` 查找，示例见 [examples/fabric.yml](examples/fabric.yml)。
+常用文件写进 `~/.gatework/fabric.yml` 后可省略对应参数：`intent`、`baseline`、`policy`、`snapshot`、`known_hosts` 是同名参数的默认值，在 `lab` 环境中，采集批次、计划与执行记录默认写到 `~/.local/share/gatework/v1/environments/lab/tools/fabric/{snapshots,plans,executions}`；凭据放在同目录的 `.env`（0600）。用 `--settings FILE` 指定工具运行设置。省略时按 `$FABRIC_CONFIG` → `./fabric.yml` → `~/.gatework/fabric.yml` 查找，示例见 [examples/fabric.yml](examples/fabric.yml)。
 
 在设置中同时填写 `environment` 和 `snapshot`，日常查询和 `--offline` 就使用该环境里的固定快照。用 `--live` 临时改为实时查询。备份核查单独读取 `backup_snapshot`。
 
@@ -89,6 +93,8 @@ fabric change --apply ROLLBACK_PLAN_ID --confirm ROLLBACK_PLAN_ID
 固定快照支持按清单属性、意图中的 `labels` 和主机别名选择设备。例如，`fabric diff --from OLD_ID --snapshot NEW_ID --select label:rack=blue` 对两份快照使用同一选择条件。
 
 `check`、`backup` 和 `status` 可用 `--fail-on high` 在高危及以上发现时返回 3，证据不完整时优先返回 1。`--severity` 控制检查报告显示的级别。采集并发可在设置中填写 `parallel`，命令行 `--parallel` 优先。`fabric collect --max-age 5m` 可复用同一环境、设备和逻辑视图上完整且未超过五分钟的已存观测；缺少有效观测时才采集该设备。默认重新采集。`fabric diff --environment lab --from SNAPSHOT_ID` 用旧快照与环境已存观测比较，使用 `--snapshot CURRENT_ID` 可固定两端。联机检查的 `--region`、`--switch` 在建立会话前限制目标。每次采集的输出目录包含 `collection.json`，记录各目标的完成状态。
+
+`fabric collect --json` 返回 `result.collection_id`。私有环境库按设备保存 `gatework.observation.v2`，供 SWTele 按该 ID 读取。投影记录每个维度对应的原始命令序号和观察时间，保留缺失、失败以及配置已确认该功能未启用的区别。重复命令以最后一次响应为准。公开位置索引与私有投影复用同一次解码。
 
 意图示例见 [testdata/intent.yaml](testdata/intent.yaml)，整体设计见 [docs/design.md](docs/design.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
 
@@ -143,7 +149,7 @@ fabric change --apply <计划ID> --confirm <计划ID>
 遵循 [gatework Go 工程规范](https://github.com/gatework/go-standards/blob/main/STANDARD.md)，仓库特定约定见 [AGENTS.md](AGENTS.md)。
 
 ```sh
-make check-integration                       # 联调同级 netops、expect、net-connector 工作树
+make check-integration                       # 联调同级 netops、expect、netparse、net-connector 工作树
 make check                                   # 格式、静态分析、架构边界、race 测试、fuzz、漏洞扫描
 FABRIC_CORPUS=/path/to/snapshots make corpus # 在私有快照语料上跑闭环（只输出汇总）
 ```

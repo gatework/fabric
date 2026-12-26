@@ -43,20 +43,22 @@ func RunOperatorEnvironment(ctx context.Context, network string, args []string, 
 
 // changeDialer preserves standalone CLI credentials. A linked change
 // resolves its original plan targets against the currently bound inventory.
-func (f *changeOptions) changeDialer(ctx context.Context, e env, b *review.Bundle) (deploy.Dialer, error) {
+func (f *changeOptions) changeDialer(ctx context.Context, e env, b *review.Bundle) (deploy.Dialer, []device.Device, error) {
 	if e.operatorNetwork == "" {
 		creds, err := e.credentials(ctx)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return f.ssh.Dialer(creds)
+		dial, err := f.ssh.Dialer(creds, b)
+		return dial, nil, err
 	}
 	profile, ds, err := e.changeInventory(ctx, b)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
-	return bootstrap.EnvironmentChangeDialer(ctx, layout, *profile, ds)
+	dial, err := bootstrap.EnvironmentChangeDialer(ctx, layout, *profile, ds)
+	return dial, ds, err
 }
 
 func (e env) reviewedDevices(ctx context.Context, b *review.Bundle) ([]device.Device, error) {

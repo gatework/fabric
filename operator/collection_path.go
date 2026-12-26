@@ -3,7 +3,6 @@ package operator
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/gatework/fabric/internal/assure"
 	inventory "github.com/gatework/fabric/internal/fleet"
@@ -17,14 +16,7 @@ import (
 )
 
 // PathMember identifies an original device and its last captured command time.
-type PathMember struct {
-	FirstObservedAt time.Time `json:"first_observed_at"`
-	Evidence        []string  `json:"evidence"`
-	DeviceKey       string    `json:"device_key"`
-	Name            string    `json:"name"`
-	Management      string    `json:"management"`
-	ObservedAt      time.Time `json:"observed_at"`
-}
+type PathMember = evidence.ObservedDevice
 
 // CollectionPath is a forwarding assessment tied to one historical environment collection.
 type CollectionPath struct {
@@ -118,31 +110,10 @@ func TraceCollection(ctx context.Context, req TraceCollectionRequest) (Collectio
 }
 
 func pathMember(id string, m environment.Member) PathMember {
-	p := PathMember{DeviceKey: m.Receipt.DeviceKey(), Management: m.Device.Mgmt.String(), Name: m.Device.Name, Evidence: []string{}}
-	relevant := map[string]bool{}
-	for _, probe := range nxos.Probes() {
-		relevant[probe.Command] = true
+	probes := nxos.Probes()
+	commands := make([]string, len(probes))
+	for i, probe := range probes {
+		commands[i] = probe.Command
 	}
-	missingTime := false
-	for i, o := range m.Capture.Outputs {
-		if !relevant[o.Command] || !o.OK() {
-			continue
-		}
-		p.Evidence = append(p.Evidence, environment.ObservationID(id, p.DeviceKey, i))
-		at := o.RecordedAt
-		if at.IsZero() {
-			missingTime = true
-			continue
-		}
-		if p.FirstObservedAt.IsZero() || at.Before(p.FirstObservedAt) {
-			p.FirstObservedAt = at
-		}
-		if at.After(p.ObservedAt) {
-			p.ObservedAt = at
-		}
-	}
-	if missingTime {
-		p.FirstObservedAt = time.Time{}
-	}
-	return p
+	return m.Observations(id, commands)
 }

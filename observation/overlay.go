@@ -104,8 +104,11 @@ func IsOverlayCommand(command string) bool {
 // ProjectOverlay reads the last receipt for each dimension. Failures and
 // partial answers remain visible in Evidence. Cancellation discards the result.
 func ProjectOverlay(ctx context.Context, c capture.Capture) (Overlay, error) {
+	return projectOverlay(ctx, c, &device.Switch{Identity: device.Identity{Mgmt: c.Host}})
+}
+
+func projectOverlay(ctx context.Context, c capture.Capture, sw *device.Switch) (Overlay, error) {
 	var out Overlay
-	sw := &device.Switch{Identity: device.Identity{Mgmt: c.Host}}
 	ev := make(map[evidence.Dimension]Evidence, len(overlayProbes))
 	for _, p := range overlayProbes {
 		if err := ctx.Err(); err != nil {
@@ -205,7 +208,10 @@ func (o *Overlay) segments(sw *device.Switch, ev map[evidence.Dimension]Evidence
 		sc := Scope{VNI: int(v.VNI)}
 		switch v.Layer {
 		case "L2":
-			vlan, _ := fabric.ParseVLAN(v.Domain)
+			vlan, err := fabric.ParseVLAN(v.Domain)
+			if err != nil {
+				continue
+			}
 			sc.VLAN = int(vlan)
 			base := scopes[sc.VLAN]
 			sc.VRF = base.VRF

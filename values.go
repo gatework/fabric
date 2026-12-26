@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/gatework/netops/iface"
 )
 
 // ErrInvalid reports a value outside its domain.
@@ -145,22 +147,11 @@ type MAC string
 
 // ParseMAC accepts dotted, colon or dash notation and returns the dotted form.
 func ParseMAC(text string) (MAC, error) {
-	hex := strings.Map(func(r rune) rune {
-		switch {
-		case r == '.' || r == ':' || r == '-':
-			return -1
-		case r >= '0' && r <= '9', r >= 'a' && r <= 'f':
-			return r
-		case r >= 'A' && r <= 'F':
-			return r + ('a' - 'A')
-		default:
-			return '!'
-		}
-	}, strings.TrimSpace(text))
-	if len(hex) != 12 || strings.ContainsRune(hex, '!') {
+	m, ok := iface.ParseMAC(text)
+	if !ok {
 		return "", fmt.Errorf("%w: mac %q", ErrInvalid, text)
 	}
-	return MAC(hex[0:4] + "." + hex[4:8] + "." + hex[8:12]), nil
+	return MAC(m.Dotted()), nil
 }
 
 // UnmarshalText parses a MAC address.

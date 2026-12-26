@@ -189,7 +189,8 @@ func TestQueryRetainsSelectedAnswerAndFailedAttempt(t *testing.T) {
 func TestQueryUsesUnboundHistoryOnlyOffline(t *testing.T) {
 	t.Parallel()
 	d := nd.Device{ID: "leaf", Platform: "cisco_nxos", Mgmt: netip.MustParseAddr("127.0.0.1")}
-	raw, err := snapshot.OpenDevice(t.TempDir(), d)
+	// OpenDevice now binds even anonymous writes to its device key.
+	raw, err := snapshot.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

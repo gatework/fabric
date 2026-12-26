@@ -89,6 +89,12 @@ func parseMACIPs(st *device.State, text string) *result {
 			} else {
 				e.Producer, e.Flags, e.Sequence, e.IP = f[2], f[3], max(atoiStrict(f[4]), 0), f[5]
 			}
+			ip, ok := endpointAddress(e.IP)
+			if !ok {
+				r.scan.Issue(parse.IssueUnparsed, line.Number)
+				continue
+			}
+			e.IP = ip
 			e.NextHops = nextHops(f[6:])
 			st.MACIPs = append(st.MACIPs, e)
 		default:

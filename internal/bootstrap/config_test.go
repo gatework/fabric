@@ -26,7 +26,7 @@ func TestLoadConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data := filepath.Join(home, ".local", "share", "gatework", "environments", "lab", "tools", "fabric")
+	data := filepath.Join(home, ".local", "share", "gatework", "v1", "environments", "lab", "tools", "fabric")
 	tests := []struct{ name, got, want string }{
 		{"path", c.Path, filepath.Join(dir, "fabric.yml")},
 		{"intent relative to the file", c.Intent, filepath.Join(dir, "fabric", "intent.yaml")},
@@ -52,11 +52,11 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	selected, err := bootstrap.LoadSettings(t.Context(), map[string]string{"GATEWORK_DATA_HOME": override}, home, "", "", false)
-	if err != nil || selected.Network != "blue" || selected.Plans != filepath.Join(override, "environments", "blue", "tools", "fabric", "plans") {
+	if err != nil || selected.Network != "blue" || selected.Plans != filepath.Join(override, "v1", "environments", "blue", "tools", "fabric", "plans") {
 		t.Fatalf("suite environment paths = %s %s, %v", selected.Network, selected.Plans, err)
 	}
 	scoped, err := bootstrap.LoadSettings(t.Context(), map[string]string{"GATEWORK_ENVIRONMENT": "lab", "GATEWORK_DATA_HOME": override}, home, "", "branch", false)
-	if err != nil || scoped.Plans != filepath.Join(override, "environments", "branch", "tools", "fabric", "plans") {
+	if err != nil || scoped.Plans != filepath.Join(override, "v1", "environments", "branch", "tools", "fabric", "plans") {
 		t.Fatalf("explicit environment plan root: %q, %v", scoped.Plans, err)
 	}
 
@@ -70,5 +70,22 @@ func TestLoadConfig_missing(t *testing.T) {
 	env := map[string]string{"FABRIC_CONFIG": filepath.Join(t.TempDir(), "none.yml")}
 	if _, err := bootstrap.LoadSettings(t.Context(), env, t.TempDir(), "", "", false); err == nil {
 		t.Fatal("missing explicit file accepted")
+	}
+}
+
+func TestCustomPrivateRoots(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	path := filepath.Join(root, "fabric.yml")
+	if err := os.WriteFile(path, []byte("intent: intent.yml\nsnapshots: captures\nplans: plans\njournal: ledger\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := bootstrap.LoadSettings(t.Context(), nil, root, path, "lab", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Intent != filepath.Join(root, "intent.yml") || cfg.Snapshots != filepath.Join(root, "captures", "v1") ||
+		cfg.Plans != filepath.Join(root, "plans", "v1") || cfg.Journal != filepath.Join(root, "ledger", "v1") {
+		t.Fatalf("private roots %+v", cfg)
 	}
 }

@@ -10,9 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gatework/expect/record"
 	ncboot "github.com/gatework/net-connector/bootstrap"
 	"github.com/gatework/net-connector/connector"
+	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transport/ssh"
 	"github.com/gatework/net-connector/vendors"
 	"github.com/gatework/netops/assess"
@@ -27,6 +27,7 @@ import (
 	"github.com/gatework/netops/lease"
 	"github.com/gatework/netops/secret"
 	filelease "github.com/gatework/netops/store/lease"
+	"github.com/gatework/netops/store/recording"
 	"github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/fabric"
@@ -114,7 +115,7 @@ type Credentials struct {
 	Username      string
 	Password      string
 	Enable        string
-	recorder      *record.Recorder
+	recorder      terminal.Recorder
 	IdentityFile  string
 	KeyPassphrase string
 }
@@ -140,8 +141,9 @@ func CredentialsFromEnv(env map[string]string) (Credentials, error) {
 	if c.Username == "" || (c.Password == "" && c.IdentityFile == "") {
 		return c, ErrCredentials
 	}
-	var err error
-	c.recorder, err = connector.RecorderFromEnv(env)
+	root := (nbootstrap.Env{Home: env["HOME"], Environ: env}).DataRoot()
+	open, err := (recording.Target{Root: root}).Recorder(env)
+	c.recorder = terminal.RecordWith(open)
 	if err != nil {
 		return Credentials{}, err
 	}
@@ -154,17 +156,30 @@ func Switch(addr netip.Addr) ndevice.Device {
 }
 
 // Dialer returns the deployment dialer.
-func (s SSH) Dialer(c Credentials) (deploy.Dialer, error) {
-	d, err := s.connector(c)
+func (s SSH) Dialer(c Credentials, b *review.Bundle) (deploy.Dialer, error) {
+	d, err := s.connector(c, connector.IdentityEnforce)
 	if err != nil {
 		return nil, err
 	}
-	return func(addr netip.Addr) deploy.Switch { return netconnector.New(d, Switch(addr)) }, nil
+	// Standalone plans may use a management address as ID. Bind each
+	// new session to the hostname that was reviewed alongside that address.
+	devices := map[netip.Addr]ndevice.Device{}
+	for _, it := range b.Items {
+		target := it.Plan.Target()
+		target.Name = cmp.Or(it.Hostname, it.Member.Name)
+		devices[target.Mgmt] = target
+		if p := it.Peer; p != nil {
+			peer := p.Device.Clone()
+			peer.Name = p.Hostname
+			devices[peer.Mgmt] = peer
+		}
+	}
+	return func(addr netip.Addr) deploy.Switch { return netconnector.New(d, devices[addr]) }, nil
 }
 
 // Collector returns the collection dialer.
 func (s SSH) Collector(c Credentials) (inventory.Collector, error) {
-	d, err := s.connector(c)
+	d, err := s.connector(c, connector.IdentityOff)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +192,9 @@ func (s SSH) Collector(c Credentials) (inventory.Collector, error) {
 // device opens at most one session, only if NetOps schedules an online read.
 func EnvironmentReader(ctx context.Context, layout nbootstrap.Env, profile nbootstrap.Environment, inv *ndevice.Inventory, mode cache.Mode, dims []evidence.Dimension, extra ...string) func(context.Context, ndevice.Device) (inventory.Observation, error) {
 	raw := snapshot.NewFleet(profile.CacheDir, inv)
-	open := sync.OnceValues(func() (*connector.Dialer, error) { return ncboot.FromEnvironment(ctx, layout, profile) })
+	open := sync.OnceValues(func() (*connector.Dialer, error) {
+		return ncboot.FromEnvironment(ctx, layout, profile, ncboot.WithIdentity(connector.IdentityEnforce), recordingOption(layout, profile))
+	})
 	policy := cache.Policy{Mode: mode, DefaultTTL: profile.RuntimeTTL,
 		TTL: map[evidence.Dimension]time.Duration{device.DimConfig: profile.ConfigTTL}}
 	return func(ctx context.Context, d ndevice.Device) (inventory.Observation, error) {
@@ -203,13 +220,14 @@ func EnvironmentReader(ctx context.Context, layout nbootstrap.Env, profile nboot
 
 // connector assembles the net-connector dialer: SSH with the host key
 // policy, the built-in NX-OS driver and the environment credentials.
-func (s SSH) connector(c Credentials) (*connector.Dialer, error) {
+func (s SSH) connector(c Credentials, identity connector.IdentityPolicy) (*connector.Dialer, error) {
 	sd, err := ssh.New(ssh.Options{KnownHosts: s.KnownHosts, HostKeys: ssh.Policy(s.HostKeyPolicy), Timeout: s.LoginTimeout})
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: ssh: %w", err)
 	}
 	d, err := connector.NewDialer(connector.Options{
 		Registry: vendors.Builtin(),
+		Identity: identity,
 		Credentials: credential.Static{
 			IdentityFile: c.IdentityFile, KeyPassphrase: secret.New(c.KeyPassphrase),
 			Username: c.Username, Password: secret.New(c.Password), EnablePassword: secret.New(c.Enable),
@@ -227,7 +245,7 @@ func (s SSH) connector(c Credentials) (*connector.Dialer, error) {
 
 // ReadAuthz reads an authorization policy. An empty path means no policy:
 // the operator running fabric is trusted, as before.
-func ReadAuthz(path string) (*authz.Policy, error) {
+func ReadAuthz(path string) (*authz.CompiledPolicy, error) {
 	if path == "" {
 		return nil, nil //nolint:nilnil // no policy is a valid, explicit choice.
 	}
@@ -259,7 +277,7 @@ func Leases(environ map[string]string, home string) (*lease.Manager, error) {
 // ReviewedDevices binds both delivery and peer-read identities against the
 // inventory recorded in the plan's fixed snapshot and the current environment.
 func ReviewedDevices(ctx context.Context, profile nbootstrap.Environment, inv *ndevice.Inventory, b *review.Bundle) ([]ndevice.Device, error) {
-	recorded := map[netip.Addr]string{}
+	recorded := map[netip.Addr]ndevice.Device{}
 	if b.Snapshot != "" {
 		set, err := snapshot.OpenSet(ctx, profile.CacheDir, string(b.Snapshot))
 		if err != nil {
@@ -269,7 +287,7 @@ func ReviewedDevices(ctx context.Context, profile nbootstrap.Environment, inv *n
 			return nil, errors.New("fabric: plan snapshot belongs to another environment")
 		}
 		for _, m := range set.Manifest.Members {
-			recorded[m.Device.Mgmt] = m.Device.ID
+			recorded[m.Device.Mgmt] = m.Device
 		}
 	}
 	var planned []ndevice.Device
@@ -279,26 +297,34 @@ func ReviewedDevices(ctx context.Context, profile nbootstrap.Environment, inv *n
 			planned = append(planned, item.Peer.Device)
 		}
 	}
-	for i, target := range planned {
+	checked := make(map[netip.Addr]bool, len(planned))
+	var devices []ndevice.Device
+	for _, target := range planned {
 		d, ok := inv.ByAddr(target.Mgmt)
 		if !ok || d.Platform != nxos.Platform {
 			return nil, errors.New("fabric: target outside environment")
 		}
 		if b.Snapshot != "" {
-			if recorded[d.Mgmt] != d.ID {
+			if old, ok := recorded[d.Mgmt]; !ok || old.ID != d.ID || old.Platform != d.Platform || old.Labels["view"] != d.Labels["view"] {
 				return nil, errors.New("fabric: snapshot target inventory identity changed")
 			}
 		} else if !nativeFabricIdentity(target, d) {
 			return nil, errors.New("fabric: native target inventory identity changed")
 		}
-		planned[i] = d
+		if !checked[d.Mgmt] {
+			devices = append(devices, d)
+			checked[d.Mgmt] = true
+		}
 	}
-	return planned, nil
+	return devices, nil
 }
 
 // Older Fabric envelopes use the management address as ID and bind the switch
 // name independently. A target with an inventory ID must retain it.
 func nativeFabricIdentity(target, current ndevice.Device) bool {
+	if target.Labels["view"] != current.Labels["view"] || target.Platform != current.Platform {
+		return false
+	}
 	if target.ID != target.Mgmt.String() {
 		return target.ID == current.ID
 	}
@@ -314,9 +340,14 @@ func EnvironmentChangeDialer(ctx context.Context, layout nbootstrap.Env, profile
 	for _, d := range ds {
 		devices[d.Mgmt] = d
 	}
-	dial, err := ncboot.FromEnvironment(ctx, layout, profile)
+	dial, err := ncboot.FromEnvironment(ctx, layout, profile, ncboot.WithIdentity(connector.IdentityEnforce), recordingOption(layout, profile))
 	if err != nil {
 		return nil, err
 	}
 	return func(addr netip.Addr) deploy.Switch { return netconnector.New(dial, devices[addr]) }, nil
+}
+
+func recordingOption(env nbootstrap.Env, profile nbootstrap.Environment) ncboot.EnvironmentOption {
+	target := recording.Target{Root: env.DataRoot(), Home: env.Home, Module: "fabric", Environment: profile.Name}
+	return ncboot.WithRecorderProvider(target.Recorder)
 }

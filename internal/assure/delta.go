@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"github.com/gatework/net-connector/profiles"
 	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/config"
 	nd "github.com/gatework/netops/device"
 	"github.com/gatework/netops/store/snapshot"
 
@@ -60,7 +60,7 @@ func Diff(ctx context.Context, req DiffRequest) (delta.Report, error) {
 			a, okA := textA[p.Before.Key()]
 			b, okB := textB[p.After.Key()]
 			if okA && okB {
-				changes, err := nxos.ConfigDiff(ctx, config.Cisco(), a, b)
+				changes, err := nxos.ConfigDiff(ctx, profiles.Cisco(), a, b)
 				if err != nil {
 					return delta.Report{}, fmt.Errorf("workflow: %s: %w", p.Name, err)
 				}

@@ -167,7 +167,7 @@ func TestPlanAndDryRunDeploy(t *testing.T) {
 	if code != ExitOK || !strings.Contains(out.String(), "2 台需要变更") {
 		t.Fatalf("plan code %d\n%s\n%s", code, out.String(), errb.String())
 	}
-	dirs, _ := filepath.Glob(filepath.Join(plans, "*"))
+	dirs, _ := filepath.Glob(filepath.Join(plans, "v1", "*"))
 	if len(dirs) != 1 {
 		t.Fatalf("plan dirs = %v", dirs)
 	}
@@ -190,10 +190,11 @@ func TestPlanAndDryRunDeploy(t *testing.T) {
 	}
 	// The old deployment report is available through the reviewed execution.
 	ledger := t.TempDir()
-	attempt, err := journal.StartAttempt(t.Context(), ledger, filepath.Base(dirs[0]))
+	attempt, err := journal.StartAttempt(t.Context(), filepath.Join(ledger, "v1"), filepath.Base(dirs[0]))
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = attempt.Close() })
 	out.Reset()
 	code = runFixture(t, []string{"change", "--show", attempt.ID, "--plans", plans, "--journal", ledger, "--format", "markdown"}, testEnv(&out, &errb))
 	if code != ExitOK || !strings.Contains(out.String(), "# 变更复盘") || !strings.Contains(out.String(), "执行中断") || !strings.Contains(out.String(), "DC1-LEF01") {

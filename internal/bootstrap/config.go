@@ -34,7 +34,7 @@ type Config struct {
 	BackupSnapshot string `yaml:"backup_snapshot,omitempty"`
 
 	// Output roots; each defaults to a directory under
-	// ~/.local/share/gatework/environments/lab/tools/fabric.
+	// ~/.local/share/gatework/v1/environments/lab/tools/fabric.
 	Snapshots string `yaml:"snapshots,omitempty"` // collect --output
 	Plans     string `yaml:"plans,omitempty"`     // plan --output
 	Journal   string `yaml:"journal,omitempty"`   // deploy --journal
@@ -91,6 +91,9 @@ func loadSettings(ctx context.Context, environ map[string]string, home, settings
 	for _, p := range []*string{&c.Intent, &c.Baseline, &c.Policy, &c.KnownHosts, &c.Snapshots, &c.Plans, &c.Journal} {
 		*p = nbootstrap.ResolvePath(*p, base, home)
 	}
+	c.Snapshots = nbootstrap.VersionedDir(c.Snapshots)
+	c.Plans = nbootstrap.VersionedDir(c.Plans)
+	c.Journal = nbootstrap.VersionedDir(c.Journal)
 	c.Network = cmp.Or(environment, environ["GATEWORK_ENVIRONMENT"], c.Network)
 	if !disabled && c.Network == "" {
 		// Keep standalone operation when no default network was configured.

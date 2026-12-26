@@ -28,7 +28,7 @@ type Observation struct {
 func ReadObservation(ctx context.Context, d nd.Device, dims []evidence.Dimension, raw ops.Snapshots, dial ops.Dialer, policy cache.Policy) (Observation, error) {
 	// Both phases must use the same device and view. An unbound config
 	// refresh would replace the bound runtime history before it can be read.
-	req := ops.RefreshRequest{Devices: []nd.Device{d}, Snapshots: raw, Dialer: dial, Policy: policy, RequireIdentity: true}
+	req := ops.RefreshRequest{Devices: []nd.Device{d}, Snapshots: raw, Dialer: dial, Policy: policy, RequireIdentity: policy.Mode != cache.ModeOffline}
 	probes := nxos.Probes()[:1]
 	config := probes[0]
 	var o Observation

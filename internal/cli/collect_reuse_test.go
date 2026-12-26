@@ -14,12 +14,17 @@ import (
 	"github.com/gatework/fabric/internal/bootstrap"
 	"github.com/gatework/fabric/internal/synth"
 	"github.com/gatework/fabric/vendors/nxos"
+	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/operator"
 	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/store/environment"
 	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netparse/observation"
 )
 
 func TestCollectionReusesOnlyVerifiedDeviceEvidence(t *testing.T) {
@@ -34,6 +39,12 @@ func TestCollectionReusesOnlyVerifiedDeviceEvidence(t *testing.T) {
 		if raw, ok := g.Outputs[addr][p.Command]; ok {
 			c.Outputs = append(c.Outputs, capture.Output{Command: p.Command, Raw: raw, RecordedAt: at})
 		}
+	}
+	rejected := c
+	rejected.Outputs = append([]capture.Output(nil), c.Outputs...)
+	rejected.Outputs[0].Raw += "\n% Invalid command at '^' marker\n"
+	if completeWithin(t.Context(), rejected, now, 5*time.Minute) {
+		t.Fatal("reused rejected configuration")
 	}
 	root := t.TempDir()
 	old, err := store.NewCollectionBatch(root, at)
@@ -84,12 +95,42 @@ func TestCollectionReusesOnlyVerifiedDeviceEvidence(t *testing.T) {
 		code := run(t.Context(), args, e)
 		var doc struct {
 			Result struct {
-				Path     string
-				Receipts []cache.Receipt
+				CollectionID string `json:"collection_id"`
+				Path         string
+				Receipts     []cache.Receipt
 			}
 		}
 		if code != ExitOK || json.Unmarshal(out.Bytes(), &doc) != nil || len(doc.Result.Receipts) != 1 || doc.Result.Receipts[0].Source != cache.SourceReused {
 			t.Fatalf("collect %d (%d): %s %s", i, code, &out, &diag)
+		}
+		layout := nboot.Env{Home: e.home, Environ: e.environ}
+		dbPath, err := environment.Path(layout.DataRoot(), layout.EnvironmentName(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref := environment.CollectionRef{Environment: layout.EnvironmentName(nil), Module: "fabric", ID: doc.Result.CollectionID}
+		m, err := environment.LoadHandoff(t.Context(), dbPath, ref, doc.Result.Receipts[0].DeviceKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p observation.Projection
+		if err := json.Unmarshal(m.Projection, &p); err != nil {
+			t.Fatal(err)
+		}
+		steps := make([]observation.Step, len(m.Capture.Outputs))
+		for j, o := range m.Capture.Outputs {
+			step := observation.Step{At: o.RecordedAt, Successful: o.OK(), Dimensions: map[evidence.Dimension]evidence.Status{}}
+			for _, dim := range m.Receipt.Dimensions {
+				for _, proof := range dim.Commands {
+					if proof.Command == o.Command && proof.Digest == o.Digest() {
+						step.Dimensions[dim.Dimension] = dim.Status
+					}
+				}
+			}
+			steps[j] = step
+		}
+		if err := p.Validate(d.Mgmt, steps); err != nil || p.Snapshot.Kind != observation.Fabric || !p.Snapshot.At.Equal(at) {
+			t.Fatalf("invalid handoff: %v %+v", err, p.Snapshot.Evidence)
 		}
 		obs, err := snapshot.ReadDir(t.Context(), filepath.Join(doc.Result.Path, addr.String()))
 		if err != nil || !obs.RecordedAt().Equal(at) || obs.Outputs[0].Digest() != c.Outputs[0].Digest() {
@@ -116,5 +157,26 @@ func TestCollectionReusesOnlyVerifiedDeviceEvidence(t *testing.T) {
 	hits, err := collectionReuse(t.Context(), e, []device.Device{d}, root, time.Now().UTC(), 5*time.Minute)
 	if err != nil || len(hits) != 0 {
 		t.Fatalf("failed current receipt reused older bytes: %v %v", len(hits), err)
+	}
+}
+
+func TestCollectionPermissionStopsBeforeFetchOrExport(t *testing.T) {
+	t.Parallel()
+	ctx := (operator.Operation{}).WithDeviceAuthorization(t.Context(), func(module string, d device.Device) bool { return module == "fabric" && d.ID == "allowed" })
+	root := filepath.Join(t.TempDir(), "private")
+	cmd := &cobra.Command{Use: "collect"}
+	cmd.SetContext(ctx)
+	targets := []device.Device{{ID: "allowed"}, {ID: "denied"}}
+	if err := previewCollection(cmd, targets); err == nil {
+		t.Fatal("preview leaked an unselected member")
+	}
+	if err := collectBatch(cmd, env{}, targets, root, 1, func(context.Context, device.Device) (capture.Capture, error) {
+		t.Error("denied collection dialed a device")
+		return capture.Capture{}, nil
+	}); err == nil {
+		t.Fatal("denied collection succeeded")
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("denied collection created files: %v", err)
 	}
 }

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"iter"
@@ -13,13 +14,14 @@ import (
 
 	"github.com/gatework/fabric/device"
 	inventory "github.com/gatework/fabric/internal/fleet"
-	"github.com/gatework/fabric/vendors/nxos"
+	"github.com/gatework/fabric/observation"
 	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	nd "github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store/environment"
+	wire "github.com/gatework/netparse/observation"
 )
 
 type observeDevice = func(context.Context, nd.Device) (inventory.Observation, error)
@@ -68,40 +70,36 @@ func (storedMember) SetStatus(context.Context, netip.Addr, cache.Status) error {
 	return fs.ErrPermission
 }
 
-func projectLocations(ctx context.Context, id string, m *environment.Member) {
-	for pos, o := range m.Capture.Outputs {
-		if !o.OK() || o.RecordedAt.IsZero() {
+func projectLocations(id string, m *environment.Member, p wire.Projection, state device.State) {
+	for _, e := range p.Snapshot.Evidence {
+		if !e.Status.Usable() || e.At.IsZero() {
 			continue
 		}
-		sw := &device.Switch{}
-		dim, ok := nxos.Dimension(o.Command)
-		if !ok || dim != device.DimMACs && dim != device.DimMACIPs {
-			continue
-		}
-		nxos.Observe(ctx, sw, dim, nxos.Text(ctx, o))
-		if !sw.Coverage.Status(dim).Usable() {
-			continue
-		}
-		loc := environment.Location{DeviceKey: m.Receipt.DeviceKey(), ObservationID: environment.ObservationID(id, m.Receipt.DeviceKey(), pos), ObservedAt: o.RecordedAt}
-		for _, row := range sw.State.MACs {
-			if row.MAC == "" || row.Port == "" {
-				continue
+		pos := p.Steps[e.Dimension] - 1
+		loc := environment.Location{DeviceKey: m.Receipt.DeviceKey(), ObservationID: environment.ObservationID(id, m.Receipt.DeviceKey(), pos), ObservedAt: e.At}
+		switch e.Dimension {
+		case device.DimMACs:
+			for _, row := range state.MACs {
+				if row.MAC == "" || row.Port == "" {
+					continue
+				}
+				loc.Subject, loc.Location, loc.Kind = string(row.MAC), row.Port, "mac_forwarding_port"
+				if row.RemoteVTEP != "" {
+					loc.Kind, loc.Location = "evpn_remote_vtep", row.RemoteVTEP
+				}
+				if row.PeerLearned {
+					loc.Kind = "vpc_peer_port"
+				}
+				m.Locations = append(m.Locations, loc)
 			}
-			loc.Subject, loc.Location, loc.Kind = string(row.MAC), row.Port, "mac_forwarding_port"
-			if row.RemoteVTEP != "" {
-				loc.Kind, loc.Location = "evpn_remote_vtep", row.RemoteVTEP
+		case device.DimMACIPs:
+			for _, row := range state.MACIPs {
+				if row.IP == "" || row.MAC == "" {
+					continue
+				}
+				loc.Subject, loc.Location, loc.Kind = row.IP, string(row.MAC), "evpn_mac_ip"
+				m.Locations = append(m.Locations, loc)
 			}
-			if row.PeerLearned {
-				loc.Kind = "vpc_peer_port"
-			}
-			m.Locations = append(m.Locations, loc)
-		}
-		for _, row := range sw.State.MACIPs {
-			if row.IP == "" || row.MAC == "" {
-				continue
-			}
-			loc.Subject, loc.Location, loc.Kind = row.IP, string(row.MAC), "evpn_mac_ip"
-			m.Locations = append(m.Locations, loc)
 		}
 	}
 }
@@ -120,11 +118,35 @@ func fabricMembers(ctx context.Context, id, root string, rows []inventory.Collec
 			}
 			m, err := environment.AttestedMember(r.Receipt, raw)
 			if err == nil {
-				projectLocations(ctx, id, &m)
+				err = projectMember(ctx, id, &m)
 			}
 			if !yield(m, err) || err != nil {
 				return
 			}
 		}
 	}
+}
+
+func projectMember(ctx context.Context, id string, m *environment.Member) error {
+	p, state, err := observation.ProjectTables(ctx, m.Capture)
+	if err != nil {
+		return err
+	}
+	// The conditional NX-OS procedure attests every issued command under
+	// a single dimension. Bind each fact to the exact command it decoded.
+	proofs, err := environment.MatchCommands(m.Receipt, m.Capture)
+	if err != nil {
+		return err
+	}
+	for _, e := range p.Snapshot.Evidence {
+		if n := p.Steps[e.Dimension]; n > 0 {
+			proof := proofs[n-1]
+			m.Receipt.Dimensions = append(m.Receipt.Dimensions, cache.DimensionReceipt{
+				Dimension: e.Dimension, Status: e.Status, Source: proof.Source, ObservedAt: e.At, Commands: []cache.CommandReceipt{proof},
+			})
+		}
+	}
+	projectLocations(id, m, p, state)
+	m.Projection, err = json.Marshal(p)
+	return err
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/store/environment"
 )
 
@@ -44,6 +45,12 @@ interface Ethernet1/1
 		}
 	}
 	save("original", m)
+	old := o
+	old.RecordedAt = at.Add(-time.Hour)
+	m.Capture.Outputs = []capture.Output{old, o}
+	save("retried", m)
+	m.Capture.Outputs[1].Failure = failure.CodeUnreachable
+	save("failed-retry", m)
 	m.Capture.Outputs = nil
 	m.Receipt.Stored = false
 	save("later", m)
@@ -57,6 +64,13 @@ interface Ethernet1/1
 			t.Fatal(err)
 		}
 		return res
+	}
+	retried := trace(p, "retried", device.Selector{})
+	if !slices.Equal(retried.Evidence, []string{environment.ObservationID("retried", rc.DeviceKey(), 1)}) || len(retried.Members) != 1 || !retried.Members[0].FirstObservedAt.Equal(at) {
+		t.Fatalf("superseded witness used: %+v", retried)
+	}
+	if failed := trace(p, "failed-retry", device.Selector{}); len(failed.Evidence) != 0 || failed.Status != "partial" {
+		t.Fatalf("failed retry reused old witness: %+v", failed)
 	}
 	got := trace(p, "original", device.Selector{})
 	expected := environment.ObservationID("original", rc.DeviceKey(), 0)
@@ -136,5 +150,25 @@ func TestHistoricalPathRequiresPinnedTopology(t *testing.T) {
 	got = trace("broken", true)
 	if got.Status != "findings" || got.Trace.Verdict != operator.PathVerdictFail || got.Trace.Break == nil || got.Trace.Break.Verdict != operator.PathVerdictFail {
 		t.Fatalf("confirmed failure masked by incomplete topology: %+v", got.Trace)
+	}
+}
+
+func TestCollectionSelectionInputs(t *testing.T) {
+	t.Parallel()
+	found := 0
+	for _, op := range operator.OperationsForEnvironment("lab", t.TempDir()) {
+		if op.ID != "fabric.collect" && op.ID != "fabric.collect.preview" {
+			continue
+		}
+		fields := op.InputSchema["properties"].(map[string]any)
+		for _, key := range []string{"select", "exclude"} {
+			if _, ok := fields[key]; !ok {
+				t.Errorf("%s missing %q", op.ID, key)
+			}
+		}
+		found++
+	}
+	if found != 2 {
+		t.Fatalf("found %d collection operations", found)
 	}
 }

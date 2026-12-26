@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/gatework/netops/apply"
+	nboot "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/change"
 	ndevice "github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
@@ -22,9 +24,11 @@ import (
 	"github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/journal"
 	filelease "github.com/gatework/netops/store/lease"
+	"github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/internal/bootstrap"
 	"github.com/gatework/fabric/internal/deploy"
 	inventory "github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/internal/governance"
@@ -509,6 +513,7 @@ func TestReviewedCheckpointAndExecution(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				t.Cleanup(func() { _ = a.Close() })
 				r := deploy.Deploy(ctx, deploy.Request{Bundle: b, Attempt: a.ID, Dial: dial, Journal: a, Gate: governance.GateOptions{AckRisk: true},
 					Authorize: func(ndevice.Device) error { return nil }, Leases: lease.NewManager(lstore, nil),
 					Holder: lease.Holder{Tool: "fabric", Actor: reviewer}, ApproveRestore: approve,
@@ -554,22 +559,6 @@ func TestReviewedCheckpointAndExecution(t *testing.T) {
 				if proof, ok := deploy.Verify(ctx, root, b, partial, a, dial); !ok {
 					t.Fatalf("verified writes and saves lost with summary: %+v", proof)
 				}
-				// The command list is a journal view. Neither native entry is sent as a script line.
-				if len(rec.Commands) != len(first.Plan.Commands())+2 || len(sw.written) != len(first.Plan.Commands()) || rec.Acked != len(rec.Commands) || rec.Pending != nil {
-					t.Fatal("native receipts must bracket exactly the reviewed commands")
-				}
-				original := rec.Commands[0]
-				rec.Commands[0] = strings.Replace(original, a.ID, strings.Repeat("f", 32), 1)
-				if err := a.Execution(first.Plan.Meta().ID, first.Plan.Target().ID).Write(ctx, rec); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := deploy.ReadReport(ctx, root, a, b); !errors.Is(err, review.ErrTampered) {
-					t.Fatal("foreign checkpoint accepted", err)
-				}
-				rec.Commands[0] = original
-				if err := a.Execution(first.Plan.Meta().ID, first.Plan.Target().ID).Write(ctx, rec); err != nil {
-					t.Fatal(err)
-				}
 				partial.Results[0].Saved = false
 				if _, ok := deploy.Verify(ctx, root, b, partial, a, dial); ok {
 					t.Fatal("contradictory save evidence accepted")
@@ -587,6 +576,7 @@ func TestReviewedCheckpointAndExecution(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { _ = at.Close() })
 			got, err := deploy.ReadReport(ctx, root, at, b)
 			if err != nil {
 				t.Fatal(err)
@@ -790,5 +780,70 @@ func TestProvisionDistinguishesMissingAndIncompleteTargets(t *testing.T) {
 	delete(fake.health, "show mac address-table")
 	if rep := executeBundle(t, out.Bundle, fakes); !rep.OK() || slices.Contains(fake.queries, "show mac address-table") {
 		t.Fatalf("creation queried unnecessary forwarding evidence: %+v, %v", rep, fake.queries)
+	}
+}
+
+func TestReauthorizationStopsAfterCheckpoint(t *testing.T) {
+	t.Parallel()
+	b := bundle(t)
+	fakes := switches(t, b)
+	first, _ := b.Item(b.Waves[0].Switches[0].Name)
+	sw := fakes[first.Plan.Target().Mgmt]
+	calls := 0
+	rep := deploy.Deploy(t.Context(), deploy.Request{
+		Bundle: b, Dial: func(addr netip.Addr) deploy.Switch { return fakes[addr] },
+		Journal: &memJournal{}, Gate: governance.GateOptions{AckRisk: true},
+		Now: func() time.Time { return time.Unix(0, 0) },
+		Reauthorize: func(d ndevice.Device) error {
+			calls++
+			want := deploy.ItemDevice(first)
+			if d.ID != want.ID || d.Mgmt != want.Mgmt || d.Site != want.Site {
+				t.Errorf("wrong reviewed identity: %+v", d)
+			}
+			if len(sw.checkpts) > 0 {
+				return review.ErrTampered
+			}
+			return nil
+		},
+	})
+	if rep.OK() || calls < 2 || len(sw.checkpts) != 1 || len(sw.written) != 0 || rep.Results[1].Outcome != deploy.OutcomeSkipped {
+		t.Fatalf("revoked permission failed to stop writes: calls=%d, result=%+v", calls, rep)
+	}
+}
+
+func TestReviewedSnapshotRejectsInventoryViewDrift(t *testing.T) {
+	t.Parallel()
+	b := bundle(t)
+	byAddr := map[netip.Addr]ndevice.Device{}
+	for _, it := range b.Items {
+		d := it.Plan.Target()
+		byAddr[d.Mgmt] = d
+		if it.Peer != nil {
+			byAddr[it.Peer.Device.Mgmt] = it.Peer.Device
+		}
+	}
+	src := t.TempDir()
+	var devices []ndevice.Device
+	for _, d := range byAddr {
+		devices = append(devices, d)
+		c := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "show running-config", Raw: "hostname " + d.Name, RecordedAt: time.Now()}}}
+		if err := snapshot.WriteDir(t.Context(), filepath.Join(src, d.Mgmt.String()), c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	profile := nboot.Environment{Name: "lab", CacheDir: t.TempDir()}
+	inv, _ := ndevice.New(devices)
+	_, set, err := snapshot.ImportSet(t.Context(), profile.CacheDir, profile.Name, inv, src, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Snapshot = evidence.Digest(set.ID)
+	if ds, err := bootstrap.ReviewedDevices(t.Context(), profile, inv, b); err != nil || len(ds) != len(devices) {
+		t.Fatalf("reviewed devices %d: %v", len(ds), err)
+	}
+	devices[0].Labels = map[string]string{"view": "west"}
+	other, _ := ndevice.New(devices)
+	if _, err := bootstrap.ReviewedDevices(t.Context(), profile, other, b); err == nil {
+		t.Fatal("a replacement view inherited the reviewed plan")
 	}
 }

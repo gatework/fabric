@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	nboot "github.com/gatework/netops/bootstrap"
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/evidence"
 
@@ -46,19 +47,26 @@ func newChange(e env) *cobra.Command {
 			"  fabric change --verify EXECUTION_ID\n  fabric change --plan --rollback-from EXECUTION_ID --switch 192.0.2.1",
 		Args: f.validate,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			options := f
+			if cmd.Flags().Changed("journal") {
+				options.ledger = nboot.VersionedDir(f.ledger)
+			}
+			if cmd.Flags().Changed("plans") {
+				options.plans = nboot.VersionedDir(f.plans)
+			}
 			changeEnv := e
 			changeEnv.environmentName, _ = cmd.Flags().GetString("environment")
 			switch {
 			case f.rollbackFrom != "":
-				return f.planRollback(cmd, changeEnv)
+				return options.planRollback(cmd, changeEnv)
 			case f.planRequested:
-				return f.plan(cmd, changeEnv)
+				return options.plan(cmd, changeEnv)
 			case f.showID != "":
-				return f.show(cmd, changeEnv)
+				return options.show(cmd, changeEnv)
 			case f.applyID != "":
-				return f.apply(cmd, changeEnv)
+				return options.apply(cmd, changeEnv)
 			default:
-				return f.verify(cmd, changeEnv)
+				return options.verify(cmd, changeEnv)
 			}
 		},
 	}

@@ -26,7 +26,7 @@ func (j *failSaveAck) Execution(_, _ string) apply.Journal { return j }
 func (j *failSaveAck) Write(ctx context.Context, r apply.Record) error {
 	// Lose only the first write of the save acknowledgement. The final
 	// record must still reach the real journal without another device save.
-	if !j.failed && r.Status == apply.StatusExecuting && r.Pending == nil && r.Acked == j.steps {
+	if !j.failed && len(r.Steps) == 2 && r.Steps[1].Stage == apply.StageSave && r.Steps[1].Acked {
 		j.failed = true
 		return errors.New("save acknowledgement storage unavailable")
 	}
@@ -49,9 +49,10 @@ func TestFinalizePreservesAcknowledgedSaveAfterJournalFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = a.Close() })
 	j := &failSaveAck{
 		Journal: a.Execution(first.Plan.Meta().ID, first.Plan.Target().ID),
-		steps:   len(first.Plan.Commands()) + 2, // checkpoint, script, save
+		steps:   len(first.Plan.Commands()),
 	}
 	fakes := switches(t, b)
 	dial := func(addr netip.Addr) deploy.Switch { return fakes[addr] }
@@ -78,6 +79,20 @@ func TestFinalizePreservesAcknowledgedSaveAfterJournalFailure(t *testing.T) {
 		if ok || len(proofs) != 2 || proofs[0].Status != "verified" {
 			t.Fatalf("expected only the first switch to verify: %+v", proofs)
 		}
+	}
+	// A checkpoint copied from another execution must not be joined to
+	// the current journal when rebuilding a missing summary.
+	var cp deploy.CheckpointReceipt
+	path := deploy.CheckpointPath(a.ID, first.Mgmt)
+	if err := st.ReadJSON(ctx, path, 0, &cp); err != nil {
+		t.Fatal(err)
+	}
+	cp.Checkpoint = "fabric-foreign-20260101T000000"
+	if _, err := st.WriteJSON(ctx, path, cp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deploy.ReadReport(ctx, st.Root(), a, b); !errors.Is(err, review.ErrTampered) {
+		t.Fatalf("foreign checkpoint accepted: %v", err)
 	}
 	if got := fakes[first.Plan.Target().Mgmt].saves; got != 1 {
 		t.Fatalf("device saves = %d, want exactly one", got)

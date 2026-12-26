@@ -1,19 +1,27 @@
 package cli
 
 import (
+	"context"
+	"net/netip"
+	"reflect"
+
 	"github.com/gatework/netops/authz"
 	ndevice "github.com/gatework/netops/device"
 	"github.com/gatework/netops/lease"
+	"github.com/gatework/netops/operator"
 
 	"github.com/gatework/fabric/internal/bootstrap"
+	"github.com/gatework/fabric/internal/review"
 )
 
 // guard holds what protects a change: who the operator is, what the
 // authorization policy allows, and the leases shared with other tools.
 type guard struct {
-	actor  string
-	policy *authz.Policy
-	leases *lease.Manager
+	actor   string
+	devices map[netip.Addr]ndevice.Device
+	allow   func(string, ndevice.Device) bool
+	policy  *authz.CompiledPolicy
+	leases  *lease.Manager
 }
 
 func newGuard(e env, authzPath string) (*guard, error) {
@@ -29,12 +37,70 @@ func newGuard(e env, authzPath string) (*guard, error) {
 	return &guard{actor: actor, policy: policy, leases: leases}, nil
 }
 
-// authorize returns the check of perm, or nil without a policy.
-func (g *guard) authorize(perm authz.Permission) func(ndevice.Device) error {
-	if g.policy == nil {
-		return func(ndevice.Device) error { return nil }
+// Bind the exact inventory used to build the dialer, including view and
+// policy labels. Standalone execution uses the plan's own device identity.
+func (g *guard) bind(ctx context.Context, devices []ndevice.Device) {
+	g.allow = operator.DeviceAuthorization(ctx)
+	if devices == nil {
+		return
 	}
-	return func(d ndevice.Device) error { return g.policy.Authorize(g.actor, perm, d) }
+	g.devices = make(map[netip.Addr]ndevice.Device, len(devices))
+	for _, d := range devices {
+		g.devices[d.Mgmt] = d.Clone()
+	}
+}
+
+func (g *guard) authorize(perm authz.Permission) func(ndevice.Device) error {
+	return func(d ndevice.Device) error {
+		if g.devices != nil {
+			original, ok := g.devices[d.Mgmt]
+			if !ok || d.Platform != original.Platform {
+				return review.ErrTampered
+			}
+			d = original
+		}
+		if g.allow != nil && !g.allow("fabric", d.Clone()) {
+			return review.ErrTampered
+		}
+		if g.policy == nil {
+			return nil
+		}
+		return g.policy.Authorize(g.actor, perm, d)
+	}
+}
+
+// All workers read an immutable binding. A revoked policy or a replaced
+// inventory member between the checkpoint and a command stops delivery.
+func (g *guard) recheck(ctx context.Context, e env, b *review.Bundle, policyPath string, perm authz.Permission) func(ndevice.Device) error {
+	return func(d ndevice.Device) error {
+		if g.devices != nil {
+			ds, err := e.reviewedDevices(ctx, b)
+			if err != nil {
+				return err
+			}
+			if len(ds) != len(g.devices) {
+				return review.ErrTampered
+			}
+			for _, current := range ds {
+				if !reflect.DeepEqual(g.devices[current.Mgmt], current) {
+					return review.ErrTampered
+				}
+			}
+		}
+		policy, err := bootstrap.ReadAuthz(policyPath)
+		if err != nil {
+			return err
+		}
+		now := *g
+		now.policy = policy
+		if err := now.authorize(perm)(d); err != nil {
+			return err
+		}
+		if b.RestoreHealth != nil {
+			return now.authorize(authz.PermApprove)(d)
+		}
+		return nil
+	}
 }
 
 func (g *guard) holder(purpose string) lease.Holder {

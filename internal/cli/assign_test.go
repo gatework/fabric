@@ -234,6 +234,7 @@ func TestAssignmentReplanChecksBothPeers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = attempt.Close() })
 	rep := deploy.Deploy(t.Context(), deploy.Request{Bundle: saved, Attempt: attempt.ID, Journal: attempt, Gate: governance.GateOptions{AckRisk: true},
 		Dial: func(mgmt netip.Addr) deploy.Switch {
 			if mgmt != peer.Mgmt {

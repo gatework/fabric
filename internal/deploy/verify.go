@@ -13,6 +13,7 @@ import (
 
 	"github.com/gatework/netops/apply"
 	"github.com/gatework/netops/change"
+	ndevice "github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/journal"
@@ -84,11 +85,11 @@ func ReadReport(ctx context.Context, root string, a *journal.Attempt, b *review.
 			r.Wave, r.Outcome = w.Index, OutcomeUncertain
 			rec, err := a.Record(ctx, it.Plan.Meta().ID, it.Plan.Target().ID)
 			if err == nil {
-				if !matchesPlan(a.ID, it, rec) {
+				if !matchesPlan(a.ID, it, rec) || r.Checkpoint != "" && !checkpointAcked(rec, r.Checkpoint) {
 					return rep, review.ErrTampered
 				}
 				r.Record = &rec
-				r.Saved = b.Save && saved(rec) && checkpointAcked(rec, r.Checkpoint)
+				r.Saved = b.Save && !rec.Unconfirmed && saved(rec) && checkpointAcked(rec, r.Checkpoint)
 			} else if !errors.Is(err, journal.ErrNotFound) {
 				return rep, err
 			}
@@ -98,37 +99,71 @@ func ReadReport(ctx context.Context, root string, a *journal.Attempt, b *review.
 	return rep, nil
 }
 
+func samePlanTarget(it *review.Item, d ndevice.Device) bool {
+	target := it.Plan.Target()
+	return d.ID == target.ID && d.Name == target.Name && d.Mgmt == target.Mgmt && d.Platform == target.Platform && d.Labels["view"] == target.Labels["view"]
+}
+
+// Native steps are journal entries, never CLI text. A sent command or a
+// restore must follow the acknowledged checkpoint of this execution.
+func executionSteps(attempt, restore string, rec apply.Record) bool {
+	if !rec.Sent() {
+		return true
+	}
+	if attempt == "" || len(rec.Steps) == 0 || rec.Steps[0].Stage != apply.StageCheckpoint {
+		return false
+	}
+	cp := rec.Steps[0]
+	stamp, ok := strings.CutPrefix(cp.Name, "fabric-"+attempt[:min(len(attempt), 12)]+"-")
+	if _, err := time.Parse("20060102T150405", stamp); !ok || err != nil {
+		return false
+	}
+	rest := rec.Steps[1:]
+	if !cp.Acked {
+		return len(rest) == 0 && rec.Acked == 0 && rec.Pending == nil
+	}
+	if restore != "" && len(rest) > 0 {
+		if rest[0].Stage != apply.StageRestore || rest[0].Name != restore || !rest[0].Acked && len(rest) > 1 {
+			return false
+		}
+		rest = rest[1:]
+	}
+	return len(rest) == 0 || len(rest) == 1 && rest[0].Stage == apply.StageSave && rest[0].Name == "" &&
+		rec.Acked == len(rec.Commands) && rec.Pending == nil
+}
+
 func matchesPlan(attempt string, it *review.Item, rec apply.Record) bool {
 	p := it.Plan
 	digest, err := p.Digest()
 	id := rec.Identity
-	if err != nil || rec.Schema != apply.SchemaVersion || rec.Mode != apply.ModeExecute ||
-		id.PlanDigest != digest || id.PlanID != p.Meta().ID || id.Baseline != p.Baseline() ||
-		id.Device.ID != p.Target().ID || id.Device.Mgmt != p.Target().Mgmt {
+	commands := p.Commands()
+	restore, restoring := p.Change().(nxos.CheckpointRestore)
+	if restoring {
+		// Native rollback is a journaled step, not a CLI command.
+		commands = nil
+	}
+	if len(commands) != len(rec.Commands) || rec.Acked < 0 || rec.Acked > len(commands) || rec.Pending != nil && (*rec.Pending != rec.Acked || *rec.Pending >= len(commands)) {
 		return false
 	}
-	if rec.Acked < 0 || rec.Acked > len(rec.Commands) || rec.Pending != nil && (*rec.Pending != rec.Acked || rec.Acked >= len(rec.Commands)) {
+	if rec.Status == apply.StatusVerified && (rec.Acked != len(commands) || rec.Pending != nil) {
 		return false
 	}
-	cmds := rec.Commands
-	if len(cmds) > 0 && strings.HasPrefix(cmds[0], "[fabric checkpoint "+attempt+" ") {
-		cmds = cmds[1:]
-		if len(cmds) > 0 && cmds[len(cmds)-1] == saveEntry {
-			cmds = cmds[:len(cmds)-1]
-		}
-	} else if rec.Sent() {
-		return false
-	}
-	planned := p.Commands()
-	if len(cmds) != len(planned) {
-		return false
-	}
-	for i, c := range planned {
-		if cmds[i] != c.Display() {
+	for i, c := range commands {
+		if rec.Commands[i] != c.Display() {
 			return false
 		}
 	}
-	return true
+	return err == nil && rec.Schema == apply.SchemaVersion && rec.Mode == apply.ModeExecute &&
+		id.Attempt != "" && id.PlanDigest == digest && id.PlanID == p.Meta().ID && id.Baseline == p.Baseline() &&
+		samePlanTarget(it, id.Device) && executionSteps(attempt, restore.Name, rec)
+}
+
+func saved(rec apply.Record) bool {
+	return slices.Contains(rec.Steps, apply.Step{Stage: apply.StageSave, Acked: true})
+}
+
+func checkpointAcked(rec apply.Record, checkpoint string) bool {
+	return checkpoint != "" && slices.Contains(rec.Steps, apply.Step{Stage: apply.StageCheckpoint, Name: checkpoint, Acked: true})
 }
 
 // The journal is authoritative. The summary must not substitute the
@@ -136,9 +171,10 @@ func matchesPlan(attempt string, it *review.Item, rec apply.Record) bool {
 func matchesReceipt(attempt string, it *review.Item, r SwitchResult, rec apply.Record) bool {
 	reported := r.Record
 	return matchesPlan(attempt, it, rec) && !rec.Unconfirmed && reported != nil && !reported.Unconfirmed && matchesPlan(attempt, it, *reported) &&
-		reported.Started.Equal(rec.Started) && reported.Status == rec.Status && reported.Observed == rec.Observed &&
+		reported.Started.Equal(rec.Started) &&
+		reported.Identity.Attempt == rec.Identity.Attempt && reported.Status == rec.Status && reported.Observed == rec.Observed &&
 		reported.Acked == rec.Acked && reflect.DeepEqual(reported.Pending, rec.Pending) && slices.Equal(reported.Commands, rec.Commands) &&
-		r.Saved == saved(rec)
+		r.Saved == saved(rec) && slices.Equal(reported.Steps, rec.Steps)
 }
 
 // Verification compares a fresh configuration and adjacency set with one execution.
@@ -182,7 +218,7 @@ func verifySwitch(ctx context.Context, root string, b *review.Bundle, it *review
 	if err != nil {
 		return err
 	}
-	wrote := rec.Pending != nil && *rec.Pending > 0 || rec.Acked > 1
+	wrote := rec.Pending != nil || rec.Acked > 0 || slices.ContainsFunc(rec.Steps, func(step apply.Step) bool { return step.Stage == apply.StageRestore })
 	if !matchesReceipt(a.ID, it, r, rec) || !wrote && rec.Status != apply.StatusSatisfied || r.Saved && !b.Save {
 		return review.ErrTampered
 	}
@@ -250,7 +286,7 @@ func verifiedBefore(ctx context.Context, root string, a *journal.Attempt, it *re
 	if err != nil {
 		return nil, err
 	}
-	if r.Checkpoint != cp.Checkpoint || r.CheckpointFingerprint != cp.CheckpointFingerprint || (!checkpointAcked(rec, cp.Checkpoint) || rec.Commands[0] != checkpointEntry(a.ID, cp.Checkpoint)) {
+	if r.Checkpoint != cp.Checkpoint || r.CheckpointFingerprint != cp.CheckpointFingerprint || !checkpointAcked(rec, cp.Checkpoint) {
 		return nil, review.ErrTampered
 	}
 	if _, err := it.Plan.Verify(cp.Config, cfg); err != nil {
@@ -270,7 +306,7 @@ func restoreSource(ctx context.Context, source *journal.Attempt, it *review.Item
 	if err != nil {
 		return "", err
 	}
-	if !matchesPlan(source.ID, it, rec) || rec.Acked < len(p.Commands())+1 || !canRestore(rec, checkpoint) || rec.Commands[0] != checkpointEntry(source.ID, checkpoint) {
+	if !matchesPlan(source.ID, it, rec) || rec.Acked != len(p.Commands()) || !canRestore(rec, checkpoint) {
 		return "", review.ErrTampered
 	}
 	return rec.Observed, nil
@@ -354,7 +390,11 @@ func PlanRestore(ctx context.Context, root string, source *journal.Attempt, b *r
 	if cfg == nil || !it.MatchesHostname(cfg.Hostname) || plan.Fingerprint(cfg) != observed {
 		return nil, review.ErrTampered
 	}
-	p, err := change.NewPlan(change.Meta{ID: "restore-" + it.Plan.Meta().ID, Created: now.UTC(), Author: record.Requester}, it.Plan.Target(), cfg, change.Change[*device.Config](restore), plan.Fingerprint)
+	codec, err := change.NewCodec(plan.Fingerprint, change.DecodeAs[*device.Config, nxos.CheckpointRestore](nxos.KindRestore))
+	if err != nil {
+		return nil, err
+	}
+	p, err := codec.NewPlan(change.Meta{ID: "restore-" + it.Plan.Meta().ID, Created: now.UTC(), Author: record.Requester}, it.Plan.Target(), cfg, restore)
 	if err != nil {
 		return nil, err
 	}
