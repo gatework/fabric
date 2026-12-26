@@ -21,7 +21,8 @@ func Text(ctx context.Context, o capture.Output) string {
 
 // Clean turns a terminal receipt into command output: carriage returns are
 // removed, and so are the echoed command on the first line and the closing
-// prompt on the last.
+// prompt on the last. A recorded prompt can extend the heuristic length
+// bound but cannot turn an arbitrary data row into a prompt.
 //
 // It slices instead of splitting: receipts are megabytes and loaded by
 // the thousand.
@@ -41,14 +42,13 @@ func Clean(raw, command, prompt string) string {
 		text = strings.TrimRight(text, " \t\n")
 		start := strings.LastIndexByte(text, '\n') + 1
 		last := strings.TrimSpace(text[start:])
-		if last == "" || (prompt != "" && last == prompt) || (len(last) < 80 && promptLine.MatchString(last)) {
-			if last == "" {
-				return ""
-			}
-			text = text[:start]
-			continue
+		if last == "" {
+			return ""
 		}
-		return text
+		if (len(last) >= 80 && last != prompt) || !promptLine.MatchString(last) {
+			return text
+		}
+		text = text[:start]
 	}
 }
 

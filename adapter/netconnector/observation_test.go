@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/vendors"
 	"github.com/gatework/netops/batch"
+	"github.com/gatework/netops/budget"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/change"
@@ -250,6 +252,70 @@ func TestDeviceSessionRejectsDriftBeforeNativeOperations(t *testing.T) {
 			}
 			if !errors.Is(err, change.ErrDrifted) {
 				t.Fatalf("expected drift refusal, got %v", err)
+			}
+		})
+	}
+}
+
+func TestBudgetedQueryVerifiesConfigurationBeforeArchiving(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, body string
+		want       failure.Code
+	}{
+		{"verified", "hostname leaf\r\n", failure.CodeUnset},
+		{"incomplete", "!Command: show running-config\r\n", failure.CodeIncomplete},
+		{"exhausted", "", failure.CodeLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var reads []connectortest.Step
+			if tc.body != "" {
+				reads = append(reads, reply(nxos.RunningConfig, tc.body))
+			}
+			dialer, d := scriptedLeaf(t, reads...)
+			d.Labels = map[string]string{"view": "tenant-a"}
+			root := t.TempDir()
+			raw, err := snapshot.OpenDevice(root, d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := &netconnector.Query{Dialer: func() (*connector.Dialer, error) { return dialer, nil }, CacheDir: root, ConfigTTL: time.Hour}
+			b, err := budget.New(budget.Limits{Device: 2048})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := budget.WithContext(t.Context(), b)
+			if tc.want == failure.CodeLimit {
+				if err := b.Charge(ctx, d.Mgmt, b.Remaining(d.Mgmt)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := b.Remaining(d.Mgmt)
+			o, err := inventory.ReadObservation(ctx, d, inventory.ConfigOnly(), raw, q, cache.Policy{Mode: cache.ModeLive, DefaultTTL: time.Hour})
+			if closeErr := q.Close(ctx); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			if failure.Primary(err) != tc.want {
+				t.Fatalf("live observation: %v, want %s", err, tc.want)
+			}
+			a, err := archive.Open(filepath.Join(root, "configurations"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved, err := a.Observe(ctx, d, d.Labels["view"], cache.ModeOffline, time.Hour, nil)
+			if tc.want != failure.CodeUnset {
+				if !errors.Is(err, archive.ErrNotFound) || saved.Attempt == nil || saved.Attempt.Failure != tc.want {
+					t.Fatalf("expected only a failed archive attempt, got %v, %v", saved.Attempt, err)
+				}
+				return
+			}
+			answer, ok := o.Capture.Answer(nxos.RunningConfig)
+			if err != nil || !ok || strings.TrimSpace(saved.Text) != "hostname leaf" || !saved.RecordedAt.Equal(answer.RecordedAt) {
+				t.Fatalf("missing verified configuration under the selected view: %v", err)
+			}
+			if used := before - b.Remaining(d.Mgmt); used == 0 || used != int64(len(answer.Raw)) {
+				t.Fatalf("charged %d bytes, want %d", used, len(answer.Raw))
 			}
 		})
 	}

@@ -87,7 +87,9 @@ func (q *Query) Close(ctx context.Context) error {
 }
 
 type querySession struct {
-	*connector.Session
+	// Expose only Collect. Promoting the connector's optional methods
+	// would let budgeted probes bypass verification and archival.
+	session   *connector.Session
 	cacheDir  string
 	configTTL time.Duration
 }
@@ -96,16 +98,16 @@ type querySession struct {
 // under the same archive identity as Configurations.Collect.
 func (s querySession) Collect(ctx context.Context, commands []string) (capture.Capture, error) {
 	if len(commands) != 1 || commands[0] != nxos.RunningConfig {
-		return s.Session.Collect(ctx, commands)
+		return s.session.Collect(ctx, commands)
 	}
 	a, err := archive.Open(filepath.Join(s.cacheDir, "configurations"))
 	if err != nil {
 		return capture.Capture{}, err
 	}
 	var out capture.Capture
-	d := s.Device()
+	d := s.session.Device()
 	_, err = a.ObserveSession(ctx, d, d.Labels["view"], cache.ModeLive, s.configTTL, func(ctx context.Context) (archive.ReadResult, error) {
-		text, c, err := s.ConfigCapture(ctx)
+		text, c, err := s.session.ConfigCapture(ctx)
 		out = c
 		return archive.ReadResult{Text: text, ObservedAt: c.RecordedAt()}, err
 	})

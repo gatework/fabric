@@ -150,7 +150,7 @@ func TestModelPinnedRegistryCall(t *testing.T) {
 
 func TestReviewedCatalog(t *testing.T) {
 	t.Parallel()
-	replaytest.Catalog(t, Operations(), OperationsForEnvironment("lab", t.TempDir()), 51)
+	replaytest.Catalog(t, Operations(), OperationsForEnvironment("lab", t.TempDir()), 52)
 }
 
 func TestModelConditionalReceipt(t *testing.T) {
@@ -165,4 +165,44 @@ func TestModelConditionalReceipt(t *testing.T) {
 		t.Fatalf("conditional receipt: %+v %v", page, err)
 	}
 	assertPublicRows(t, req, page, `"layer":"L3"`)
+}
+
+func TestReproject(t *testing.T) {
+	req := defaultRequest(t)
+	req.Member.Receipt.Dimensions[0].Dimension = "configuration"
+	replaytest.Reproject(t, req, OperationsForEnvironment("lab", t.TempDir()), "PRIVATE_VALUE")
+}
+
+func TestReprojectRejectsPrivateHopAndUnknownPeer(t *testing.T) {
+	for _, tc := range []struct {
+		table          string
+		dim            evidence.Dimension
+		raw, want, gap string
+	}{
+		{"bindings", "l2routes", "Topology MAC Prod Flags Seq NextHop\n100 5254.00aa.0001 Local L 1 Eth1/2PRIVATE_VALUE\n100 5254.00aa.0002 Local L 1 Eth1/3\n", `"interface":"Eth1/3"`, "invalid_table_row"},
+		{"peers", "nve_peers", "Interface Peer-IP State\nnve1 192.0.2.10 UNKNOWN\nnve1 192.0.2.20 Down\n", `"up":false`, "projection_incomplete"},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			req := modelRequest(t, tc.table, tc.dim, tc.raw)
+			req.Member.Receipt.Dimensions[0].Dimension = "configuration"
+			// Display metadata cannot vouch for removing a real peer row.
+			if tc.table == "peers" {
+				req.Member.Capture.Outputs[1].Prompt = "nve1 192.0.2.20 Down"
+			}
+			replaytest.Publish(t, req)
+			registry, err := op.NewRegistry(OperationsForEnvironment(req.Ref.Environment, t.TempDir()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := map[string]any{"collection_id": req.Ref.ID, "device_key": req.DeviceKey, "table": tc.table}
+			doc, err := registry.Call(t.Context(), "fabric.reproject", args, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := json.Marshal(doc)
+			if err != nil || doc["status"] != "partial" || strings.Contains(string(body), "PRIVATE_VALUE") || !strings.Contains(string(body), tc.want) || !strings.Contains(string(body), tc.gap) || !strings.Contains(string(body), `"total":1`) {
+				t.Fatal("untrusted row escaped or verified sibling was lost")
+			}
+		})
+	}
 }

@@ -129,7 +129,7 @@ func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, tex
 		}
 		return evidence.StatusPartial, []evidence.Issue{{Code: IssueHeaderMissing}}
 	}
-	parse, ok := showParser(dim)
+	parse, ok := showParser(ctx, dim)
 	if !ok {
 		return evidence.StatusUnsupported, []evidence.Issue{{Code: IssueUnsupported}}
 	}
@@ -137,7 +137,7 @@ func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, tex
 	return r.status(), r.scan.Issues()
 }
 
-func showParser(dim evidence.Dimension) (func(*device.State, string) *result, bool) {
+func showParser(ctx context.Context, dim evidence.Dimension) (func(*device.State, string) *result, bool) {
 	switch dim {
 	case device.DimNVEPeers:
 		return parseNVEPeers, true
@@ -152,7 +152,7 @@ func showParser(dim evidence.Dimension) (func(*device.State, string) *result, bo
 	case device.DimInterfaces:
 		return parseInterfaces, true
 	case device.DimPortChannels:
-		return parsePortChannels, true
+		return func(st *device.State, text string) *result { return parsePortChannels(ctx, st, text) }, true
 	case device.DimMACs:
 		return parseMACs, true
 	case device.DimL2Routes:
