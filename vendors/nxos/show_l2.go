@@ -1,6 +1,7 @@
 package nxos
 
 import (
+	"context"
 	"regexp"
 	"strings"
 
@@ -197,19 +198,24 @@ func interfaceRow(name string, kind device.InterfaceKind, f []string) (device.In
 	return s, true
 }
 
-func parsePortChannels(st *device.State, text string) *result {
-	summary := nxparse.DecodePortChannels(parse.Lines(text))
+func parsePortChannels(ctx context.Context, st *device.State, text string) *result {
+	summary, err := nxparse.DecodePortChannels(ctx, parse.Lines(text), parse.Limits{})
+	if err != nil {
+		r := &result{header: true}
+		r.scan.Fail("port_channel_input_failed")
+		return r
+	}
 	r := &result{header: summary.Header}
 	for _, n := range summary.IssueLines {
 		r.scan.Issue(parse.IssueUnparsed, n)
 	}
 	st.PortChannels = make([]device.PortChannel, 0, len(summary.Groups))
 	for _, g := range summary.Groups {
-		pc := device.PortChannel{Group: g.Number, Flags: g.Flags, Up: strings.Contains(g.Flags, "U"), Protocol: g.Protocol, Members: make([]device.PortChannelMember, 0, len(g.Members))}
+		pc := device.PortChannel{Group: g.Number, Flags: string(g.State), Up: g.State.Up(), Protocol: string(g.Protocol), Members: make([]device.PortChannelMember, 0, len(g.Members))}
 		pc.Name, _ = device.CanonicalInterface(g.Name)
 		for _, m := range g.Members {
 			port, _ := device.CanonicalInterface(m.Name)
-			pc.Members = append(pc.Members, device.PortChannelMember{Port: port, Flag: m.Flag, Bundled: m.Flag == "P"})
+			pc.Members = append(pc.Members, device.PortChannelMember{Port: port, Flag: string(m.Flag), Bundled: m.Flag == nxparse.Bundled})
 		}
 		st.PortChannels = append(st.PortChannels, pc)
 	}

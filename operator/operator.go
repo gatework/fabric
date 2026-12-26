@@ -104,7 +104,7 @@ func catalog(s scope) []op.Operation {
 		}
 	}
 	ops = append(ops, replay.Operations(ops, "fabric", s.environment, s.bound)...)
-	ops = append(ops, modelOperation(s))
+	ops = append(ops, modelOperation(s), reprojectOperation(s))
 	if s.bound {
 		return managedAccess(ops)
 	}

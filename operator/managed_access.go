@@ -9,7 +9,7 @@ func managedAccess(ops []native.Operation) []native.Operation {
 		{Effect: "operator_cli", Permission: "operator_cli", Scope: "environment", Names: "change.apply settings.import"},
 		{Effect: "plan", Permission: "plan", Scope: "environment", Names: "change.plan"},
 		{Effect: "plan", Permission: "plan+save", Scope: "environment", Names: "adopt baseline.derive switch.day0 template assign.save network.add.save network.remove.save port.release.save switch.add.save switch.remove.save tenant.add.save"},
-		{Effect: "read", Permission: "read", Scope: "environment", Names: "collections members model assign cache.status capacity check collect.preview diff impact locate network.add network.remove path port.free port.release snapshot.list status switch.add switch.remove switch.show template.list tenant.add topology"},
+		{Effect: "read", Permission: "read", Scope: "environment", Names: "collections members model reproject assign cache.status capacity check collect.preview diff impact locate network.add network.remove path port.free port.release snapshot.list status switch.add switch.remove switch.show template.list tenant.add topology"},
 		{Effect: "read", Permission: "sensitive_read", Scope: "environment", Names: "backup cache.import.preview change.show parse settings.import.preview settings.show settings.validate snapshot.show"},
 		{Effect: "verify", Permission: "verify", Scope: "receipt", Names: "change.verify"},
 		{Effect: "verify+plan", Permission: "verify+plan", Scope: "environment", Names: "change.rollback_plan"},

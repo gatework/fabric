@@ -120,7 +120,7 @@ func TestPortChannelEmptySummaryRequiresHeader(t *testing.T) {
 	for _, tc := range []struct {
 		tail     string
 		complete bool
-	}{{" --", true}, {"", false}, {" Eth1/9(P) garbage", false}, {" Eth1/9(P) Ethernet1/9(P)", false}, {"\n  Eth1/9(P)", true}} {
+	}{{" --", true}, {"", false}, {" Eth1/9(X)", false}, {" Eth1/9(P) garbage", false}, {" Eth1/9(P) Ethernet1/9(P)", false}, {"\n  Eth1/9(P)", true}} {
 		nxos.Observe(t.Context(), sw, device.DimPortChannels, header+"10 Po10(SU) Eth LACP"+tc.tail+"\n")
 		if sw.Has(device.DimPortChannels) != tc.complete {
 			t.Errorf("tail %q: %v", tc.tail, sw.Coverage.Status(device.DimPortChannels))
