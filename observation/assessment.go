@@ -95,3 +95,55 @@ func (r Report) Findings() []assess.Finding { return check.Report(r).Findings() 
 
 // Incomplete reports a rule without sufficient evidence or a failed check.
 func (r Report) Incomplete() bool { return check.Report(r).Incomplete() }
+
+// AssessMembers checks the observations against the expected regional roster.
+// Missing members inhibit only the regional rules that depend on their roles.
+// Their per-device assessment also lists the unavailable dimensions.
+func AssessMembers(ctx context.Context, region string, expected []device.Identity, switches []*device.Switch) (Report, error) {
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
+	f := &check.Fabric{Name: region, Switches: switches}
+	if region == "" {
+		return Report{}, errors.New("observation: a region is required")
+	}
+	missing := make(map[string]device.Identity, len(expected))
+	names := make(map[string]bool)
+	for _, id := range expected {
+		key := id.Mgmt.Unmap().String()
+		if !id.Mgmt.IsGlobalUnicast() || id.Region != region || missing[key].Mgmt.IsValid() || id.Name == "" || names[id.Name] {
+			return Report{}, errors.New("observation: missing or duplicate regional identity")
+		}
+		names[id.Name] = true
+		missing[key] = id
+	}
+	for _, sw := range switches {
+		if sw == nil || !sw.Mgmt.IsValid() {
+			return Report{}, errors.New("observation: missing switch")
+		}
+		key := sw.Mgmt.Unmap().String()
+		id, ok := missing[key]
+		if !ok || sw.Region != region || sw.Name != id.Name || sw.Role != id.Role {
+			return Report{}, errors.New("observation: duplicate or unexpected regional switch")
+		}
+		delete(missing, key)
+	}
+	for _, id := range missing {
+		f.UnobservedRoles = append(f.UnobservedRoles, id.Role)
+	}
+	a, err := check.NewAssessor(assess.Policy{}, nxos.Profile{})
+	if err != nil {
+		return Report{}, err
+	}
+	rep, err := a.Run(ctx, []*check.Fabric{f})
+	if err != nil {
+		return Report{}, err
+	}
+	for _, id := range missing {
+		rep.Switches[id.Key()], err = a.Switch(ctx, &device.Switch{Identity: id})
+		if err != nil {
+			return Report{}, err
+		}
+	}
+	return Report{Fabrics: rep.Fabrics, Switches: rep.Switches}, nil
+}

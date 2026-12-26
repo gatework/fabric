@@ -77,19 +77,40 @@ func regionFindings(rep check.Report, f *inventory.Fleet, region string) []asses
 
 // Endpoints indexes hosts across every region of the fleet.
 func Endpoints(f *inventory.Fleet) *endpoint.Index {
-	var regions []endpoint.Region
-	for _, name := range f.Regions() {
-		r := endpoint.Region{Name: name, Switches: f.Members(name), Peers: map[string]string{}}
-		if f.Intent != nil {
-			if ir, ok := f.Intent.Region(name); ok {
-				for _, p := range ir.VPCPairs {
-					r.Peers[p.Members[0].Switch], r.Peers[p.Members[1].Switch] = p.Members[1].Switch, p.Members[0].Switch
+	groups := regionalSwitches(f)
+	// A member without a capture still affects a negative lookup. The
+	// selector, if present, bounds the expected inventory.
+	if f.Intent != nil {
+		observed := f.ByKey()
+		for _, r := range f.Intent.Regions {
+			for _, sw := range r.Switches {
+				if sw.Role == fabric.RoleSpine || !f.Selected(sw.Mgmt.Addr) || observed[sw.Mgmt.String()] != nil {
+					continue
 				}
+				groups[r.Name] = append(groups[r.Name], &device.Switch{Identity: device.Identity{
+					Name: sw.Name, Mgmt: sw.Mgmt.Addr, Region: r.Name, Role: sw.Role,
+				}})
 			}
 		}
-		regions = append(regions, r)
+	}
+	var regions []endpoint.Region
+	for _, name := range slices.Sorted(maps.Keys(groups)) {
+		regions = append(regions, endpoint.Region{Name: name, Switches: groups[name], Peers: declaredPeers(f, name)})
 	}
 	return endpoint.Build(regions)
+}
+
+func declaredPeers(f *inventory.Fleet, name string) map[string]string {
+	peers := map[string]string{}
+	if f.Intent != nil {
+		if ir, ok := f.Intent.Region(name); ok {
+			for _, p := range ir.VPCPairs {
+				a, b := p.Members[0].Switch, p.Members[1].Switch
+				peers[a], peers[b] = b, a
+			}
+		}
+	}
+	return peers
 }
 
 // Topology audits the cabling of every intent region.

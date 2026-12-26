@@ -255,3 +255,17 @@ func TestFindingThresholdPreservesReport(t *testing.T) {
 		}
 	}
 }
+
+func TestLocateHonorsUnobservedSelectedMembers(t *testing.T) {
+	t.Parallel()
+	snap := snapshotDir(t)
+	args := []string{"locate", "00:50:56:00:ff:ff", "<capture>", snap, "--intent", testIntent}
+	code, out, errb := runCLI(t, args...)
+	if code != ExitIncomplete || !strings.Contains(out, "DC1-BDR01") {
+		t.Fatalf("missing border was not reported: %d %s %s", code, out, errb)
+	}
+	_, out, _ = runCLI(t, append(args, "--select", "role=leaf")...)
+	if strings.Contains(out, "DC1-BDR01") {
+		t.Errorf("border outside selector: %s", out)
+	}
+}

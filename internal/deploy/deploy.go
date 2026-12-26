@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -260,26 +259,15 @@ func runWave(ctx context.Context, req Request, w rollout.Wave) []SwitchResult {
 	return out
 }
 
-var adjacencyDimensions = []evidence.Dimension{device.DimNVEPeers, device.DimNVEVNIs, device.DimBGP, device.DimOSPF, device.DimVPC}
-
 // health requires a complete answer for each protocol enabled on this switch.
 func health(ctx context.Context, sw Switch, cfg *device.Config, it *review.Item, b *review.Bundle) (rollout.Health, error) {
 	if cfg == nil || !it.MatchesHostname(cfg.Hostname) {
 		return rollout.Health{}, errors.New("health: observed hostname differs from the reviewed switch")
 	}
-	dims := adjacencyDimensions
 	// Standalone L2 access switches have carrier and local bundles to protect.
 	// A recovery plan also compares the original checkpoint's link evidence.
 	l2 := it.Member.Role == fabric.RoleOOB || (len(it.AccessTargets) > 0 || len(b.Wiring) > 0) && cfg.NVE == nil && cfg.BGP == nil && len(cfg.OSPF) == 0
-	if l2 || b.RestoreHealth != nil && len(b.RestoreHealth.Links) != 0 {
-		dims = append(slices.Clone(dims), device.DimInterfaces)
-	}
-	for _, intf := range cfg.Interfaces {
-		if intf.Kind == device.KindPortChannel || intf.ChannelGroup > 0 {
-			dims = append(slices.Clone(dims), device.DimPortChannels)
-			break
-		}
-	}
+	dims := rollout.HealthDimensions(cfg, l2 || b.RestoreHealth != nil && len(b.RestoreHealth.Links) != 0)
 	s := device.Switch{Config: cfg}
 	if err := observeProbes(ctx, sw, &s, nxos.EffectiveProbes(cfg, dims)[1:]); err != nil {
 		return rollout.Health{}, err

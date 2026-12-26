@@ -129,6 +129,10 @@ func (f Fabric) TraceScoped(from, to, srcVRF, dstVRF string) (Trace, error) {
 	a.VRF, b.VRF = vrfOf(sa, a.VLAN), vrfOf(sb, b.VLAN)
 	t.From, t.To = a, b
 	t.Mode = mode(a, b)
+	// Equal VNIs and VRF names do not establish a cross-region path.
+	if sa == nil || sb == nil || sa.Region != sb.Region {
+		t.Mode = ModeUnknown
+	}
 	if t.Mode == ModeRouted && sa != nil && sa.Config != nil {
 		t.L3VNI = sa.Config.VRFs[t.From.VRF].VNI
 	}
@@ -244,12 +248,16 @@ func (f Fabric) inVRF(l endpoint.Location, vrf string) bool {
 }
 
 func (f Fabric) switchOf(name string) *device.Switch {
+	var found *device.Switch
 	for _, sw := range f.Switches {
 		if sw.Name == name {
-			return sw
+			if found != nil {
+				return nil // the name cannot identify one observation
+			}
+			found = sw
 		}
 	}
-	return nil
+	return found
 }
 
 func vrfOf(sw *device.Switch, vlan fabric.VLAN) string {

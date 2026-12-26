@@ -48,14 +48,16 @@ type Region struct {
 }
 
 type regionVTEP struct{ region, address string }
+type regionSwitch struct{ region, name string }
 
 // Index locates hosts across regions.
 type Index struct {
+	preserve   bool
 	byMAC      map[fabric.MAC][]Location
 	byLocal    map[string][]Location
 	byIP       map[string][]fabric.MAC
 	owners     map[regionVTEP][]string
-	peers      map[string]string
+	peers      map[regionSwitch]string
 	missingMAC []string
 	missingIP  []string
 	claims     ipClaims
@@ -63,20 +65,13 @@ type Index struct {
 
 // Build indexes every switch whose tables were collected.
 func Build(regions []Region) *Index {
-	x := &Index{byMAC: map[fabric.MAC][]Location{}, byLocal: map[string][]Location{}, byIP: map[string][]fabric.MAC{}, owners: map[regionVTEP][]string{}, peers: map[string]string{}, claims: ipClaims{}}
+	return build(regions, false)
+}
+
+func build(regions []Region, preserve bool) *Index {
+	x := &Index{preserve: preserve, byMAC: map[fabric.MAC][]Location{}, byLocal: map[string][]Location{}, byIP: map[string][]fabric.MAC{}, owners: map[regionVTEP][]string{}, peers: map[regionSwitch]string{}, claims: ipClaims{}}
 	for _, r := range regions {
-		maps.Copy(x.peers, r.Peers)
-		for _, sw := range r.Switches {
-			if sw.Config == nil {
-				continue
-			}
-			if a, ok := sw.Config.VTEPAddress(); ok {
-				x.owners[regionVTEP{r.Name, a.String()}] = append(x.owners[regionVTEP{r.Name, a.String()}], sw.Name)
-			}
-			if a, ok := sw.Config.PIPAddress(); ok && a.String() != "" {
-				x.owners[regionVTEP{r.Name, a.String()}] = appendOnce(x.owners[regionVTEP{r.Name, a.String()}], sw.Name)
-			}
-		}
+		x.indexOwners(r)
 	}
 	for _, r := range regions {
 		for _, sw := range r.Switches {
@@ -135,7 +130,10 @@ type observedPort struct {
 func localPorts(sw *device.Switch) map[vlanMAC]observedPort {
 	out := map[vlanMAC]observedPort{}
 	add := func(key vlanMAC, port string, source evidence.Dimension) {
-		name, _ := device.CanonicalInterface(port)
+		name, kind := device.CanonicalInterface(port)
+		if kind != device.KindEthernet && kind != device.KindPortChannel {
+			return
+		}
 		if old, ok := out[key]; ok {
 			if old.name != name {
 				out[key] = observedPort{}
@@ -153,9 +151,11 @@ func localPorts(sw *device.Switch) map[vlanMAC]observedPort {
 		}
 	}
 	for _, e := range sw.State.L2Routes {
-		if e.Producer == "Local" && len(e.NextHops) > 0 {
+		if e.Producer == "Local" {
 			vlan, _ := vniOf(sw.Config, e.Topology)
-			add(vlanMAC{vlan, e.MAC}, e.NextHops[0], device.DimL2Routes)
+			for _, hop := range e.NextHops {
+				add(vlanMAC{vlan, e.MAC}, hop, device.DimL2Routes)
+			}
 		}
 	}
 	return out
@@ -179,7 +179,7 @@ func (x *Index) Lookup(query string) Result {
 		res.MACs = []fabric.MAC{mac}
 		res.Missing = slices.Clone(x.missingMAC)
 	} else if a, err := netip.ParseAddr(query); err == nil {
-		ip = a.String()
+		ip = a.Unmap().String()
 		res.MACs = slices.Clone(x.byIP[ip])
 		res.Missing = slices.Clone(x.missingIP)
 	}
@@ -226,7 +226,7 @@ func (l Location) segment() segment {
 
 func sortLocations(ls []Location) {
 	slices.SortFunc(ls, func(a, b Location) int {
-		return cmp.Or(cmp.Compare(a.Region, b.Region), cmp.Compare(a.Switch, b.Switch), cmp.Compare(a.MAC, b.MAC), cmp.Compare(a.VLAN, b.VLAN), device.ComparePorts(a.Port, b.Port), cmp.Compare(a.IP, b.IP))
+		return cmp.Or(cmp.Compare(a.Region, b.Region), cmp.Compare(a.Switch, b.Switch), cmp.Compare(a.MAC, b.MAC), cmp.Compare(a.VLAN, b.VLAN), device.ComparePorts(a.Port, b.Port), cmp.Compare(a.IP, b.IP), cmp.Compare(a.VTEP, b.VTEP), cmp.Compare(a.Source, b.Source))
 	})
 }
 
@@ -259,6 +259,24 @@ func (x *Index) AttachedOn(sw string, vlan fabric.VLAN, port string) int {
 	return len(seen)
 }
 
+func (x *Index) indexOwners(r Region) {
+
+	for sw, peer := range r.Peers {
+		x.peers[regionSwitch{r.Name, sw}] = peer
+	}
+	for _, sw := range r.Switches {
+		if sw.Config == nil {
+			continue
+		}
+		if a, ok := sw.Config.VTEPAddress(); ok {
+			x.owners[regionVTEP{r.Name, a.String()}] = append(x.owners[regionVTEP{r.Name, a.String()}], sw.Name)
+		}
+		if a, ok := sw.Config.PIPAddress(); ok && a.String() != "" {
+			x.owners[regionVTEP{r.Name, a.String()}] = appendOnce(x.owners[regionVTEP{r.Name, a.String()}], sw.Name)
+		}
+	}
+}
+
 func (x *Index) add(region string, sw *device.Switch) {
 	type placement struct {
 		vlanMAC
@@ -271,13 +289,19 @@ func (x *Index) add(region string, sw *device.Switch) {
 		// A partial table must not hide a corroborating complete local FDB.
 		complete := sw.Has(loc.Source) && (loc.PortSource == "" || sw.Has(loc.PortSource))
 		prev, ok := seen[k]
-		if !retain && ok && (prev || !complete) {
+		if !x.preserve && !retain && ok && (prev || !complete) {
 			return
 		}
 		x.byMAC[loc.MAC] = append(x.byMAC[loc.MAC], loc)
 		seen[k] = prev || complete
 	}
 	ports := localPorts(sw)
+	peers := map[vlanMAC]bool{}
+	for _, e := range sw.State.MACs {
+		if e.PeerLearned && e.VLAN.Valid() {
+			peers[vlanMAC{e.VLAN, e.MAC}] = true
+		}
+	}
 	route := func(loc Location, hops []string) {
 		if len(hops) == 0 {
 			hops = []string{""}
@@ -285,9 +309,14 @@ func (x *Index) add(region string, sw *device.Switch) {
 		for _, hop := range hops {
 			row := loc
 			x.place(&row, hop)
-			if row.Local && row.Port == "" {
-				port := ports[vlanMAC{row.VLAN, row.MAC}]
+			if row.Local && row.Port == "" && row.VLAN.Valid() {
+				key := vlanMAC{row.VLAN, row.MAC}
+				port := ports[key]
 				row.Port, row.PortSource = port.name, port.source
+				if port.name == "" && peers[key] {
+					row.Local, row.PortSource = false, device.DimMACs
+					x.markPeer(&row)
+				}
 			}
 			// Distinct remote tables are independent routing evidence.
 			record(row, !row.Local || row.IP != "")
@@ -313,7 +342,7 @@ func (x *Index) add(region string, sw *device.Switch) {
 }
 
 func (x *Index) fdbLocation(region string, sw *device.Switch, e device.MACEntry) (Location, bool) {
-	if e.VLAN == 0 {
+	if e.VLAN == 0 && !x.preserve {
 		return Location{}, false
 	}
 	loc := Location{Source: device.DimMACs, Region: region, Switch: sw.Name, VLAN: e.VLAN, MAC: e.MAC, Producer: "mac-table"}
@@ -324,10 +353,7 @@ func (x *Index) fdbLocation(region string, sw *device.Switch, e device.MACEntry)
 	case e.RemoteVTEP != "":
 		loc.VTEP, loc.Owners = e.RemoteVTEP, x.owners[regionVTEP{region, e.RemoteVTEP}]
 	case e.PeerLearned:
-		loc.PeerLearned = true
-		if peer := x.peers[sw.Name]; peer != "" {
-			loc.Owners = []string{peer}
-		}
+		x.markPeer(&loc)
 	default:
 		port, kind := device.CanonicalInterface(e.Port)
 		if kind != device.KindEthernet && kind != device.KindPortChannel {
@@ -338,13 +364,25 @@ func (x *Index) fdbLocation(region string, sw *device.Switch, e device.MACEntry)
 	return loc, true
 }
 
+func (x *Index) markPeer(loc *Location) {
+	loc.PeerLearned = true
+	if peer := x.peers[regionSwitch{loc.Region, loc.Switch}]; peer != "" {
+		loc.Owners = []string{peer}
+	}
+}
+
 // place marks a route local (attached here) or remote (behind a VTEP).
 func (x *Index) place(loc *Location, hop string) {
+	if a, err := netip.ParseAddr(hop); err == nil {
+		loc.VTEP = a.Unmap().String()
+		loc.Owners = x.owners[regionVTEP{loc.Region, loc.VTEP}]
+		return
+	}
 	switch {
-	case loc.Producer == "Local" || loc.Producer == "HMM":
+	case strings.EqualFold(loc.Producer, "Local") || strings.EqualFold(loc.Producer, "HMM"):
 		loc.Local = true
-		if hop != "" && hop != "Local" {
-			loc.Port, _ = device.CanonicalInterface(hop)
+		if port, kind := device.CanonicalInterface(hop); kind == device.KindEthernet || kind == device.KindPortChannel {
+			loc.Port = port
 		}
 	case hop != "":
 		loc.VTEP, loc.Owners = hop, x.owners[regionVTEP{loc.Region, hop}]
@@ -369,7 +407,7 @@ func (x *Index) anomalies(res Result, ip string) []string {
 			sites[key] = map[string]bool{}
 		}
 		site := l.Switch
-		if peer := x.peers[l.Switch]; peer != "" {
+		if peer := x.peers[regionSwitch{l.Region, l.Switch}]; peer != "" {
 			site = min(l.Switch, peer) + "+" + max(l.Switch, peer)
 		}
 		sites[key][site] = true
@@ -442,4 +480,25 @@ func DuplicateIPs(switches []*device.Switch) map[string][]fabric.MAC {
 		}
 	}
 	return claims.duplicates()
+}
+
+// Observations retains each matching source row, including independent FDB
+// and control-plane corroboration. Address queries select MAC-IP rows only.
+func Observations(region Region, mac fabric.MAC, prefix netip.Prefix) []Location {
+	x := build([]Region{region}, true)
+	if mac != "" {
+		rows := x.byMAC[mac]
+		sortLocations(rows)
+		return rows
+	}
+	var rows []Location
+	for _, entries := range x.byMAC {
+		for _, entry := range entries {
+			if ip, err := netip.ParseAddr(entry.IP); err == nil && prefix.Contains(ip.Unmap()) {
+				rows = append(rows, entry)
+			}
+		}
+	}
+	sortLocations(rows)
+	return rows
 }

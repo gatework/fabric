@@ -143,6 +143,7 @@ func Validate(waves []Wave) error {
 // Health is the operational summary a gate compares.
 type Health struct {
 	Links       []string `json:"links,omitempty"`
+	Bundles     []string `json:"bundles,omitempty"`
 	Bundled     []string `json:"bundled,omitempty"`
 	NVEPeers    []string `json:"nve_peers"`
 	VNIs        []string `json:"vnis,omitempty"`
@@ -162,6 +163,9 @@ func HealthOf(st device.State) Health {
 		}
 	}
 	for _, p := range st.PortChannels {
+		if p.Up {
+			h.Bundles = append(h.Bundles, p.Name)
+		}
 		for _, m := range p.Members {
 			if m.Bundled {
 				h.Bundled = append(h.Bundled, p.Name+"/"+m.Port)
@@ -169,6 +173,7 @@ func HealthOf(st device.State) Health {
 		}
 	}
 	slices.Sort(h.Links)
+	slices.Sort(h.Bundles)
 	slices.Sort(h.Bundled)
 	for _, p := range st.NVEPeers {
 		if p.Up {
@@ -240,6 +245,7 @@ func Gate(before, after Health) []string {
 		b, a []string
 	}{
 		{"link", before.Links, after.Links},
+		{"bundle", before.Bundles, after.Bundles},
 		{"bundle member", before.Bundled, after.Bundled},
 		{"nve peer", before.NVEPeers, after.NVEPeers},
 		{"vni", before.VNIs, after.VNIs},

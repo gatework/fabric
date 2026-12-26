@@ -128,7 +128,7 @@ func PlanIncrement(ctx context.Context, r Increment) (Candidate, error) {
 		return Candidate{}, ErrSource
 	}
 	if !eligible(r.Target) || !src.allows(r.Device) || r.Target.Region != src.Region ||
-		r.Target.Mgmt.Unmap() != r.Device.Mgmt.Unmap() || !matchesIdentity(r.Target.Config, r.Device.Name, r.Device.Mgmt) {
+		r.Target.Mgmt.Unmap() != r.Device.Mgmt.Unmap() || !r.Target.Config.MatchesIdentity(r.Device.Name, r.Device.Mgmt) {
 		return Candidate{Status: Blocked, Reason: "evidence_unavailable"}, nil
 	}
 	cfg := r.Target.Config
