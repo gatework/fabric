@@ -41,7 +41,11 @@ func RunOperation(ctx context.Context, args []string, out, errOut io.Writer) int
 // RunOperatorEnvironment executes one operation with server-selected settings.
 func RunOperatorEnvironment(ctx context.Context, network string, args []string, out, errOut io.Writer) int {
 	home, _ := os.UserHomeDir()
-	return run(ctx, args, env{linked: true, operatorNetwork: network, stdin: strings.NewReader(""), stdout: out, stderr: errOut, lookup: os.LookupEnv, environ: nboot.Environ(os.Environ()), home: home})
+	environ := nboot.Environ(os.Environ())
+	if network != "default" && environ["GATEWORK_HOME"] != "" && environ["GATEWORK_ENVIRONMENT"] == "" {
+		environ["GATEWORK_ENVIRONMENT"] = ncli.InvocationEnvironment(OperatorCommands, args, network)
+	}
+	return run(ctx, args, env{linked: true, operatorNetwork: network, stdin: strings.NewReader(""), stdout: out, stderr: errOut, lookup: os.LookupEnv, environ: environ, home: home})
 }
 
 // bindFleet adds write eligibility to an offline review. Missing ownership
@@ -88,7 +92,7 @@ func (f *changeOptions) changeDialer(ctx context.Context, e env, b *review.Bundl
 	if err != nil {
 		return nil, nil, err
 	}
-	set, err := snapshot.OpenSet(ctx, profile.CacheDir, string(b.Snapshot))
+	set, err := snapshot.OpenSetAt(ctx, profile.Storage().Snapshots, string(b.Snapshot))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -193,7 +197,7 @@ func (e env) bindSnapshotViews(group *cobra.Command) {
 			if cmd.Name() == "list" {
 				return listFabricSets(cmd, profile)
 			}
-			set, err := snapshot.OpenSet(cmd.Context(), profile.CacheDir, args[0])
+			set, err := snapshot.OpenSetAt(cmd.Context(), profile.Storage().Snapshots, args[0])
 			if err != nil {
 				return err
 			}
@@ -206,13 +210,13 @@ func (e env) bindSnapshotViews(group *cobra.Command) {
 }
 
 func listFabricSets(cmd *cobra.Command, profile *nboot.Environment) error {
-	ids, err := snapshot.SetIDs(profile.CacheDir)
+	ids, err := snapshot.SetIDsAt(profile.Storage().Snapshots)
 	if err != nil {
 		return err
 	}
 	visible := []string{}
 	for _, id := range ids {
-		set, err := snapshot.OpenSet(cmd.Context(), profile.CacheDir, id)
+		set, err := snapshot.OpenSetAt(cmd.Context(), profile.Storage().Snapshots, id)
 		if err != nil {
 			return err
 		}

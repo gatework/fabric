@@ -27,6 +27,7 @@ import (
 	"github.com/gatework/netops/v2/store"
 	"github.com/gatework/netops/v2/store/disk"
 	"github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/store/snapshot"
 	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/fabric"
@@ -143,7 +144,7 @@ func newCollect(e env) *cobra.Command {
 	c.Flags().BoolVar(&registered, "configured-members", false, "仅采集意图中登记的 Fabric 成员")
 	c.Flags().StringVar(&intentPath, "intent", "", "意图文件（采集其中全部交换机）")
 	c.Flags().StringSliceVar(&hosts, "host", nil, "交换机管理地址，可重复")
-	c.Flags().StringVarP(&output, "output", "o", "snapshots", "快照根目录")
+	c.Flags().StringVarP(&output, "output", "o", "", "另存采集批次的导出目录")
 	c.Flags().Bool("dry-run", false, "仅显示本次采集的目标")
 	c.Flags().Duration("max-age", 0, "仅复用指定时长内完整、同身份的采集证据；0 表示重新采集")
 	c.Flags().Bool("quiet", false, "隐藏采集进度")
@@ -209,25 +210,20 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 	if err != nil {
 		return err
 	}
-	st, err := store.NewBatch(output, started)
-	if err != nil {
-		return err
-	}
-	var progress *term.BatchProgress
-	var events batch.Events[inventory.CollectResult]
-	if quiet, _ := cmd.Flags().GetBool("quiet"); !quiet {
-		progress = term.NewBatchProgress(cmd.Context(), e.stderr, e.environ["TERM"] == "dumb")
-		progress.Begin("采集快照", len(targets))
-		events.Started = func(d nd.Device) { progress.Start(d.Mgmt) }
-		events.Finished = func(r batch.Result[inventory.CollectResult]) {
-			progress.Finish(r.Device.Mgmt, r.State == batch.StateSucceeded)
-		}
-	}
-	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
+	layout := nboot.Env{App: bootstrap.App, Home: e.home, Environ: e.environ}
 	name := e.environmentName
 	if name == "" {
 		name = layout.EnvironmentName(nil)
 	}
+	batchRoot := output
+	if layout.Managed() {
+		batchRoot = layout.Paths(name).Batches()
+	}
+	st, err := store.NewBatch(batchRoot, started)
+	if err != nil {
+		return err
+	}
+	progress, events := collectionProgress(cmd, e, len(targets))
 	results, err := inventory.Collect(cmd.Context(), targets, st.Root(), name, workers, events, reuse, fetch)
 	// Diagnostic delivery is independent of device receipts. A broken
 	// progress stream must not orphan the captures that just completed.
@@ -251,7 +247,7 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 	if saveErr != nil {
 		return errors.Join(err, saveErr, progressErr)
 	}
-	if root := layout.DataRoot(); root != "" {
+	if root := layout.DatabaseTarget(name); root != "" {
 		collection := environment.NewCollection("fabric", started)
 		collection.Finished = time.Now().UTC()
 		if saveErr := environment.PublishStream(persist, root, name, collection, fabricMembers(persist, collection.ID, st.Root(), results)); saveErr != nil {
@@ -262,7 +258,67 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 			results[i].Receipt.BatchStored = true
 		}
 	}
-	return errors.Join(err, reportCollection(cmd, e, st.Root(), results), progressErr)
+	reportPath := st.Root()
+	if layout.Managed() {
+		hasEvidence := slices.ContainsFunc(results, func(r inventory.CollectResult) bool { return r.Error == "" && r.Succeeded > 0 })
+		if err == nil && hasEvidence {
+			if linkErr := store.PublishBatchLink(persist, layout.Paths(name).Collections(), "latest", st.Root()); linkErr != nil {
+				return errors.Join(linkErr, progressErr)
+			}
+		}
+		if cmd.Flags().Changed("output") && output != batchRoot {
+			exported, exportErr := exportBatch(persist, st, output, name, started, results)
+			if exportErr != nil {
+				return errors.Join(err, exportErr, progressErr)
+			}
+			reportPath = exported
+		}
+	}
+	return errors.Join(err, reportCollection(cmd, e, reportPath, results), progressErr)
+}
+
+func collectionProgress(cmd *cobra.Command, e env, total int) (*term.BatchProgress, batch.Events[inventory.CollectResult]) {
+	var progress *term.BatchProgress
+	var events batch.Events[inventory.CollectResult]
+	if quiet, _ := cmd.Flags().GetBool("quiet"); !quiet {
+		progress = term.NewBatchProgress(cmd.Context(), e.stderr, e.environ["TERM"] == "dumb")
+		progress.Begin("采集快照", total)
+		events.Started = func(d nd.Device) { progress.Start(d.Mgmt) }
+		events.Finished = func(r batch.Result[inventory.CollectResult]) {
+			progress.Finish(r.Device.Mgmt, r.State == batch.StateSucceeded)
+		}
+	}
+	return progress, events
+}
+
+// exportBatch copies verified captures and publishes the summary last. A failed
+// export leaves the environment's batch and its receipts available for review.
+func exportBatch(ctx context.Context, st *store.Store, output, name string, started time.Time, results []inventory.CollectResult) (string, error) {
+	export, err := store.NewBatch(output, started)
+	if err != nil {
+		return "", err
+	}
+	for _, r := range results {
+		if r.Commands == 0 {
+			continue
+		}
+		d := r.Receipt.Device
+		c, err := snapshot.ReadExport(ctx, filepath.Join(st.Root(), r.Mgmt), name, d)
+		if err != nil {
+			return "", err
+		}
+		if err := snapshot.WriteExport(ctx, filepath.Join(export.Root(), r.Mgmt), name, d, c); err != nil {
+			return "", err
+		}
+	}
+	summary, err := st.Read(ctx, "collection.json", store.DefaultLimit)
+	if err != nil {
+		return "", err
+	}
+	if _, err := export.Write(ctx, "collection.json", summary); err != nil {
+		return "", err
+	}
+	return export.Root(), nil
 }
 
 func collectionReceipts(results []inventory.CollectResult) []cache.Receipt {

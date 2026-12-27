@@ -1,5 +1,7 @@
 # Fabric 接入 NetOps v2
 
+> 历史版本说明。下文的目录和覆盖参数适用于旧版。新版本请按 [Gatework 目录布局 v3](../README.md#gatework-目录布局-v3) 初始化独立根目录。
+
 本文面向从 Fabric v0.27.0 切换的运维人员、CLI 脚本和 MCP 客户端。Go 模块名仍为 `github.com/gatework/fabric`。共享运行库使用 `github.com/gatework/netops/v2`，机器结果外层为 `gatework.operation.v2`，Fabric CLI 计划格式为 4。Motor 使用的 Fabric review SDK 文档格式为 3，意图 schema 为 2。这些版本独立演进。
 
 ## 切换前先隔离数据

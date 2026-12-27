@@ -547,7 +547,7 @@ func TestReviewedCheckpointAndExecution(t *testing.T) {
 						if fault == "lost checkpoint receipt" {
 							return errLink
 						}
-						_, err := st.WriteJSON(ctx, deploy.CheckpointPath(a.ID, cp.Mgmt), cp)
+						_, err := st.WriteJSON(ctx, deploy.CheckpointPath(st.Root(), a.ID, cp.Mgmt), cp)
 						return err
 					}})
 				return r, a
@@ -603,7 +603,7 @@ func TestReviewedCheckpointAndExecution(t *testing.T) {
 					t.Fatal("contradictory configuration receipt accepted")
 				}
 			}
-			if _, err := st.WriteJSON(ctx, deploy.ReportPath(a.ID), rep); err != nil {
+			if _, err := st.WriteJSON(ctx, deploy.ReportPath(st.Root(), a.ID), rep); err != nil {
 				t.Fatal(err)
 			}
 			at, err := journal.OpenAttempt(ctx, root, a.ID)

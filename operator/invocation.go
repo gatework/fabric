@@ -46,6 +46,9 @@ func (s scope) prepare(ctx context.Context, t task, in map[string]any) (*invocat
 		s.environment = name
 		s.artifacts = filepath.Join(layout.EnvironmentDir(name), "artifacts")
 	}
+	if layout.Managed() && layout.Environ["GATEWORK_ENVIRONMENT"] == "" && s.environment != "default" {
+		layout.Environ["GATEWORK_ENVIRONMENT"] = s.environment
+	}
 	c := &invocation{ctx: ctx, staged: map[string]string{}, layout: layout, input: in, task: t, environment: cmp.Or(s.environment, "default"), files: artifact.New(s.artifacts, "fabric", artifact.Options{PreserveTimes: true}), refs: map[string]string{}}
 	args := maps.Clone(in)
 	delete(args, "environment")

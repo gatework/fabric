@@ -1,19 +1,9 @@
-# fabric.yml — put it at ~/.gatework/fabric.yml (or ./fabric.yml, or name it
-# with $FABRIC_CONFIG). Every entry is the default of the flag of the same
-# name; a flag on the command line still wins. Relative paths resolve
-# against this file, "~" against the home directory.
-# Credentials (NC_DEVICE_USERNAME / NC_DEVICE_PASSWORD) go in the 0600 .env
-# next to this file, ~/.gatework/.env by default, or the environment.
+# Install as environments/lab/config/fabric.yml. Keep referenced files under config/.
+# Select the environment with --environment lab. Use environment.yml for device credentials.
 
 intent: fabric/intent.yaml          # --intent   (fabric adopt -o writes a draft)
 baseline: fabric/baseline.yaml      # --baseline (fabric baseline derive -o writes a draft)
 # policy: fabric/policy.yaml        # --policy   rule enable/disable, severity, parameters
-environment: lab                    # inventory and cache for this environment
 # snapshot: <snapshot-id>           # full ID from fabric cache import DIR --environment lab
 # backup_snapshot: <snapshot-id>    # fixed snapshot used by fabric backup
-# known_hosts: ~/.ssh/known_hosts   # --known-hosts
-
-# Output roots; the defaults are under ~/.local/share/gatework/environments/lab/tools/fabric/.
-# snapshots: ~/.local/share/gatework/environments/lab/tools/fabric/snapshots    # collect --output
-# plans: ~/.local/share/gatework/environments/lab/tools/fabric/plans            # change --plans
-# journal: ~/.local/share/gatework/environments/lab/tools/fabric/executions     # change --journal
+# known_hosts: known_hosts   # --known-hosts

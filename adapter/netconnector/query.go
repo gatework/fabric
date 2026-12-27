@@ -2,13 +2,14 @@ package netconnector
 
 import (
 	"context"
-	"path/filepath"
 	"time"
 
 	"github.com/gatework/net-connector/connector"
+	"github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/budget"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/collection"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/ops"
@@ -20,10 +21,11 @@ import (
 // Query lends one lazily opened session to the configuration and runtime
 // phases of a single device query. NetOps decides whether either phase dials.
 type Query struct {
-	Dialer    func() (*connector.Dialer, error)
-	CacheDir  string
-	ConfigTTL time.Duration
-	session   *connector.Session
+	Dialer            func() (*connector.Dialer, error)
+	CacheDir          string // Standalone SDK compatibility.
+	ConfigurationsDir string
+	ConfigTTL         time.Duration
+	session           *connector.Session
 }
 
 var _ ops.Dialer = (*Query)(nil)
@@ -54,7 +56,11 @@ func (q *Query) Open(ctx context.Context, d device.Device, run func(context.Cont
 	} else if member := q.session.Device(); member.Mgmt != d.Mgmt || member.ID != d.ID || member.Platform != d.Platform || member.Labels["view"] != d.Labels["view"] {
 		return failure.New(failure.CodeInvalid, "fabric: session belongs to another inventory device or view"), nil
 	}
-	return run(ctx, querySession{q.session, q.CacheDir, q.ConfigTTL}), nil
+	dir := q.ConfigurationsDir
+	if dir == "" && q.CacheDir != "" {
+		dir = (bootstrap.Environment{CacheDir: q.CacheDir}).Storage().Configurations
+	}
+	return run(ctx, querySession{q.session, dir, q.ConfigTTL}), nil
 }
 
 // CanContinue reports whether the synchronized session can collect another
@@ -97,9 +103,9 @@ func (q *Query) Close(ctx context.Context) error {
 type querySession struct {
 	// Expose only Collect and Identity. Promoting the connector's optional methods
 	// would let budgeted probes bypass verification and archival.
-	session   *connector.Session
-	cacheDir  string
-	configTTL time.Duration
+	session           *connector.Session
+	configurationsDir string
+	configTTL         time.Duration
 }
 
 func (s querySession) Identity() cache.IdentityStatus { return s.session.Identity() }
@@ -111,16 +117,16 @@ func (s querySession) Collect(ctx context.Context, commands []string, b *budget.
 	if len(commands) != 1 || commands[0] != nxos.RunningConfig {
 		return s.session.Collect(ctx, commands, budget.FromContext(ctx))
 	}
-	a, err := archive.Open(filepath.Join(s.cacheDir, "configurations"))
+	a, err := archive.Open(s.configurationsDir)
 	if err != nil {
 		return capture.Capture{}, err
 	}
 	var out capture.Capture
 	d := s.session.Device()
-	_, err = a.ObserveSession(ctx, d, d.Labels["view"], cache.ModeLive, s.configTTL, func(ctx context.Context) (archive.ReadResult, error) {
-		text, c, err := s.session.ConfigCapture(ctx)
+	_, err = a.ObserveVerified(ctx, d, d.Labels["view"], cache.ModeLive, s.configTTL, func(ctx context.Context) (archive.ReadResult, error) {
+		result, c, err := collection.ReadVerifiedCapture(ctx, d, s.session)
 		out = c
-		return archive.ReadResult{Text: text, ObservedAt: c.RecordedAt()}, err
+		return result, err
 	})
 	return out, err
 }

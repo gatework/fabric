@@ -107,3 +107,49 @@ func TestEnvironmentCannotInheritForeignFiles(t *testing.T) {
 		t.Fatalf("linked settings: %+v %v", c, err)
 	}
 }
+
+func TestManagedConfig(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	env := map[string]string{"GATEWORK_HOME": root, "GATEWORK_ENVIRONMENT": "lab"}
+	dir := filepath.Join(root, "environments", "lab")
+	conf := filepath.Join(dir, "config")
+	if err := os.MkdirAll(conf, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(conf, "environment.yml"), []byte("inventory: inventory.yml\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(conf, "fabric.yml")
+	if err := os.WriteFile(file, []byte("intent: fabric/intent.yml\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := bootstrap.LoadSettings(t.Context(), env, "", "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(dir, "data", "changes", "fabric")
+	if cfg.Journal != want || cfg.Plans != filepath.Join(want, "plans") || cfg.Snapshots != filepath.Join(dir, "data", "collections", "fabric", "batches") || cfg.Intent != filepath.Join(conf, "fabric", "intent.yml") {
+		t.Fatalf("paths %+v", cfg)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "data")); !os.IsNotExist(err) {
+		t.Errorf("load initialized stores: %v", err)
+	}
+	for _, body := range []string{"journal: old", "plans: old", "snapshots: old", "environment: other", "intent: ../../other.yml", "known_hosts: ../old", "known_hosts: ."} {
+		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bootstrap.LoadSettings(t.Context(), env, "", "", "", false); err == nil {
+			t.Errorf("accepted: %q", body)
+		}
+	}
+}
+
+func TestManagedOperatorDefaultNeedsNoInventoryForSettings(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	cfg, err := bootstrap.LoadOperatorSettings(t.Context(), map[string]string{"GATEWORK_HOME": root}, "", "default")
+	if err != nil || cfg.Plans != filepath.Join(root, "environments", "default", "data", "changes", "fabric", "plans") {
+		t.Fatalf("unconfigured service: %+v %v", cfg, err)
+	}
+}

@@ -14,10 +14,8 @@ import (
 // App is the tool name in the shared gatework layout.
 const App = "fabric"
 
-// Config is fabric.yml: the files and directories commands use when their
-// flag is not given. It is found as $FABRIC_CONFIG, ./fabric.yml, then
-// ~/.gatework/fabric.yml; relative paths resolve against the file's
-// directory and "~" against the home directory.
+// Config is the resolved fabric.yml. Paths in a document are relative to
+// that document. The selected environment owns managed storage.
 type Config struct {
 	// Path is the configuration file read, or "" when none was found.
 	Path string `yaml:"-"`
@@ -32,12 +30,10 @@ type Config struct {
 	// BackupSnapshot is the independent snapshot ID used by fabric backup.
 	BackupSnapshot string `yaml:"backup_snapshot,omitempty"`
 
-	// Output roots; each defaults to a directory under
-	// ~/.local/share/gatework/v2/environments/lab/tools/fabric.
+	// Legacy SDK output overrides. Managed invocations derive all three paths.
 	Snapshots string `yaml:"snapshots,omitempty"` // collect --output
 	Plans     string `yaml:"plans,omitempty"`     // plan --output
 	Journal   string `yaml:"journal,omitempty"`   // deploy --journal
-
 }
 
 // ValidateParallel is shared by file and explicit flag validation.
@@ -64,6 +60,15 @@ func DecodeSettings(body []byte) (Config, error) {
 		}
 	}
 	return c, nil
+}
+
+// ValidateSettings checks references as they will resolve in the installed document.
+func ValidateSettings(layout nbootstrap.Env, body []byte) error {
+	c, err := DecodeSettings(body)
+	if err != nil || !layout.Managed() {
+		return err
+	}
+	return c.resolveManaged(layout, layout.ConfigPath())
 }
 
 // LoadSettings resolves tool defaults without opening the device credentials file.
@@ -113,10 +118,33 @@ func loadSettings(ctx context.Context, environ map[string]string, home, settings
 		if c, err = DecodeSettings(document.Body); err != nil {
 			return Config{}, fmt.Errorf("bootstrap: %s: %w", document.Path, err)
 		}
-		c, err = scopedSettings(ctx, c, e, document.Path, environment, bound)
+		if e.Managed() {
+			err = c.resolveManaged(e, document.Path)
+		} else {
+			c, err = scopedSettings(ctx, c, e, document.Path, environment, bound)
+		}
 		if err != nil {
 			return Config{}, err
 		}
+	}
+	if e.Managed() {
+		// A newly initialized default service can describe its settings
+		// before the operator installs a device inventory.
+		if bound && environment == "default" && environ["GATEWORK_ENVIRONMENT"] == "" {
+			environment = ""
+		}
+		profile, err := e.ReadEnvironment(ctx, environment, "")
+		if err != nil {
+			return Config{}, err
+		}
+		if profile != nil {
+			c.Network = profile.Name
+		}
+		paths := e.Paths(c.Network)
+		c.Snapshots = paths.Batches()
+		c.Journal = paths.Changes()
+		c.Plans = filepath.Join(c.Journal, "plans")
+		return c, nil
 	}
 	base := "."
 	if c.Path != "" {
@@ -151,7 +179,7 @@ func loadSettings(ctx context.Context, environ map[string]string, home, settings
 
 // Defaults maps flag names to their configured defaults, per command path
 // ("fabric collect") for the output roots and for every command otherwise.
-func (c Config) Defaults() (shared map[string]string, byCommand map[string]map[string]string) {
+func (c *Config) Defaults() (shared map[string]string, byCommand map[string]map[string]string) {
 	shared = map[string]string{
 		"environment": c.Network, "intent": c.Intent, "baseline": c.Baseline, "policy": c.Policy, "snapshot": c.Snapshot, "known-hosts": c.KnownHosts,
 	}
@@ -170,4 +198,27 @@ func (c Config) Defaults() (shared map[string]string, byCommand map[string]map[s
 		byCommand["fabric "+command] = map[string]string{"output": c.Plans}
 	}
 	return shared, byCommand
+}
+
+func (c *Config) resolveManaged(layout nbootstrap.Env, document string) error {
+	if c.Network != "" {
+		return fmt.Errorf("%w: select an environment with --environment", nbootstrap.ErrConfig)
+	}
+	if c.Snapshots != "" || c.Plans != "" || c.Journal != "" {
+		return fmt.Errorf("%w: remove snapshots, plans and journal overrides, use netops settings paths --module fabric", nbootstrap.ErrConfig)
+	}
+	c.Path = document
+	if c.KnownHosts != "" {
+		c.KnownHosts = nbootstrap.ResolvePath(c.KnownHosts, filepath.Dir(document), layout.Home)
+		if _, err := layout.ManagedKnownHosts(c.KnownHosts); err != nil {
+			return err
+		}
+	}
+	for _, ref := range []*string{&c.Intent, &c.Baseline, &c.Policy} {
+		*ref = nbootstrap.ResolvePath(*ref, filepath.Dir(document), layout.Home)
+		if err := layout.CheckConfigPath(*ref); err != nil {
+			return err
+		}
+	}
+	return nil
 }

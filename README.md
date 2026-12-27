@@ -1,5 +1,13 @@
 # fabric
 
+## Gatework 目录布局 v3
+
+默认根目录为 `~/.gatework`，主配置为 `gatework.yml`，可用绝对路径 `GATEWORK_HOME` 更换整个根目录。首次安装可执行 `netops settings init --environment lab`。已有旧版配置时，先停写并核对未决执行，运行 `netops settings migrate --from-config ~/.gatework --dry-run --json` 预览，单独归档旧目录后再全新初始化。历史只用原工具只读查阅，凭据单独交付，缓存重新采集。
+
+以下路径相对 `environments/<环境>/`。共享配置在 `config/environment.yml`，本模块设置在 `config/fabric.yml`。选择环境使用 `--environment lab` 或 `GATEWORK_ENVIRONMENT=lab`。设置文件及其策略、清单等引用须保留在当前环境的 `config/`。相对路径按所在文件解析，私密凭据另存 `secrets/`。以下涉及保存意图的示例假定当前目录是 `$GATEWORK_HOME/environments/lab/config/fabric` 且已选中 `lab` 环境。
+
+执行 `netops settings paths --module fabric --environment lab --json` 核对位置。可选诊断日志保存到 `logs/fabric/`，与业务证据分开保留。变更计划保存在 `data/changes/fabric/plans/`，执行摘要与附件保存在 `data/changes/fabric/attempts/<执行 ID>/`。
+
 多区域 Cisco Nexus VXLAN EVPN Fabric 控制器。支持采集、巡检、意图与基线规划、逐波下发，以及经独立审阅的单机 checkpoint 恢复。取代 go-vxlan（见 [ADR 0001](docs/adr/0001-replace-go-vxlan.md)）。
 
 [本轮工程审查与验收](docs/vxlan-engineering.md) · [迁移到 NetOps v2](docs/migration-v2.md) · [MCP 操作、权限与固定批次示例](docs/mcp-readiness.md)
@@ -29,6 +37,8 @@
 新意图使用 schema 2。租户和网络必须声明 `placement`。历史文件先运行 `fabric intent migrate --file intent.v1.yml --no-settings > intent.v2.yml`，人工核对范围后再使用。独立 CLI 执行要求设备属于当前环境清单，执行方为 `cli`，计划绑定同环境的固定快照。Motor 托管设备在 Motor 内重新规划审批。未绑定、归属冲突和混合批次只能分析或预览。详情见[迁移步骤](docs/migration-v2.md)。
 
 ## 日常变更
+
+本地意图保存操作要求文件位于当前环境的 `config/` 下。以下示例假定已进入该目录，并已选择环境。
 
 ```sh
 # 新增分布式网关。可用 --switch 限定承载范围
@@ -93,9 +103,9 @@ fabric change --apply ROLLBACK_PLAN_ID --confirm ROLLBACK_PLAN_ID
 
 恢复原生 checkpoint 时，先用 `fabric change --plan --rollback-from EXECUTION_ID --switch IP` 生成恢复计划。请保留原计划、执行记录和 checkpoint 回执，复核会比对交换机身份、配置指纹和变更前的邻接状态。仅在设备上手工创建的 checkpoint 缺少这些证据，需按现场恢复流程处理。
 
-常用文件写进 `~/.gatework/fabric.yml` 后可省略对应参数：`intent`、`baseline`、`policy`、`snapshot`、`known_hosts` 是同名参数的默认值，在 `lab` 环境中，采集批次、计划与执行记录默认写到 `~/.local/share/gatework/v2/environments/lab/tools/fabric/{snapshots,plans,executions}`；凭据放在同目录的 `.env`（0600）。用 `--settings FILE` 指定工具运行设置。省略时按 `$FABRIC_CONFIG` → `./fabric.yml` → `~/.gatework/fabric.yml` 查找，示例见 [examples/fabric.yml](examples/fabric.yml)。
+在 [fabric.yml](examples/fabric.yml) 配置 `intent`、`baseline`、`policy`、`snapshot` 和 `known_hosts`。用环境配置的 `env_file: ../secrets/devices.env` 引用凭据。采集批次写入 `data/collections/fabric/batches/`，已发布视图为相邻的 `latest`。显式 `collect --output DIR` 另存导出副本。变更记录在 `data/changes/fabric/`，其中 `plans/` 保存计划。移除旧版的 `snapshots`、`plans` 和 `journal` 目录设置。
 
-在设置中同时填写 `environment` 和 `snapshot`，日常查询和 `--offline` 就使用该环境里的固定快照。用 `--live` 临时改为实时查询。备份核查单独读取 `backup_snapshot`。
+选定环境并在模块配置中填写 `snapshot`，日常查询和 `--offline` 就使用该环境里的固定快照。用 `--live` 临时改为实时查询。备份核查单独读取 `backup_snapshot`。
 
 用 `fabric cache import DIR --environment lab` 导入 NX-OS 备份或运行回显。`fabric snapshot list --environment lab` 列出固定快照 ID，`fabric snapshot show ID --environment lab` 显示成员与摘要。
 
@@ -145,7 +155,7 @@ fabric change --apply <计划ID> --confirm <计划ID>
 
 `port free` 的 `available` 为真才可作为空闲口候选。端口可按布线单指定，或填 `auto` 根据完整接口和 MAC 证据推荐。已有连接须填写预期 MAC 或邻居。MAC 须由该端口动态学习，邻居须由该端口的 CDP 记录证实。聚合号还会与两端适用的运行表核对。基础设施与 L3VNI 使用的 VLAN 不能分给服务器。样板中的全 VLAN trunk 需要显式确认，未能表达的设置在模板中逐项列出。CLI 的 `--file` 与直接描述接线的参数互斥。
 
-`--save` 在整批通过配置模拟与命令回验后更新本地意图及其 `.bak`，将布线、逐设备脚本和波次固化到计划。脚本可从 JSON 的 `.result.plan_path` 和 `.result.plan_id` 读取下发参数。下发使用 `fabric change --apply <计划ID> --confirm <计划ID>`，自定义计划根目录加 `--plans DIR`。写入前重新核对配置指纹和实际端口占用，部署结果记录在所选环境的执行回执中。
+`--save` 在整批通过配置模拟与命令回验后更新本地意图及其 `.bak`，将布线、逐设备脚本和波次固化到计划。脚本可从 JSON 的 `.result.plan_path` 和 `.result.plan_id` 读取下发参数。下发使用 `fabric change --apply <计划ID> --confirm <计划ID>`。移除旧参数 `--plans` 和 `--journal`。写入前重新核对配置指纹和实际端口占用，部署结果记录在所选环境的执行回执中。
 
 规划和下发会同时校验管理地址与 running-config 中的主机名。设备清单的 `name` 是布线单使用的名称。如果交换机具有另一个已知主机名，可在该设备的意图中显式声明，例如 `aliases: [leaf01-legacy]`。别名按大小写无关比较，在同一份意图内必须唯一。
 
@@ -169,7 +179,7 @@ FABRIC_CORPUS=/path/to/snapshots make corpus # 在私有快照语料上跑闭环
 
 ## 工具运行设置
 
-设备选择、缓存与快照、输出格式和退出码遵循[网络运维 CLI 契约](https://github.com/gatework/netops/blob/v2.3.0/docs/cli-contract.md)。
+设备选择、缓存与快照、输出格式和退出码遵循[网络运维 CLI 契约](https://github.com/gatework/netops/blob/v2.4.0/docs/cli-contract.md)。
 
 `fabric settings show --json` 显示配置路径及来源。`fabric settings validate FILE` 校验设置文件的字段与类型。
 

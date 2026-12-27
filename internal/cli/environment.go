@@ -241,5 +241,6 @@ func (e env) indexSavedPlan(cmd *cobra.Command, plan string) error {
 
 func (e env) indexChange(ctx context.Context, plan, attempt, state string) error {
 	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
-	return environment.IndexChange(ctx, layout.DataRoot(), cmp.Or(e.environmentName, layout.EnvironmentName(nil)), "fabric", plan, attempt, state)
+	name := cmp.Or(e.environmentName, layout.EnvironmentName(nil))
+	return environment.IndexChange(ctx, layout.DatabaseTarget(name), name, "fabric", plan, attempt, state)
 }

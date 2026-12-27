@@ -21,7 +21,7 @@ import (
 
 // StoredFleetReader binds an offline reader to one consistent database generation.
 func StoredFleetReader(ctx context.Context, layout nboot.Env, profile nboot.Environment, targets []nd.Device, dims []evidence.Dimension, legacy inventory.Collector) (inventory.Collector, error) {
-	path, err := environment.Path(layout.DataRoot(), layout.EnvironmentName(&profile))
+	path, err := environment.Path(layout.DatabaseTarget(profile.Name), layout.EnvironmentName(&profile))
 	if err != nil {
 		return nil, err
 	}

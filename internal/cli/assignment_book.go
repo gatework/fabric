@@ -113,7 +113,12 @@ func writeAssignmentTab(book *excelize.File, tab string, rows [][]string, header
 
 func decodeAssignmentBook(raw []byte) (provision.AssignmentSheet, error) {
 	var sheet provision.AssignmentSheet
-	book, err := excelize.OpenReader(bytes.NewReader(raw), excelize.Options{RawCellValue: true, UnzipSizeLimit: 64 << 20, UnzipXMLSizeLimit: 8 << 20})
+	// Bound the entire workbook and keep individual sheets and shared strings
+	// in memory. A lower XML threshold spills the user's input to system temp.
+	const maxUnzipped = 64 << 20
+	book, err := excelize.OpenReader(bytes.NewReader(raw), excelize.Options{
+		RawCellValue: true, UnzipSizeLimit: maxUnzipped, UnzipXMLSizeLimit: maxUnzipped,
+	})
 	if err != nil {
 		return sheet, fmt.Errorf("读取 Excel 申请：%w", err)
 	}

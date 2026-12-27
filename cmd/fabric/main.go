@@ -13,7 +13,7 @@ import (
 )
 
 func main() {
-	os.Exit(ncli.RunCommandProcess(cli.OperatorCommands, run))
+	os.Exit(ncli.RunAppProcess("fabric", cli.OperatorCommands, nil, run))
 }
 
 func run(ctx context.Context) int {
