@@ -13,7 +13,7 @@ import (
 )
 
 func observed(name string, ports map[string]bool, bgp map[string]bool, macs map[string]string) *device.Switch {
-	sw := &device.Switch{Identity: device.Identity{Name: name}}
+	sw := &device.Switch{Name: name}
 	for p, up := range ports {
 		sw.State.Interfaces = append(sw.State.Interfaces, device.InterfaceStatus{Name: p, Up: up})
 	}
@@ -72,7 +72,7 @@ func TestCompareReportsLossesFirst(t *testing.T) {
 
 func TestStateUnknownWithoutEvidence(t *testing.T) {
 	t.Parallel()
-	bare := &device.Switch{Identity: device.Identity{Name: "L1"}}
+	bare := &device.Switch{Name: "L1"}
 	rep := delta.Compare("a", "b", []delta.Pair{{Name: "L1", Before: bare, After: observed("L1", nil, nil, nil)}})
 	if rep.Switches[0].StateKnown || rep.Switches[0].Changed() {
 		t.Fatalf("switch without state = %+v", rep.Switches[0])

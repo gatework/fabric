@@ -87,9 +87,8 @@ func Endpoints(f *inventory.Fleet) *endpoint.Index {
 				if sw.Role == fabric.RoleSpine || !f.Selected(sw.Mgmt.Addr) || observed[sw.Mgmt.String()] != nil {
 					continue
 				}
-				groups[r.Name] = append(groups[r.Name], &device.Switch{Identity: device.Identity{
-					Name: sw.Name, Mgmt: sw.Mgmt.Addr, Region: r.Name, Role: sw.Role,
-				}})
+				groups[r.Name] = append(groups[r.Name], &device.Switch{
+					Name: sw.Name, Mgmt: sw.Mgmt.Addr, Region: r.Name, Role: sw.Role})
 			}
 		}
 	}

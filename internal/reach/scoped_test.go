@@ -19,7 +19,7 @@ func TestRoutingScopeChoosesHistoricalAttachment(t *testing.T) {
 	}
 	var switches []*device.Switch
 	for _, vrf := range []string{"blue", "red"} {
-		sw := &device.Switch{Identity: device.Identity{Name: "leaf-" + vrf}, Config: &device.Config{Interfaces: map[string]device.Interface{"Vlan10": {VRF: vrf}}}}
+		sw := &device.Switch{Name: "leaf-" + vrf, Config: &device.Config{Interfaces: map[string]device.Interface{"Vlan10": {VRF: vrf}}}}
 		sw.State.MACs = []device.MACEntry{{VLAN: 10, MAC: mac, Type: "dynamic", Port: "Ethernet1/12"}}
 		switches = append(switches, sw)
 	}
@@ -46,7 +46,7 @@ func TestSameVNIInDifferentRegionsIsNotBridged(t *testing.T) {
 	var switches []*device.Switch
 	macs := []fabric.MAC{"0000.0000.0001", "0000.0000.0002"}
 	for i, name := range []string{"west", "east"} {
-		sw := &device.Switch{Identity: device.Identity{Name: "leaf-" + name, Region: name},
+		sw := &device.Switch{Name: "leaf-" + name, Region: name,
 			Config: &device.Config{VLANs: map[fabric.VLAN]device.VLAN{10: {VNI: 10010}}}}
 		sw.Coverage = sw.Coverage.With(device.DimMACs, evidence.StatusComplete)
 		sw.State.MACs = []device.MACEntry{{VLAN: 10, MAC: macs[i], Port: "Ethernet1/2"}}

@@ -128,7 +128,7 @@ func TestUnknownForwardingModeCannotPass(t *testing.T) {
 		name := fmt.Sprintf("leaf%d", i)
 		port := "Ethernet1/1"
 		vni := fabric.VNI(10000 + vlan)
-		sw := &device.Switch{Identity: device.Identity{Name: name}, Config: device.NewConfig()}
+		sw := &device.Switch{Name: name, Config: device.NewConfig()}
 		sw.Config.VLANs[vlan] = device.VLAN{VNI: vni}
 		sw.Config.Interfaces[port] = device.Interface{Name: port, Kind: device.KindEthernet, Layer2: true, AccessVLAN: vlan}
 		sw.State.Interfaces = []device.InterfaceStatus{{Name: port, Up: true, Status: "up"}}

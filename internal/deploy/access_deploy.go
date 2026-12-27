@@ -74,7 +74,7 @@ func verifyAccessPorts(ctx context.Context, sw Switch, cfg *device.Config, it *r
 			}
 		}
 	}
-	obs := &device.Switch{Identity: device.Identity{Name: it.Member.Name}, Config: cfg}
+	obs := &device.Switch{Name: it.Member.Name, Config: cfg}
 	obs.Coverage = obs.Coverage.With(device.DimConfig, evidence.StatusComplete)
 	for _, p := range probes {
 		if body := outs[p.Command]; strings.TrimSpace(body) != "" {

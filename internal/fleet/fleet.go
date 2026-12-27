@@ -179,7 +179,7 @@ func readFixedObservation(ctx context.Context, d string, readCapture snapshot.Ca
 		if errors.Is(err, fs.ErrNotExist) {
 			code = failure.CodeIncomplete
 		}
-		o := fixedObservation{sw: &device.Switch{Identity: device.Identity{Mgmt: addr}}, freshness: cache.Freshness{Failure: code}}
+		o := fixedObservation{sw: &device.Switch{Mgmt: addr}, freshness: cache.Freshness{Failure: code}}
 		return o, nil
 	}
 	sw, outs := assembleCapture(ctx, device.Identity{Mgmt: c.Host}, c)

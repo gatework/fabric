@@ -178,7 +178,7 @@ func TestOOBHealthUsesStandaloneEvidence(t *testing.T) {
 
 func TestLocateAndImpactPreserveVLAN(t *testing.T) {
 	t.Parallel()
-	sw := &device.Switch{Identity: device.Identity{Name: "L"}, Config: device.NewConfig()}
+	sw := &device.Switch{Name: "L", Config: device.NewConfig()}
 	const mac = "0000.1111.2222"
 	sw.State.MACs = []device.MACEntry{{VLAN: 100, MAC: mac, Port: "Eth1/1"}, {VLAN: 200, MAC: mac, Port: "Eth1/2"}, {VLAN: 300, MAC: mac, Port: "Eth1/3", PeerLearned: true}}
 	sw.State.MACIPs = []device.MACIPRoute{{Topology: "100", MAC: mac, Producer: "HMM", IP: "192.0.2.100", NextHops: []string{"Local"}}}
@@ -197,7 +197,7 @@ func TestLocateAndImpactPreserveVLAN(t *testing.T) {
 
 func TestDuplicateIPStaysWithinRoutingDomain(t *testing.T) {
 	t.Parallel()
-	sw := &device.Switch{Identity: device.Identity{Name: "L", Region: "r"}, Config: device.NewConfig()}
+	sw := &device.Switch{Name: "L", Region: "r", Config: device.NewConfig()}
 	sw.Config.Interfaces["Vlan100"] = device.Interface{VRF: "red"}
 	sw.Config.Interfaces["Vlan200"] = device.Interface{VRF: "blue"}
 	const ip = "192.0.2.1"

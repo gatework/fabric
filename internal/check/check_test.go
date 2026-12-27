@@ -144,7 +144,7 @@ func TestScopedRuleEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	sw := leaf(t, "L1", "198.51.100.1", func(s string) string { return s })
-	oob := &device.Switch{Identity: device.Identity{Name: "OOB", Role: fabric.RoleOOB}}
+	oob := &device.Switch{Name: "OOB", Role: fabric.RoleOOB}
 	f := &check.Fabric{Name: "r", Switches: []*device.Switch{sw, oob}}
 	assertRule := func(id assess.RuleID, state assess.RuleState, missing ...evidence.Dimension) {
 		t.Helper()
