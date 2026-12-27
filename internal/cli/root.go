@@ -88,7 +88,7 @@ func run(ctx context.Context, args []string, e env) (exitCode int) {
 	var disabled bool
 	e.credentials = func(ctx context.Context) (bootstrap.Credentials, error) {
 		layout := nbootstrap.Env{App: "fabric", Home: e.home, Environ: e.environ}
-		effective, err := layout.LoadCredentials(ctx, path, envFile, disabled)
+		effective, err := layout.LoadCredentials(ctx, path, envFile, layout.SkipCredentialDiscovery(disabled))
 		if err != nil {
 			return bootstrap.Credentials{}, err
 		}
@@ -118,15 +118,19 @@ func run(ctx context.Context, args []string, e env) (exitCode int) {
 		if err != nil {
 			return err
 		}
+		layout := nbootstrap.Env{App: bootstrap.App, Home: e.home, Environ: e.environ}
 		path = cfg.Path
-		cmd.SetContext(bootstrap.WithCredentialSettings(ctx, cfg.Path, disabled))
+		cmd.SetContext(bootstrap.WithCredentialSettings(ctx, cfg.Path, layout.SkipCredentialDiscovery(disabled)))
 		if err := applyDefaults(cmd, cfg); err != nil {
 			return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
+		}
+		if err := checkStorageFlags(cmd, layout); err != nil {
+			return err
 		}
 		if err := cmd.ValidateRequiredFlags(); err != nil {
 			return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
 		}
-		return resolveSnapshots(ctx, cmd, nbootstrap.Env{App: "fabric", Home: e.home, Environ: e.environ}, cfg.Network, e.sets, e.operatorNetwork)
+		return resolveSnapshots(ctx, cmd, layout, cfg.Network, e.sets, e.operatorNetwork)
 
 	}
 
@@ -203,9 +207,12 @@ func newRoot(e env) *cobra.Command {
 	root.SetVersionTemplate("fabric {{.Version}}\n")
 	root.PersistentFlags().Bool("json", false, "输出 JSON")
 	root.PersistentFlags().String("settings", "", "工具运行设置 YAML 文件")
-	root.PersistentFlags().Bool("no-settings", false, "跳过自动发现的设置与凭据文件")
+	root.PersistentFlags().Bool("no-settings", false, "仅跳过可选模块设置，保留环境配置与凭据")
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
-	root.AddCommand(settings.Command(nbootstrap.Env{App: "fabric", Environ: e.environ, Home: e.home}, settings.WithSnapshotIDs(func(body []byte) error { _, err := bootstrap.DecodeSettings(body); return err }, "snapshot", "backup_snapshot")))
+	layout := nbootstrap.Env{App: bootstrap.App, Environ: e.environ, Home: e.home}
+	root.AddCommand(settings.Command(layout, settings.WithSnapshotIDs(func(body []byte) error {
+		return bootstrap.ValidateSettings(layout, body)
+	}, "snapshot", "backup_snapshot")))
 	root.AddCommand(
 		newParse(e), newCollect(e), newCache(e, cachecmd.Command), newCache(e, cachecmd.Snapshots), newCheck(e), newBackup(e), newBaseline(e),
 		newAdopt(e), newIntent(), newChange(e),

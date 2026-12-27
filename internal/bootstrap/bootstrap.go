@@ -185,7 +185,7 @@ func EnvironmentReader(ctx context.Context, layout nbootstrap.Env, profile nboot
 	policy := cache.Policy{Mode: mode, DefaultTTL: profile.RuntimeTTL,
 		TTL: map[evidence.Dimension]time.Duration{device.DimConfig: profile.ConfigTTL}}
 	return func(ctx context.Context, d ndevice.Device) (inventory.Observation, error) {
-		q := &netconnector.Query{Dialer: open, CacheDir: profile.CacheDir, ConfigTTL: profile.ConfigTTL}
+		q := &netconnector.Query{Dialer: open, ConfigurationsDir: profile.Storage().Configurations, ConfigTTL: profile.ConfigTTL}
 		obs, err := inventory.ReadObservation(ctx, d, dims, raw, q, policy)
 		if len(extra) != 0 && mode == cache.ModeLive && q.CanContinue(ctx, err) {
 			raw, readErr := q.CollectRaw(ctx, extra)
@@ -290,7 +290,7 @@ func ReviewedDevices(ctx context.Context, profile nbootstrap.Environment, inv *n
 	if b.Environment == "" || b.Environment != profile.Name || !b.Snapshot.Valid() {
 		return nil, errors.New("fabric: missing or foreign snapshot binding")
 	}
-	set, err := snapshot.OpenSet(ctx, profile.CacheDir, string(b.Snapshot))
+	set, err := snapshot.OpenSetAt(ctx, profile.Storage().Snapshots, string(b.Snapshot))
 	if err != nil {
 		return nil, err
 	}

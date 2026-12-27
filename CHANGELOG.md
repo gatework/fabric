@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.29.0（2026-12-27）
+
+- 按用途管理采集批次、配置归档和受审变更。调整意图引用和发布路径以支持同版本停写搬迁。
+- 使用显式的固定快照路径和环境内 SSH 信任文件。保留执行归属、现场复核及分波停止规则。
+
+**目录切换要求**：默认根为 `~/.gatework`，可通过 `GATEWORK_HOME` 选择全新绝对路径。先停止旧写入者并保留只读副本。用新版 NetOps CLI 执行 `netops settings migrate --from-config DIR --dry-run --json` 预览配置。重新部署凭据并重建缓存，旧记录只用原工具查看。参阅[布局和迁移步骤](https://github.com/gatework/netops/blob/v2.4.0/docs/layout-v3.md)。
+
 ## v0.28.0（2026-12-26）
 
 - 意图升级至 schema 2。租户和网络使用显式放置，支持明确隔离的 VRF 复用网段。新增 `fabric intent migrate --file FILE`，只输出迁移结果。定位和路径可以按区域与 VRF 限定，结果版本升至 2。

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"path/filepath"
 	"testing"
 
 	"github.com/gatework/netops/v2/apply"
@@ -41,7 +42,7 @@ func TestFinalizePreservesAcknowledgedSaveAfterJournalFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, _ := b.Item(b.Waves[0].Switches[0].Name)
-	st, err := store.Open(t.TempDir())
+	st, err := store.Open(filepath.Join(t.TempDir(), "environments", "lab", "data", "changes", "fabric"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +60,7 @@ func TestFinalizePreservesAcknowledgedSaveAfterJournalFailure(t *testing.T) {
 	rep := deploy.Deploy(ctx, deploy.Request{
 		Bundle: b, Attempt: a.ID, Dial: dial, Journal: j, Gate: governance.GateOptions{AckRisk: true},
 		Checkpointed: func(ctx context.Context, cp deploy.CheckpointReceipt) error {
-			_, err := st.WriteJSON(ctx, deploy.CheckpointPath(a.ID, cp.Mgmt), cp)
+			_, err := st.WriteJSON(ctx, deploy.CheckpointPath(st.Root(), a.ID, cp.Mgmt), cp)
 			return err
 		},
 	})
@@ -83,7 +84,10 @@ func TestFinalizePreservesAcknowledgedSaveAfterJournalFailure(t *testing.T) {
 	// A checkpoint copied from another execution must not be joined to
 	// the current journal when rebuilding a missing summary.
 	var cp deploy.CheckpointReceipt
-	path := deploy.CheckpointPath(a.ID, first.Mgmt)
+	if got := deploy.ReportPath(st.Root(), a.ID); got != filepath.Join("attempts", a.ID, "report.json") {
+		t.Fatal(got)
+	}
+	path := filepath.Join("attempts", a.ID, "checkpoints", store.Name(first.Mgmt)+".json")
 	if err := st.ReadJSON(ctx, path, 0, &cp); err != nil {
 		t.Fatal(err)
 	}

@@ -27,11 +27,13 @@ import (
 )
 
 // ReportPath addresses the domain summary by the shared attempt ID.
-func ReportPath(id string) string { return filepath.Join("fabric", id, "report.json") }
+func ReportPath(root, id string) string {
+	return filepath.Join(store.AttemptDir(root, "fabric", id, "fabric"), "report.json")
+}
 
 // CheckpointPath addresses the pre-write receipt by switch in one attempt.
-func CheckpointPath(id, mgmt string) string {
-	return filepath.Join("fabric", id, "checkpoints", store.Name(mgmt)+".json")
+func CheckpointPath(root, id, mgmt string) string {
+	return filepath.Join(store.AttemptDir(root, "fabric", id, "fabric"), "checkpoints", store.Name(mgmt)+".json")
 }
 
 // CheckpointReceipt retains the typed preimage needed to check for collateral changes on a later read.
@@ -42,7 +44,7 @@ type CheckpointReceipt struct {
 
 func readCheckpoint(ctx context.Context, st *store.Store, a *journal.Attempt, it *review.Item) (CheckpointReceipt, error) {
 	var cp CheckpointReceipt
-	if err := st.ReadJSON(ctx, CheckpointPath(a.ID, it.Mgmt), 0, &cp); err != nil {
+	if err := st.ReadJSON(ctx, CheckpointPath(st.Root(), a.ID, it.Mgmt), 0, &cp); err != nil {
 		return cp, err
 	}
 	if cp.Switch != it.Member.Name || cp.Mgmt != it.Mgmt || cp.Before == nil || cp.Config == nil || cp.CheckpointFingerprint != cp.Config.Fingerprint || plan.Fingerprint(cp.Config) != it.Plan.Baseline() {
@@ -61,7 +63,7 @@ func ReadReport(ctx context.Context, root string, a *journal.Attempt, b *review.
 	if a.Plan != b.ID {
 		return rep, review.ErrTampered
 	}
-	err = st.ReadJSON(ctx, ReportPath(a.ID), 0, &rep)
+	err = st.ReadJSON(ctx, ReportPath(st.Root(), a.ID), 0, &rep)
 	if err == nil {
 		if rep.Attempt != a.ID || rep.Bundle != a.Plan {
 			return rep, review.ErrTampered

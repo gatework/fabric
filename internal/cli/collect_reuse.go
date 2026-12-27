@@ -30,7 +30,7 @@ func collectionReuse(ctx context.Context, e env, targets []device.Device, now ti
 	if name == "" {
 		name = layout.EnvironmentName(nil)
 	}
-	path, err := environment.Path(layout.DataRoot(), name)
+	path, err := environment.Path(layout.DatabaseTarget(name), name)
 	if err != nil {
 		return nil, err
 	}

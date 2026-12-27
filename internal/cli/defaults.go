@@ -6,7 +6,47 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/fabric/internal/bootstrap"
+	nboot "github.com/gatework/netops/v2/bootstrap"
 )
+
+// checkStorageFlags permits explicit exports but never redirects plans, journals
+// or in-place edits of environment-owned intent to another location.
+func checkStorageFlags(cmd *cobra.Command, layout nboot.Env) error {
+	if !layout.Managed() {
+		return nil
+	}
+	flags := cmd.Flags()
+	editor := flags.Lookup("revision") != nil
+	if flags.Changed("plans") || flags.Changed("journal") || editor && flags.Changed("output") {
+		return fmt.Errorf("%w: 计划和执行记录目录由环境管理，请用 netops settings paths --module fabric 查看", nboot.ErrConfig)
+	}
+	if f := flags.Lookup("known-hosts"); f != nil {
+		hosts, _ := flags.GetString("known-hosts")
+		policy, _ := flags.GetString("host-key-policy")
+		if hosts == "" && (f.Changed || policy == "replace") {
+			return nboot.FieldError("known-hosts")
+		}
+		resolved, err := layout.ManagedKnownHosts(nboot.ResolvePath(hosts, ".", layout.Home))
+		if err != nil {
+			return err
+		}
+		if err := f.Value.Set(resolved); err != nil {
+			return err
+		}
+	}
+	if editor && flags.Changed("intent") {
+		preview, _ := flags.GetBool("dry-run")
+		if cmd.Name() == "assign" {
+			save, _ := flags.GetBool("save")
+			preview = !save
+		}
+		if !preview {
+			intent, _ := flags.GetString("intent")
+			return layout.CheckConfigPath(nboot.ResolvePath(intent, ".", layout.Home))
+		}
+	}
+	return nil
+}
 
 // applyDefaults sets the configured files and directories as the defaults
 // of flags the user did not set. A flag satisfied by the configuration is

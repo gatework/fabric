@@ -107,7 +107,7 @@ func TestFinalWaveReportAndIndependentVerification(t *testing.T) {
 				Bundle: b, Attempt: a.ID, Dial: dial, Journal: a, Gate: governance.GateOptions{AckRisk: true},
 				Leases: lease.NewManager(leases, nil), Holder: lease.Holder{Tool: "fabric"},
 				Checkpointed: func(ctx context.Context, cp deploy.CheckpointReceipt) error {
-					_, err := st.WriteJSON(ctx, deploy.CheckpointPath(a.ID, cp.Mgmt), cp)
+					_, err := st.WriteJSON(ctx, deploy.CheckpointPath(st.Root(), a.ID, cp.Mgmt), cp)
 					return err
 				},
 			})
@@ -120,7 +120,7 @@ func TestFinalWaveReportAndIndependentVerification(t *testing.T) {
 				bytes.Contains(body, []byte("execution_failure")) != (tc.code != "") {
 				t.Fatalf("report JSON: %s, %v", body, err)
 			}
-			if _, err := st.WriteJSON(t.Context(), deploy.ReportPath(a.ID), rep); err != nil {
+			if _, err := st.WriteJSON(t.Context(), deploy.ReportPath(st.Root(), a.ID), rep); err != nil {
 				t.Fatal(err)
 			}
 			got, err := deploy.ReadReport(t.Context(), st.Root(), a, b)

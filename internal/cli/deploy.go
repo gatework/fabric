@@ -170,7 +170,7 @@ func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 			return guard.authorize(authz.PermApprove)(d)
 		},
 		Checkpointed: func(ctx context.Context, r deploy.CheckpointReceipt) error {
-			_, err := st.WriteJSON(ctx, deploy.CheckpointPath(a.ID, r.Mgmt), r)
+			_, err := st.WriteJSON(ctx, deploy.CheckpointPath(st.Root(), a.ID, r.Mgmt), r)
 			return err
 		}, Gate: f.gate.options(), Authorize: guard.authorize(perm), Reauthorize: guard.recheck(ctx, e, b, f.authzPath, perm), AuthorizePeer: guard.authorize(authz.PermView), Leases: guard.leases, Holder: guard.holder(a.ID), LeaseTTL: f.leaseTTL})
 	executing = false
@@ -182,7 +182,7 @@ func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 	}
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
 	defer cancel()
-	if _, err := st.WriteJSON(persist, deploy.ReportPath(a.ID), rep); err != nil {
+	if _, err := st.WriteJSON(persist, deploy.ReportPath(st.Root(), a.ID), rep); err != nil {
 		return exit(term.ExitUndecided, "执行 %s 的汇总未能保存：%v", a.ID, err)
 	}
 	if err := e.indexChange(persist, b.ID, a.ID, "reported"); err != nil {

@@ -425,3 +425,35 @@ func TestQueryCredentialChecksPreserveFailure(t *testing.T) {
 		t.Fatalf("provider failure: %v", err)
 	}
 }
+
+func TestManagedQueryPreservesVerifiedArchiveIdentity(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dialer, d := scriptedLeaf(t, reply(nxos.RunningConfig, "hostname leaf\r\n"))
+	env := filepath.Join(t.TempDir(), "environments", "lab")
+	root := filepath.Join(env, "cache", "shared")
+	archiveDir := filepath.Join(env, "data", "configurations", "shared")
+	configs, err := archive.Open(archiveDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Baseline and NetOps may already have stored a verified head for this device.
+	if _, err := configs.ObserveVerified(ctx, d, "", cache.ModeLive, time.Hour, func(context.Context) (archive.ReadResult, error) {
+		return archive.ReadResult{Text: "hostname leaf", Identity: cache.IdentityMatched, CollectionID: "baseline", ObservedAt: time.Now().UTC().Add(-time.Minute)}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := snapshot.OpenDevice(root, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := &netconnector.Query{Dialer: func() (*connector.Dialer, error) { return dialer, nil }, ConfigurationsDir: archiveDir, ConfigTTL: time.Hour}
+	obs, err := inventory.ReadObservation(ctx, d, inventory.ConfigOnly(), raw, query, cache.Policy{Mode: cache.ModeLive, DefaultTTL: time.Hour})
+	if err = errors.Join(err, query.Close(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := configs.ObserveVerified(ctx, d, "", cache.ModeOffline, time.Hour, nil)
+	if err != nil || !saved.Reusable(time.Now(), time.Hour) || saved.Proof().CollectionID == "baseline" || !saved.RecordedAt.Equal(obs.Capture.RecordedAt()) {
+		t.Fatalf("missing verified refresh: %v, %+v", err, saved.Proof())
+	}
+}
