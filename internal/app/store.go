@@ -19,10 +19,8 @@ import (
 	"github.com/gatework/netops/v2/store/environment"
 )
 
-type observeDevice = func(context.Context, nd.Device) (inventory.Observation, error)
-
 // StoredFleetReader binds an offline reader to one consistent database generation.
-func StoredFleetReader(ctx context.Context, layout nboot.Env, profile nboot.Environment, targets []nd.Device, dims []evidence.Dimension, legacy observeDevice) (observeDevice, error) {
+func StoredFleetReader(ctx context.Context, layout nboot.Env, profile nboot.Environment, targets []nd.Device, dims []evidence.Dimension, legacy inventory.Collector) (inventory.Collector, error) {
 	path, err := environment.Path(layout.DataRoot(), layout.EnvironmentName(&profile))
 	if err != nil {
 		return nil, err
