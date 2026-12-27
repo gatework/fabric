@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 
 	"iter"
-
 	"path/filepath"
+	"strings"
 
 	"github.com/gatework/fabric/adapter/snapshot"
 
@@ -14,6 +14,8 @@ import (
 	"github.com/gatework/fabric/device"
 	inventory "github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/observation"
+	"github.com/gatework/fabric/vendors/nxos"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
@@ -121,6 +123,38 @@ func projectMember(ctx context.Context, id string, m *environment.Member) error 
 			dim := cache.SummarizeCommands(e.Dimension, []cache.CommandReceipt{proofs[n-1]})
 			dim.Status = e.Status
 			m.Receipt.Dimensions = append(m.Receipt.Dimensions, dim)
+		}
+	}
+	// The cross-module overlay deliberately excludes underlay, interface and
+	// routing tables. They still need independent receipts for fabric.current.
+	remaining := make(map[evidence.Dimension]int)
+	for i, o := range m.Capture.Outputs {
+		if d, ok := nxos.Dimension(o.Command); ok && !observation.IsOverlayCommand(o.Command) {
+			remaining[d] = i
+		}
+	}
+	var sw device.Switch
+	for _, probe := range nxos.Probes() {
+		d := probe.Dimension
+		i, ok := remaining[d]
+		if !ok {
+			continue
+		}
+		o := m.Capture.Outputs[i]
+		dim := cache.SummarizeCommands(d, []cache.CommandReceipt{proofs[i]})
+		if nxos.UsableOutput(o) {
+			text := nxos.Text(ctx, o)
+			nxos.Observe(ctx, &sw, d, text)
+			dim.Status = sw.Coverage.Status(d)
+			if strings.TrimSpace(text) == "" && dim.Status.Complete() {
+				dim.Status = evidence.StatusPartial
+			}
+		} else {
+			dim.Status = evidence.StatusFailed
+		}
+		m.Receipt.Dimensions = append(m.Receipt.Dimensions, dim)
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 	projectLocations(id, m, p, state)

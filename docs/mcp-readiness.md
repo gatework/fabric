@@ -5,20 +5,22 @@
 ## 从采集到操作目录
 
 1. `internal/cli/commands.go` 的 `collectBatch` 记录采集进度和各设备回执。`internal/fleet/collect.go` 按实际执行的条件命令集生成证明，`internal/cli/environment_store.go` 的 `fabricMembers` 读取该批次快照并补充可用的单表证明。私库发布成功后才得到 `collection_id`。采集进度或终端日志不能替代观测证据。
-2. `operator/operator.go` 先装配任务和资源操作，再追加四个独立的原生操作。它们没有 CLI 路由。共享包 `netops/operator/replay` 管理参数、批次、设备键、分页与返回信封。`operator/model.go` 只请求选定表对应的 NX-OS 探针，将唯一且有时间证明的响应交给 `vendors/nxos` 解码。条件命令组和单表回执同时存在时必须一致。
-3. `Operations()` 支持请求指定 `environment`。`OperationsForEnvironment` 使用服务端绑定的环境，调用者不能覆盖。`operator/managed_access.go` 为四项原生操作声明环境范围权限，局部设备授权不能代替环境授权。
+2. `operator/operator.go` 先装配任务和资源操作，再追加独立的原生操作。它们没有 CLI 路由。共享包 `netops/operator/replay` 管理参数、批次、设备键、分页与返回信封。`operator/model.go` 只请求选定表对应的 NX-OS 探针，将唯一且有时间证明的响应交给 `vendors/nxos` 解码。条件命令组和单表回执同时存在时必须一致。
+3. `Operations()` 支持请求指定 `environment`。`OperationsForEnvironment` 使用服务端绑定的环境，调用者不能覆盖。`operator/managed_access.go` 为这些原生操作声明环境范围权限，局部设备授权不能代替环境授权。
 4. 新操作不通过文件工件传入配置，不读取任意命令，也不调用变更执行器。原有 `parse` 按授权读取工件，`switch.show` 汇总交换机视图，`change.verify` 核实执行回执，三者保留独立授权。
 
 ## 可独立调用的操作
 
 | 操作 | 输入 | 结果与边界 |
 | --- | --- | --- |
+| `fabric.collect.preview` | 可选 `select`、`exclude`、`dimension` 数组，或 `all: true` | 返回 `targets` 和 `plan`，不连接设备、不发布批次 |
+| `fabric.current` | 可选 `device_key`、`dimension` 数组、`offset`、`limit` | 最近尝试与最近有效观测分别列出。按 `attempt_id` 和 `collection_id` 回查，`fallback` 不能证明当前健康 |
 | `fabric.collections` | 可选 `limit`、`before` | 列出本环境的 Fabric 批次、成员总数与失败计数。续页使用 `next_before` |
 | `fabric.members` | 必填 `collection_id` | 查设备键、平台、观测数、采集来源和失败码 |
 | `fabric.model` | 必填 `collection_id`、`device_key`，可选 `table` | 单个交换机、单张表、固定采集证据。不会访问设备或加载最新快照 |
-| `fabric.refresh` | 必填非空 `select` 数组，可选 `exclude` | 需要 `collect` 权限。按选择器读取设备并发布新批次，不复用旧批次 |
+| `fabric.refresh` | 必填非空 `select` 数组，可选 `exclude` 和 `dimension` 数组 | 需要 `collect` 权限。按选择器读取设备并发布新批次，不复用旧批次 |
 
-三项读取每页默认 50，范围 1 到 100。成员和模型还可传从零开始的 `offset`，续页采用 `next_offset`，保持前述标识与表名不变。模型 `total` 统计所有有效行。需受控复用时使用已有 `collect` 的时间参数。补采若返回 `publication_unconfirmed`，先检查已发布批次，避免盲目重试。
+批次、成员、模型和当前视图每页默认 50，范围 1 到 100。成员和模型还可传从零开始的 `offset`，续页采用 `next_offset`，保持前述标识与表名不变。模型 `total` 统计所有有效行。需受控复用时使用已有 `collect` 的时间参数。补采若返回 `publication_unconfirmed`，先检查已发布批次，避免盲目重试。
 
 | `table` | 公开信息 | 解释 |
 | --- | --- | --- |
@@ -27,6 +29,12 @@
 | `bgp` | EVPN 对端、AS 号、会话是否建立、已收前缀数 | 会话未建立时不推断前缀数为零 |
 | `port_channels` | 聚合接口、状态、成员总数、已捆绑数 | 成员总数与实际承载流量的数量分别保留 |
 | `mac` | MAC、VLAN、本地端口或远端 VTEP、是否从对端学习 | vPC 对端学习不直接证明本机接入 |
+
+## 预览和刷新
+
+例如，向 `fabric.collect.preview` 传入 `{"select":["192.0.2.11"],"dimension":["bgp_evpn","interfaces"]}`。先核对 `targets` 和 `plan.dimensions` 的配置依赖。确认设备范围后，用相同参数调用具有采集权限的 `fabric.refresh`。刷新成功后以返回的 `collection_id` 调用 `fabric.members` 和 `fabric.model`。采集维度 `bgp_evpn` 对应模型表 `bgp`。维度名称和表名分别受各自的枚举约束。
+
+需要受控复用时，给 `fabric.collect` 传 `max-age`。没有显式设备范围时需传 `all: true`。固定批次查询不会触发刷新。变更后的新鲜性和独立复验见[迁移说明](observation-migration.md)。
 
 ## 模型表回归
 

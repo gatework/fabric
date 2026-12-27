@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -12,11 +13,14 @@ import (
 	"github.com/gatework/net-connector/vendors/cisco"
 
 	fd "github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/internal/app"
+	"github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/vendors/nxos"
 	nboot "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/store/environment"
 )
 
@@ -34,7 +38,19 @@ func collectionReuse(ctx context.Context, e env, targets []device.Device, now ti
 	if err != nil {
 		return nil, err
 	}
-	rows, err := environment.CurrentMembersFor(environment.WithPrivateEnvironment(ctx, name), path, "fabric", targets, nil)
+	boundaries, err := app.LoadBoundaries(ctx, layout, name)
+	if err != nil {
+		return nil, err
+	}
+	plan := e.collectionPlan
+	var commands []string
+	for _, p := range nxos.Probes() {
+		if plan.Dimensions == nil || slices.Contains(plan.Dimensions, p.Dimension) {
+			commands = append(commands, p.Command)
+		}
+	}
+	commands = append(commands, plan.Optional...)
+	rows, err := environment.CurrentMembersFor(environment.WithPrivateEnvironment(ctx, name), path, "fabric", targets, plan.Dimensions, commands...)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
@@ -52,11 +68,17 @@ func collectionReuse(ctx context.Context, e env, targets []device.Device, now ti
 			continue
 		}
 		delete(wanted, m.Receipt.DeviceKey())
-		if !m.Receipt.BatchStored || m.Receipt.Identity != cache.IdentityMatched || m.Receipt.Failure != "" || m.Receipt.StorageFailure != "" || m.Receipt.CloseFailure != "" || m.Capture.DeviceKey != m.Receipt.DeviceKey() {
+		if !m.Receipt.BatchStored || fleet.DegradedReceipt(&m.Receipt) || m.Capture.DeviceKey != m.Receipt.DeviceKey() {
 			continue
 		}
-		if _, err := environment.MatchCommands(m.Receipt, m.Capture); err == nil && completeWithin(ctx, m.Capture, now, maxAge) {
-			result[d.Mgmt] = m.Capture
+		// CurrentMembersFor checked the original receipt, all command metadata
+		// and the selected bodies. Never republish unverified optional probes.
+		c := m.Capture
+		c.Outputs = slices.DeleteFunc(c.Outputs, func(o capture.Output) bool {
+			return slices.Contains(plan.Optional, o.Command) && (!freshCommand(o, now, maxAge) || !nxos.UsableOutput(o))
+		})
+		if boundaries.Check(d, c) == nil && completeWithin(ctx, c, now, maxAge, plan.Dimensions...) {
+			result[d.Mgmt] = c
 		}
 	}
 	return result, ctx.Err()
@@ -64,12 +86,16 @@ func collectionReuse(ctx context.Context, e env, targets []device.Device, now ti
 
 var configPlan = sync.OnceValues(func() (driver.ConfigPlan, error) { return driver.ReadConfigPlan(cisco.NewNXOS()) })
 
-func completeWithin(ctx context.Context, c capture.Capture, now time.Time, maxAge time.Duration) bool {
+func freshCommand(o capture.Output, now time.Time, maxAge time.Duration) bool {
+	return o.Identity == cache.IdentityMatched && o.CollectionID != "" && !o.RecordedAt.IsZero() && !o.RecordedAt.After(now) && now.Sub(o.RecordedAt) <= maxAge
+}
+
+func completeWithin(ctx context.Context, c capture.Capture, now time.Time, maxAge time.Duration, dims ...evidence.Dimension) bool {
 	if c.Empty() {
 		return false
 	}
 	for _, o := range c.Outputs {
-		if !nxos.UsableOutput(o) || o.RecordedAt.IsZero() || o.RecordedAt.After(now) || now.Sub(o.RecordedAt) > maxAge {
+		if !nxos.UsableOutput(o) || !freshCommand(o, now, maxAge) {
 			return false
 		}
 	}
@@ -88,7 +114,7 @@ func completeWithin(ctx context.Context, c capture.Capture, now time.Time, maxAg
 	answers := nxos.Outputs(ctx, c)
 	answers[nxos.RunningConfig] = text
 	sw := nxos.Assemble(ctx, fd.Identity{Mgmt: c.Host}, answers)
-	for _, p := range nxos.Probes() {
+	for _, p := range nxos.EffectiveProbes(sw.Config, dims) {
 		if !sw.Has(p.Dimension) {
 			return false
 		}

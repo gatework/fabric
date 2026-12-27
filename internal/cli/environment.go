@@ -79,7 +79,11 @@ func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOp
 	if err != nil {
 		return nil, err
 	}
-	q := app.ReadRequest{Intent: intent, Mode: read.Mode(), Selector: sel, Dimensions: dims, Bits: ff.bits, Compare: cmd.Name() == "diff"}
+	scope, err := topologyScope(cmd, intent)
+	if err != nil {
+		return nil, err
+	}
+	q := app.ReadRequest{Scope: scope, Intent: intent, Mode: read.Mode(), Selector: sel, Dimensions: dims, Bits: ff.bits, Compare: cmd.Name() == "diff"}
 	if cmd.Name() == "status" || cmd.Name() == "check" || cmd.Name() == "locate" || cmd.Name() == "capacity" {
 		q.Region, _ = cmd.Flags().GetString("region")
 		q.Switch, _ = cmd.Flags().GetString("switch")
@@ -152,7 +156,7 @@ func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Enviro
 		return fmt.Errorf("所选环境没有匹配的 NX-OS 设备")
 	}
 	// Strict live returns this attempt's original receipts, including failed commands.
-	read := bootstrap.EnvironmentReader(cmd.Context(), env, p, inv, cache.ModeLive, nil, nxos.RawCaptures()...)
+	read := bootstrap.EnvironmentReader(cmd.Context(), env, p, inv, cache.ModeLive, e.collectionPlan.Dimensions, e.collectionPlan.Optional...)
 	e.environmentName = p.Name
 	return collectBatch(cmd, e, targets, output, workers, read)
 }

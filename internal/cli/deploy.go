@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/gatework/netops/v2/apply"
 	"github.com/gatework/netops/v2/authz"
+	nboot "github.com/gatework/netops/v2/bootstrap"
 	ncli "github.com/gatework/netops/v2/cli"
 	ndevice "github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
@@ -19,6 +22,7 @@ import (
 	njournal "github.com/gatework/netops/v2/store/journal"
 	"github.com/gatework/netops/v2/term"
 
+	"github.com/gatework/fabric/internal/app"
 	"github.com/gatework/fabric/internal/bootstrap"
 	"github.com/gatework/fabric/internal/deploy"
 	"github.com/gatework/fabric/internal/review"
@@ -154,6 +158,10 @@ func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
+	layout := nboot.Env{App: bootstrap.App, Home: e.home, Environ: e.environ}
+	if err := app.RecordChange(ctx, layout, b.Environment, a.ID, devices, time.Time{}, nil); err != nil {
+		return err
+	}
 	// A panic during deployment cannot prove that no bytes were sent.
 	// Preserve the durable attempt for manual reconciliation at the boundary.
 	executing := true
@@ -174,21 +182,32 @@ func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 			return err
 		}, Gate: f.gate.options(), Authorize: guard.authorize(perm), Reauthorize: guard.recheck(ctx, e, b, f.authzPath, perm), AuthorizePeer: guard.authorize(authz.PermView), Leases: guard.leases, Holder: guard.holder(a.ID), LeaseTTL: f.leaseTTL})
 	executing = false
+	return persistDeployment(cmd, e, layout, b, a.ID, st, devices, rep)
+}
+
+func persistDeployment(cmd *cobra.Command, e env, layout nboot.Env, b *review.Bundle, attempt string, st *store.Store, devices []ndevice.Device, rep deploy.Report) error {
+	ctx := cmd.Context()
+	affected := map[string]bool{}
 	for _, item := range rep.Results {
 		if item.Record != nil && item.Record.Sent() || item.Saved || item.Checkpoint != "" {
-			e.delivery.Sent(a.ID)
-			break
+			e.delivery.Sent(attempt)
+			affected[item.Mgmt] = true
 		}
 	}
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
 	defer cancel()
-	if _, err := st.WriteJSON(persist, deploy.ReportPath(st.Root(), a.ID), rep); err != nil {
-		return exit(term.ExitUndecided, "执行 %s 的汇总未能保存：%v", a.ID, err)
+	if _, err := st.WriteJSON(persist, deploy.ReportPath(st.Root(), attempt), rep); err != nil {
+		return exit(term.ExitUndecided, "执行 %s 的汇总未能保存：%v", attempt, err)
 	}
-	if err := e.indexChange(persist, b.ID, a.ID, "reported"); err != nil {
-		return err
+	if rep.Interrupted || rep.ExecutionFailure != "" {
+		affected = nil
 	}
-	return reportDeploy(cmd, e, a.ID, rep)
+	boundaryErr := app.RecordChange(persist, layout, b.Environment, attempt, devices, time.Now().UTC(), affected)
+	indexErr := e.indexChange(persist, b.ID, attempt, "reported")
+	if boundaryErr != nil {
+		boundaryErr = exit(term.ExitUndecided, "执行 %s 的缓存失效状态待复核：%v", attempt, boundaryErr)
+	}
+	return errors.Join(boundaryErr, indexErr, reportDeploy(cmd, e, attempt, rep))
 }
 
 // permissionForPlan binds a native rollback to the original ledger before authorizing it.
@@ -231,13 +250,26 @@ func (f *changeOptions) verify(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	dial, _, err := f.changeDialer(ctx, e, b)
+	dial, devices, err := f.changeDialer(ctx, e, b)
 	if err != nil {
 		return err
 	}
 	result, ok := deploy.Verify(ctx, f.ledger, b, rep, a, dial)
+	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
+	defer cancel()
+	now := time.Now().UTC()
+	verification, err := saveVerification(persist, f.ledger, a.ID, a.Plan, result, now)
+	if err != nil {
+		return exit(term.ExitUndecided, "执行 %s 的复核记录未保存：%v", a.ID, err)
+	}
+	if ok {
+		layout := nboot.Env{App: bootstrap.App, Home: e.home, Environ: e.environ}
+		if err := app.RecordChange(persist, layout, b.Environment, a.ID, devices, now, nil); err != nil {
+			return exit(term.ExitUndecided, "执行 %s 的缓存状态待复核：%v", a.ID, err)
+		}
+	}
 	if jsonRequested(cmd) {
-		if err := writeChange(cmd, "verify", map[string]any{"execution_id": a.ID, "plan_id": a.Plan, "switches": result}); err != nil {
+		if err := writeChange(cmd, "verify", map[string]any{"verification_id": verification, "execution_id": a.ID, "plan_id": a.Plan, "switches": result}); err != nil {
 			return err
 		}
 	} else {
@@ -251,6 +283,35 @@ func (f *changeOptions) verify(cmd *cobra.Command, e env) error {
 		return exit(term.ExitUndecided, "执行结果尚未全部核实")
 	}
 	return nil
+}
+
+// saveVerification appends a payload-free verdict. It never overwrites the
+// original execution report or promotes a verification into a fresh capture.
+func saveVerification(ctx context.Context, root, attempt, plan string, results []deploy.Verification, at time.Time) (string, error) {
+	st, err := store.OpenExisting(root)
+	if err != nil {
+		return "", err
+	}
+	type verdict struct {
+		Switch string `json:"switch"`
+		Status string `json:"status"`
+	}
+	rows := make([]verdict, 0, len(results))
+	for _, r := range results {
+		rows = append(rows, verdict{r.Switch, r.Status})
+	}
+	body, err := json.Marshal(struct {
+		Execution string    `json:"execution_id"`
+		Plan      string    `json:"plan_id"`
+		At        time.Time `json:"verified_at"`
+		Switches  []verdict `json:"switches"`
+	}{attempt, plan, at, rows})
+	if err != nil {
+		return "", err
+	}
+	id := string(evidence.DigestString(string(body)))
+	_, err = st.Write(ctx, filepath.Join(store.AttemptDir(root, "fabric", attempt, "fabric"), "verifications", id+".json"), body)
+	return id, err
 }
 
 func outcomeText(o deploy.Outcome) string {

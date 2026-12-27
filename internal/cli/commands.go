@@ -21,6 +21,7 @@ import (
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/change"
 	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/collection"
 	nd "github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/operator"
@@ -100,6 +101,14 @@ func newCollect(e env) *cobra.Command {
 			if err := ncli.ValidateCollection(true, maxAge); err != nil {
 				return err
 			}
+			if err := validateScope(cmd, hosts, registered, intentPath); err != nil {
+				return err
+			}
+			plan, err := planCollection(cmd)
+			if err != nil {
+				return err
+			}
+			e.collectionPlan = plan
 			env := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
 			profile, err := env.ReadEnvironment(cmd.Context(), environment, "")
 			if err != nil {
@@ -141,11 +150,13 @@ func newCollect(e env) *cobra.Command {
 	}
 	c.Flags().StringVar(&environment, "environment", "", "设备清单与缓存所属环境")
 	c.Flags().StringArray("select", nil, "设备选择器，可重复")
+	c.Flags().Bool("all", false, "确认采集当前清单或意图的全部设备，可配合 --exclude")
+	c.Flags().StringArray("dimension", nil, "按维度采集，可重复，默认采集所有维度和可选 VRF 信息。可选 "+strings.Join(dimensionNames(), "、"))
 	c.Flags().BoolVar(&registered, "configured-members", false, "仅采集意图中登记的 Fabric 成员")
 	c.Flags().StringVar(&intentPath, "intent", "", "意图文件（采集其中全部交换机）")
 	c.Flags().StringSliceVar(&hosts, "host", nil, "交换机管理地址，可重复")
 	c.Flags().StringVarP(&output, "output", "o", "", "另存采集批次的导出目录")
-	c.Flags().Bool("dry-run", false, "仅显示本次采集的目标")
+	c.Flags().Bool("dry-run", false, "预览设备和采集维度，不连接设备")
 	c.Flags().Duration("max-age", 0, "仅复用指定时长内完整、同身份的采集证据；0 表示重新采集")
 	c.Flags().Bool("quiet", false, "隐藏采集进度")
 	c.Flags().IntVarP(&parallel, "parallel", "p", 8, "并发数")
@@ -160,7 +171,7 @@ func lazyCollector(ctx context.Context, e env, ssh bootstrap.SSH) inventory.Coll
 		if err != nil {
 			return nil, err
 		}
-		return ssh.Collector(creds)
+		return ssh.Collector(creds, e.collectionPlan.Dimensions, len(e.collectionPlan.Optional) > 0)
 	})
 	return func(ctx context.Context, d nd.Device) (inventory.Observation, error) {
 		fetch, err := open()
@@ -186,11 +197,18 @@ func previewCollection(cmd *cobra.Command, targets []nd.Device) error {
 	if err := authorizeCollection(cmd.Context(), targets); err != nil {
 		return err
 	}
+	plan, err := planCollection(cmd)
+	if err != nil {
+		return err
+	}
 	if jsonRequested(cmd) {
 		if targets == nil {
 			targets = []nd.Device{}
 		}
-		return writeJSON(cmd, map[string]any{"targets": targets})
+		return writeJSON(cmd, map[string]any{"targets": targets, "plan": plan})
+	}
+	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "设备 %d 台，必要维度 %v，按配置采集 %v，可选命令 %d 条\n", len(targets), plan.Required, plan.Conditional, len(plan.Optional)); err != nil {
+		return err
 	}
 	for _, d := range targets {
 		if _, err := fmt.Fprintln(cmd.OutOrStdout(), term.SingleLine(d.Label())); err != nil {
@@ -202,6 +220,9 @@ func previewCollection(cmd *cobra.Command, targets []nd.Device) error {
 
 func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string, workers int, fetch inventory.Collector) error {
 	if err := authorizeCollection(cmd.Context(), targets); err != nil {
+		return err
+	}
+	if err := collection.ValidateTargets(cmd.Context(), targets); err != nil {
 		return err
 	}
 	started := time.Now().UTC()
@@ -238,18 +259,24 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 	// Preserve target outcomes even when no device produced a command body.
 	persist, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 30*time.Second)
 	defer cancel()
-	_, saveErr := st.WriteJSON(persist, "collection.json", struct {
-		Started  time.Time                 `json:"started_at"`
-		Finished time.Time                 `json:"finished_at"`
-		Devices  []inventory.CollectResult `json:"devices"`
-		Receipts []cache.Receipt           `json:"receipts"`
-	}{started, time.Now().UTC(), results, collectionReceipts(results)})
-	if saveErr != nil {
+	collection := environment.NewCollection("fabric", started)
+	collection.Finished = time.Now().UTC()
+	writeManifest := func() error {
+		_, saveErr := st.WriteJSON(persist, "collection.json", struct {
+			CollectionID string                    `json:"collection_id,omitempty"`
+			Plan         collectionPlan            `json:"plan"`
+			Started      time.Time                 `json:"started_at"`
+			Finished     time.Time                 `json:"finished_at"`
+			Devices      []inventory.CollectResult `json:"devices"`
+			Receipts     []cache.Receipt           `json:"receipts"`
+		}{e.collectionID, e.collectionPlan, started, collection.Finished, results, collectionReceipts(results)})
+		return saveErr
+	}
+	if saveErr := writeManifest(); saveErr != nil {
 		return errors.Join(err, saveErr, progressErr)
 	}
+	var deliveryErr error
 	if root := layout.DatabaseTarget(name); root != "" {
-		collection := environment.NewCollection("fabric", started)
-		collection.Finished = time.Now().UTC()
 		if saveErr := environment.PublishStream(persist, root, name, collection, fabricMembers(persist, collection.ID, st.Root(), results)); saveErr != nil {
 			return errors.Join(err, saveErr, progressErr)
 		}
@@ -257,24 +284,45 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 		for i := range results {
 			results[i].Receipt.BatchStored = true
 		}
+		if manifestErr := writeManifest(); manifestErr != nil {
+			e.deliveryFailures = append(e.deliveryFailures, "manifest")
+			deliveryErr = manifestErr
+		}
 	}
+	return deliverCollection(persist, cmd, e, layout, name, st, output, started, results, err, deliveryErr, progressErr)
+}
+
+func deliverCollection(persist context.Context, cmd *cobra.Command, e env, layout nboot.Env, name string, st *store.Store, output string, started time.Time, results []inventory.CollectResult, err, deliveryErr, progressErr error) error {
 	reportPath := st.Root()
 	if layout.Managed() {
 		hasEvidence := slices.ContainsFunc(results, func(r inventory.CollectResult) bool { return r.Error == "" && r.Succeeded > 0 })
-		if err == nil && hasEvidence {
-			if linkErr := store.PublishBatchLink(persist, layout.Paths(name).Collections(), "latest", st.Root()); linkErr != nil {
-				return errors.Join(linkErr, progressErr)
+		if err == nil && hasEvidence && deliveryErr == nil {
+			path, linkErr := environment.Path(layout.DatabaseTarget(name), name)
+			if linkErr == nil {
+				e.latest, linkErr = environment.PublishLatest(persist, path, name, "fabric", e.collectionID, layout.Paths(name).Collections(), st.Root())
+			}
+			if linkErr != nil {
+				e.deliveryFailures = append(e.deliveryFailures, "latest")
+				deliveryErr = linkErr
 			}
 		}
-		if cmd.Flags().Changed("output") && output != batchRoot {
-			exported, exportErr := exportBatch(persist, st, output, name, started, results)
+		if cmd.Flags().Changed("output") && output != layout.Paths(name).Batches() && !slices.Contains(e.deliveryFailures, "manifest") {
+			exported, exportErr := exportBatch(persist, st, output, name, started, results, layout.DatabaseTarget(name), e.collectionID)
 			if exportErr != nil {
-				return errors.Join(err, exportErr, progressErr)
+				e.deliveryFailures = append(e.deliveryFailures, "export")
+				deliveryErr = errors.Join(deliveryErr, exportErr)
+			} else {
+				reportPath = exported
 			}
-			reportPath = exported
 		}
 	}
-	return errors.Join(err, reportCollection(cmd, e, reportPath, results), progressErr)
+	if progressErr != nil {
+		e.deliveryFailures = append(e.deliveryFailures, "progress")
+	}
+	if deliveryErr != nil && e.collectionID != "" {
+		deliveryErr = exit(ExitIncomplete, "批次 %s 已提交，派生输出 %v 失败，请从原批次恢复：%v", e.collectionID, e.deliveryFailures, deliveryErr)
+	}
+	return errors.Join(err, reportCollection(cmd, e, reportPath, results), deliveryErr, progressErr)
 }
 
 func collectionProgress(cmd *cobra.Command, e env, total int) (*term.BatchProgress, batch.Events[inventory.CollectResult]) {
@@ -293,7 +341,7 @@ func collectionProgress(cmd *cobra.Command, e env, total int) (*term.BatchProgre
 
 // exportBatch copies verified captures and publishes the summary last. A failed
 // export leaves the environment's batch and its receipts available for review.
-func exportBatch(ctx context.Context, st *store.Store, output, name string, started time.Time, results []inventory.CollectResult) (string, error) {
+func exportBatch(ctx context.Context, st *store.Store, output, name string, started time.Time, results []inventory.CollectResult, dataRoot, collectionID string) (string, error) {
 	export, err := store.NewBatch(output, started)
 	if err != nil {
 		return "", err
@@ -313,6 +361,20 @@ func exportBatch(ctx context.Context, st *store.Store, output, name string, star
 	}
 	summary, err := st.Read(ctx, "collection.json", store.DefaultLimit)
 	if err != nil {
+		return "", err
+	}
+	// The external manifest is a durable reference. Acquire its hold before
+	// publishing, and retain it on ambiguous write errors (e.g. directory sync).
+	path, err := environment.Path(dataRoot, name)
+	if err != nil {
+		return "", err
+	}
+	db, err := environment.OpenWriter(ctx, path, name)
+	if err != nil {
+		return "", err
+	}
+	hold := environment.Hold{CollectionID: collectionID, Kind: "fabric-export", Owner: string(evidence.DigestString(export.Root()))}
+	if err := errors.Join(db.SetHolds(ctx, []environment.Hold{hold}, true), db.Close()); err != nil {
 		return "", err
 	}
 	if _, err := export.Write(ctx, "collection.json", summary); err != nil {
@@ -351,10 +413,15 @@ func reportCollection(cmd *cobra.Command, e env, path string, results []inventor
 		}
 	}
 	if machine {
-		if err := writeJSON(cmd, map[string]any{"collection_id": e.collectionID, "path": path, "devices": results, "failed": failed, "receipts": collectionReceipts(results)}); err != nil {
+		if err := writeJSON(cmd, map[string]any{"collection_id": e.collectionID, "committed": e.collectionID != "", "latest": e.latest, "delivery_failures": append([]string{}, e.deliveryFailures...), "plan": e.collectionPlan, "path": path, "devices": results, "failed": failed, "receipts": collectionReceipts(results)}); err != nil {
 			return err
 		}
 	} else {
+		if e.collectionID != "" {
+			if _, err := fmt.Fprintf(e.stdout, "采集批次 %s\n", e.collectionID); err != nil {
+				return err
+			}
+		}
 		if _, err := fmt.Fprintf(e.stdout, "采集完成：%d 台成功，%d 台失败；命令 %d 条成功，%d 条被拒\n快照目录 %s\n", len(results)-failed, failed, succeededCommands, rejectedCommands, path); err != nil {
 			return err
 		}
@@ -419,7 +486,11 @@ func (f *fleetFlags) load(cmd *cobra.Command, e env, dims []evidence.Dimension, 
 	if err != nil {
 		return nil, err
 	}
-	opt := inventory.LoadOptions{Set: e.sets[f.snapshot], AllowPartial: partial, SubnetBits: f.bits, Dimensions: dims}
+	scope, err := topologyScope(cmd, in)
+	if err != nil {
+		return nil, err
+	}
+	opt := inventory.LoadOptions{Scope: scope, Set: e.sets[f.snapshot], AllowPartial: partial, SubnetBits: f.bits, Dimensions: dims}
 	if cmd.Flags().Changed("select") || cmd.Flags().Changed("exclude") {
 		sel, err := ncli.DeviceSelector(cmd)
 		if err != nil {

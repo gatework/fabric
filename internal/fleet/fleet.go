@@ -53,6 +53,7 @@ type LoadOptions struct {
 	AllowPartial bool        // read-only queries retain other devices after a member read failure
 	// Selector restricts fixed snapshots to matching switches.
 	Selector *nd.Selector
+	Scope    map[netip.Addr]bool // nil includes the entire selected inventory
 	// SubnetBits groups switches into regions by management prefix when
 	// there is no intent.
 	SubnetBits int
@@ -109,13 +110,13 @@ func LoadWithConfigs(ctx context.Context, dir string, in *fabric.Intent, opt Loa
 			ids[addr] = id
 		}
 	}
-	if opt.Selector != nil {
+	if opt.Selector != nil || opt.Scope != nil {
 		dirs = slices.DeleteFunc(dirs, func(dir string) bool {
 			addr, err := netip.ParseAddr(filepath.Base(dir))
 			id := ids[addr]
 			id.device.Mgmt = addr
 			id.device.Platform = cmp.Or(id.device.Platform, nxos.Platform)
-			return err == nil && !opt.Selector.MayMatchKnown(id.device, id.aliases...)
+			return err == nil && (opt.Scope != nil && !opt.Scope[addr] || opt.Selector != nil && !opt.Selector.MayMatchKnown(id.device, id.aliases...))
 		})
 	}
 	keep := commandFilter(opt.Dimensions)

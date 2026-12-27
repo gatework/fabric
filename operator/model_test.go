@@ -150,7 +150,7 @@ func TestModelPinnedRegistryCall(t *testing.T) {
 
 func TestReviewedCatalog(t *testing.T) {
 	t.Parallel()
-	replaytest.Catalog(t, Operations(), OperationsForEnvironment("lab", t.TempDir()), 52)
+	replaytest.Catalog(t, Operations(), OperationsForEnvironment("lab", t.TempDir()), 53)
 }
 
 func TestModelConditionalReceipt(t *testing.T) {

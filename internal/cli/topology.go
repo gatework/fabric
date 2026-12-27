@@ -3,20 +3,37 @@ package cli
 import (
 	"fmt"
 	"io"
+	"maps"
+	"net/netip"
 	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/netops/v2/cache"
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/term"
 
+	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/assure"
 	inventory "github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/internal/topology"
 )
+
+func topologyScope(cmd *cobra.Command, in *fabric.Intent) (map[netip.Addr]bool, error) {
+	if cmd.Name() != "topology" {
+		return nil, nil //nolint:nilnil // nil leaves other commands unrestricted, an empty scope would select no devices.
+	}
+	region, _ := cmd.Flags().GetString("region")
+	root, _ := cmd.Flags().GetString("switch")
+	scope, err := inventory.TopologyScope(in, region, root)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ncli.ErrNoData, err)
+	}
+	return scope, nil
+}
 
 type topologyView struct {
 	matrix  bool
@@ -51,6 +68,11 @@ func newTopology(e env) *cobra.Command {
 					return exit(ExitError, "意图中没有交换机 %s", view.sw)
 				}
 			}
+			if len(audits) == 0 {
+				return ncli.ErrNoData
+			}
+			mixed := fleet.RuntimeSkewed()
+			partial := mixed || fleet.ReadFailed || slices.ContainsFunc(fleet.Freshness, degradedTopologySource) || slices.ContainsFunc(audits, topologyIncomplete)
 			out := e.stdout
 			if asJSON {
 				if err := ncli.WriteCommandResult(cmd, audits, fleet.Freshness); err != nil {
@@ -58,7 +80,14 @@ func newTopology(e env) *cobra.Command {
 				}
 				out = nil
 			}
-			if printTopology(out, audits, view) > 0 {
+			problems := printTopology(out, audits, view, partial)
+			if mixed {
+				return exit(ExitIncomplete, "运行证据时间跨度超过 5 分钟，请同时刷新互联两端")
+			}
+			if partial {
+				return exit(ExitIncomplete, "拓扑证据不足，部分互联或上行冗余尚未核实")
+			}
+			if problems > 0 {
 				return exit(ExitFindings, "")
 			}
 			return nil
@@ -97,10 +126,34 @@ func onlySwitch(audits []topology.Audit, name string) []topology.Audit {
 				ups = append(ups, u)
 			}
 		}
-		if len(links) == 0 && len(ups) == 0 {
+		if len(links) == 0 && len(ups) == 0 && !slices.Contains(a.Spines, name) && !slices.Contains(a.Unobserved, name) && !slices.ContainsFunc(a.Neighbors, func(n topology.Neighbor) bool { return n.Switch == name }) {
 			continue
 		}
 		a.Links, a.Uplinks = links, ups
+		a.VPCPairs = slices.DeleteFunc(slices.Clone(a.VPCPairs), func(p topology.VPCPair) bool {
+			if !slices.Contains(p.Switches[:], name) {
+				return true
+			}
+			keep[p.Switches[0]], keep[p.Switches[1]] = true, true
+			return false
+		})
+		a.Neighbors = slices.DeleteFunc(slices.Clone(a.Neighbors), func(n topology.Neighbor) bool { return n.Switch != name })
+		outside := func(s string) bool { return !keep[s] }
+		a.Unobserved = slices.DeleteFunc(slices.Clone(a.Unobserved), outside)
+		a.VTEPs = slices.DeleteFunc(slices.Clone(a.VTEPs), func(s string) bool {
+			return !slices.ContainsFunc(ups, func(u topology.Uplinks) bool { return u.Switch == s })
+		})
+		a.Spines = slices.DeleteFunc(slices.Clone(a.Spines), outside)
+		a.SpineLoads = slices.DeleteFunc(slices.Clone(a.SpineLoads), func(s topology.SpineLoad) bool { return outside(s.Switch) })
+		a.Cells = maps.Clone(a.Cells)
+		maps.DeleteFunc(a.Cells, func(key string, _ topology.State) bool {
+			v, sp, _ := strings.Cut(key, "|")
+			return v != name && sp != name
+		})
+		a.Unmeshed = slices.DeleteFunc(slices.Clone(a.Unmeshed), func(key string) bool {
+			v, sp, _ := strings.Cut(key, " ↔ ")
+			return v != name && sp != name
+		})
 		out = append(out, a)
 	}
 	return out
@@ -127,8 +180,24 @@ func layerLine(c topology.LinkCheck) string {
 	return strings.Join(parts, " │ ")
 }
 
+func degradedTopologySource(f cache.Freshness) bool {
+	return f.Failure != "" || len(f.Stale) != 0 || inventory.DegradedReceipt(f.Receipt)
+}
+
+func topologyIncomplete(a topology.Audit) bool {
+	if len(a.Unobserved) > 0 || len(a.Links) == 0 {
+		return true
+	}
+	for _, c := range a.Links {
+		if !c.Healthy() && c.Diagnosis == nil {
+			return true
+		}
+	}
+	return slices.ContainsFunc(a.Uplinks, func(u topology.Uplinks) bool { return u.Redundancy == topology.RedundancyUnknown })
+}
+
 // printTopology writes the audits and returns the number of problems.
-func printTopology(w io.Writer, audits []topology.Audit, view topologyView) int {
+func printTopology(w io.Writer, audits []topology.Audit, view topologyView, partial bool) int {
 	problems := 0
 	var next []string
 	for _, a := range audits {
@@ -165,7 +234,7 @@ func printTopology(w io.Writer, audits []topology.Audit, view topologyView) int 
 	if w == nil {
 		return problems
 	}
-	if problems == 0 {
+	if problems == 0 && !partial {
 		_ = term.Printf(w, "全部互联逐层验证通过，每台 VTEP 都保持完整的上行冗余。\n")
 	}
 	if len(next) > 0 && view.sw == "" {

@@ -55,7 +55,18 @@ func (c *Client) Collect(ctx context.Context) (map[string]string, error) {
 // CollectCapture preserves the connector receipts, including the response that
 // ended the collection. Configuration and its dependent probes share a session.
 func (c *Client) CollectCapture(ctx context.Context) (capture.Capture, error) {
+	return c.CollectDimensions(ctx, nil, true)
+}
+
+// CollectDimensions reads the verified configuration before resolving its
+// dependent probes, without starting another session for optional observations.
+func (c *Client) CollectDimensions(ctx context.Context, dims []evidence.Dimension, includeVRF bool) (capture.Capture, error) {
 	var out capture.Capture
+	for _, d := range dims {
+		if _, err := (nxos.Profile{}).Command(d); err != nil {
+			return out, err
+		}
+	}
 	err := c.with(ctx, func(ctx context.Context, s *connector.Session) error {
 		reader := &configReader{session: s}
 		config, err := ops.RunProbes(ctx, reader, c.dev, []ops.ProbeStage{{Commands: []string{nxos.RunningConfig}}})
@@ -65,9 +76,9 @@ func (c *Client) CollectCapture(ctx context.Context) (capture.Capture, error) {
 		}
 		// A command rejection leaves the session synchronized. Collect later
 		// tables and supplementary receipts until the transport itself fails.
-		runtime, err := collectRuntime(ctx, s, c.dev, reader.text)
+		runtime, err := collectRuntime(ctx, s, c.dev, reader.text, dims)
 		out.Outputs = append(out.Outputs, runtime.Outputs...)
-		if canContinue(ctx, s, err) {
+		if includeVRF && canContinue(ctx, s, err) {
 			raw, rawErr := supplemental(ctx, s, nxos.RawCaptures())
 			out.Outputs = append(out.Outputs, raw.Outputs...)
 			err = errors.Join(err, rawErr)
