@@ -25,7 +25,7 @@ func cabledSwitch(name string, ports ...int) *device.Switch {
 	address := map[string]string{leafA: "198.51.100.11", leafB: "198.51.100.12", "BMC-SW": "203.0.113.8"}
 	s := &device.Switch{Name: name, Mgmt: netip.MustParseAddr(address[name]), Config: device.NewConfig()}
 	s.Config.Hostname = name
-	s.State.VPC = &device.VPCStatus{DomainID: 10, PeerOK: true, KeepaliveOK: true, ConsistencyOK: true, PerVLANConsistent: true, Type2Consistent: true}
+	s.State.VPC = &device.VPCStatus{DomainID: 10, VirtualPeerLink: true, PeerOK: true, KeepaliveOK: true, ConsistencyOK: true, PerVLANConsistent: true, Type2Consistent: true}
 	for _, dim := range []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs, device.DimPortChannels, device.DimVPC} {
 		s.Coverage = s.Coverage.With(dim, evidence.StatusComplete)
 	}
@@ -223,12 +223,21 @@ func TestQuickVPCCrossChecksPeerIdentity(t *testing.T) {
 	for i, peer := range []*device.Switch{a, b} {
 		pair.Members[i].PeerLinkPorts = []string{"Eth1/48"}
 		peer.Config.VPC.VirtualPeerLink = ""
+		peer.State.VPC.VirtualPeerLink = false
+		peer.State.VPC.PeerLinks = []device.VPCLink{{Port: "Po99", Up: true}}
 		peer.Config.Interfaces["port-channel99"] = device.Interface{Kind: device.KindPortChannel, PeerLink: true}
 		peer.Config.Interfaces["Ethernet1/48"] = device.Interface{Kind: device.KindEthernet, ChannelGroup: 99}
 	}
 	if err := provision.VerifyAccessPair(r, obs, leafA); err != nil {
 		t.Fatalf("valid physical peers: %v", err)
 	}
+	for _, links := range [][]device.VPCLink{nil, {{Port: "Po99"}}, {{Port: "Po100", Up: true}}, {{Port: "Po99", Up: true}, {Port: "Po99", Up: true}}} {
+		a.State.VPC.PeerLinks = links
+		if err := provision.VerifyAccessPair(r, obs, leafA); !errors.Is(err, provision.ErrNotFound) {
+			t.Fatalf("unproven physical peer-link %+v: %v", links, err)
+		}
+	}
+	a.State.VPC.PeerLinks = []device.VPCLink{{Port: "Po99", Up: true}}
 	delete(a.Config.Interfaces, "Ethernet1/48")
 	a.Config.Interfaces["Ethernet1/47"] = device.Interface{Kind: device.KindEthernet, ChannelGroup: 99}
 	if err := provision.VerifyAccessPair(r, obs, leafA); !errors.Is(err, provision.ErrConflict) {

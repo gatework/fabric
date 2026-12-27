@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"cmp"
 	"fmt"
 	"io"
 	"maps"
@@ -179,6 +178,9 @@ func newLocate(e env) *cobra.Command {
 			if res.Status == "ambiguous" {
 				return term.WithIssue(exit(ExitIncomplete, "定位结果有歧义，请指定 --region、--vrf、--vlan 或 --vni"), term.Issue{Code: "scope_ambiguous"})
 			}
+			if res.Status == "incomplete" {
+				return term.WithIssue(exit(ExitIncomplete, "定位证据不完整"), term.Issue{Code: "evidence_incomplete"})
+			}
 			if res.Status == "conflict" {
 				return exit(ExitFindings, "观测存在冲突")
 			}
@@ -243,16 +245,23 @@ func newCapacity(e env) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "capacity",
 		Short: "容量：区域资源池与单机规模（VLAN、端口、MAC 表、NVE 对端、聚合）",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if min(top, lim.VLANs, lim.MACs, lim.NVEPeers, lim.PortChannels) < 1 {
+				return fmt.Errorf("%w: 容量上限与 --top 必须为正数", ncli.ErrUsage)
+			}
+			return cobra.NoArgs(cmd, args)
+		},
 		RunE: ff.query(e, app.CapacityDimensions(), func(cmd *cobra.Command, _ []string, fleet *inventory.Fleet) error {
 			regions := assure.Capacity(fleet, region, lim)
 			if asJSON {
-				return ncli.WriteCommandResult(cmd, regions, fleet.Freshness)
+				return ncli.WriteCommandResult(cmd, capacity.Top(regions, top), fleet.Freshness)
 			}
 			printCapacity(e, regions, top)
 			return nil
 		}),
 	}
 	ff.bindRead(c, false)
+	ncli.SetResultSchema(c, "fabric.capacity.v2")
 	d := capacity.DefaultLimits()
 	c.Flags().StringVar(&region, "region", "", "只看一个区域")
 	c.Flags().IntVar(&lim.VLANs, "max-vlans", d.VLANs, "单机 VLAN 上限")
@@ -275,17 +284,10 @@ func pct(u capacity.Usage) string {
 	}
 }
 
-func peak(s capacity.Switch) float64 {
-	best := 0.0
-	for _, u := range s.All() {
-		best = max(best, u.Percent())
-	}
-	return best
-}
-
 func printCapacity(e env, regions []capacity.Region, top int) {
 	w := e.stdout
-	for _, r := range regions {
+	ranked := capacity.Top(regions, top)
+	for i, r := range regions {
 		var eth, up, reserved, idle, unknown int
 		for _, s := range r.Switches {
 			eth += s.Ports.Total
@@ -300,15 +302,15 @@ func printCapacity(e env, regions []capacity.Region, top int) {
 			pools.Add(u.Name, pct(u))
 		}
 		renderIndented(w, pools, "  ")
-		sw := slices.Clone(r.Switches)
-		slices.SortFunc(sw, func(a, b capacity.Switch) int { return cmp.Compare(peak(b), peak(a)) })
+		sw := ranked[i].Switches
 		t := term.NewTable("交换机", "VLAN", "以太网端口", "其中 up/预留", "MAC 表", "NVE 对端", "port-channel")
 		for _, s := range sw {
 			t.Add(s.Name, pct(s.VLANs), pct(s.Ports), fmt.Sprintf("%d/%d", s.PortsUp, s.PortsReserved), pct(s.MACs), pct(s.NVEPeers), pct(s.PortChannels))
 		}
 		_ = term.Printf(w, "  利用率最高的交换机：\n")
 		var b strings.Builder
-		omitted, _ := t.Render(&b, top)
+		_, _ = t.Render(&b, top)
+		omitted := ranked[i].SwitchesOmitted
 		for line := range strings.SplitSeq(strings.TrimRight(b.String(), "\n"), "\n") {
 			_ = term.Printf(w, "  %s\n", line)
 		}

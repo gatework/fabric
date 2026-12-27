@@ -31,14 +31,15 @@ func Encode(dir string, commands []string, outputs map[string]string, prompt str
 		}
 		n++
 		base := path.Join(dir, FileName(n, cmd))
+		raw := []byte(text)
 		meta, err := json.MarshalIndent(Sidecar{
-			Command: cmd, Success: true, Bytes: len(text), SHA256: string(evidence.DigestString(text)),
+			Command: cmd, Success: true, Bytes: len(text), SHA256: string(evidence.DigestOf(raw)),
 			PromptBefore: prompt, PromptAfter: prompt, RecordedAt: at.UTC(),
 		}, "", "  ")
 		if err != nil {
 			return nil, fmt.Errorf("snapshot: %w", err)
 		}
-		files[base+".txt"] = []byte(text)
+		files[base+".txt"] = raw
 		files[base+".json"] = meta
 	}
 	return files, nil

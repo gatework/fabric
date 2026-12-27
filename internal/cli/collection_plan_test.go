@@ -100,7 +100,7 @@ func TestScopedReuseDoesNotReplayOtherDimensions(t *testing.T) {
 	}
 	// A configuration-only refresh does not erase existing CDP metadata.
 	// A coordinated assessment still requires its own CDP witness.
-	refreshed := hits[addr]
+	refreshed := hits[addr].Capture
 	refreshed.Outputs[0].RecordedAt = now
 	if err := collectBatch(cmd, e, []device.Device{d}, t.TempDir(), 1, func(context.Context, device.Device) (inventory.Observation, error) {
 		return inventory.Observation{Capture: refreshed}, nil

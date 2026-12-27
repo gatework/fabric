@@ -52,7 +52,7 @@ func tasks() []task {
 		{path: "cache.status", effect: "read"},
 		{path: "status", effect: "read", flags: "region verbose fail-on snapshot subnet-bits", files: "intent baseline"},
 		{path: "locate", effect: "read", operands: "target", flags: "snapshot subnet-bits region vrf vlan vni", files: "intent"},
-		{path: "path", effect: "read", operands: "source destination", flags: "snapshot subnet-bits src-region dst-region src-vrf dst-vrf", files: "intent"},
+		{path: "path", effect: "read", operands: "source destination", flags: "snapshot subnet-bits src-region dst-region src-vrf dst-vrf src-vlan dst-vlan src-vni dst-vni", files: "intent"},
 		{path: "capacity", effect: "read", flags: "snapshot subnet-bits region max-vlans max-macs max-nve-peers max-port-channels top", files: "intent"},
 		{path: "topology", effect: "read", flags: "region detail matrix all switch verbose snapshot subnet-bits", files: "intent"},
 		{path: "switch.show", effect: "read", operands: "target", flags: "snapshot subnet-bits verbose", files: "intent baseline"},
@@ -69,8 +69,8 @@ func tasks() []task {
 		{path: "settings.import", action: "preview", effect: "read", flags: "replace", files: "file", required: "file", fixed: []string{"--dry-run"}},
 		{path: "snapshot.list", effect: "read"},
 		{path: "snapshot.show", effect: "read", operands: "target"},
-		{path: "change", action: "plan", effect: "plan", flags: "region switch snapshot subnet-bits prune save wave-size no-canary " + changeRecord, files: "intent baseline"},
-		{path: "change", action: "rollback_plan", effect: "verify+plan", flags: "switch rollback-from save " + changeRecord, required: "rollback-from switch", fixed: []string{"--plan"}, description: "回读原执行设备并生成 checkpoint 恢复计划，需要 verify 和 plan 授权。"},
+		{path: "change", action: "plan", effect: "plan+save", flags: "region switch snapshot subnet-bits prune save wave-size no-canary " + changeRecord, files: "intent baseline"},
+		{path: "change", action: "rollback_plan", effect: "verify+plan+save", flags: "switch rollback-from save " + changeRecord, required: "rollback-from switch", fixed: []string{"--plan"}, description: "回读原执行设备并生成 checkpoint 恢复计划，需要 verify、plan 和 save 授权。"},
 		{path: "change", action: "show", effect: "read", flags: "format"},
 		{path: "change", action: "apply", effect: "operator_cli"},
 		{path: "change", action: "verify", effect: "verify"},
@@ -109,18 +109,16 @@ func catalog(s scope) []op.Operation {
 	}
 	ops = append(ops, replay.Operations(ops, "fabric", s.environment, s.bound)...)
 	ops = append(ops, modelOperation(s), reprojectOperation(s))
+	ops = append(ops, atomicOperations(s)...)
 	for i := range ops {
 		ops[i] = ops[i].WithResultVersions(resultVersion(ops[i].ID))
 	}
-	if s.bound {
-		return managedAccess(ops)
-	}
-	return ops
+	return managedAccess(ops)
 }
 
 func resultVersion(id string) int {
 	switch id {
-	case "fabric.locate", "fabric.path":
+	case "fabric.locate", "fabric.path", "fabric.capacity":
 		return 2
 	default:
 		return 1
@@ -150,6 +148,9 @@ func configure(item *op.Operation, s scope, t task) {
 		fields[name] = map[string]any{"type": "string", "minLength": 1, "description": "当前环境 artifacts 中的相对引用"}
 	}
 	maps.Copy(fields, t.fields)
+	if t.path == "capacity" {
+		fields["top"] = map[string]any{"type": "integer", "minimum": 1, "default": 5, "description": "每区域按利用率降序返回的交换机数量"}
+	}
 	if t.path == "collect" {
 		var names []string
 		for _, id := range device.Dimensions() {

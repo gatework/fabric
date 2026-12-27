@@ -855,7 +855,12 @@ func TestReauthorizationStopsAfterCheckpoint(t *testing.T) {
 		Now: func() time.Time { return time.Unix(0, 0) },
 		Reauthorize: func(d ndevice.Device) error {
 			calls++
-			want := deploy.ItemDevice(first)
+			member, ok := b.Item(d.ID)
+			if !ok || (d.ID != first.Member.Name && d.ID != first.Member.VPCPeer) {
+				t.Errorf("unexpected reauthorization of %q", d.ID)
+				return review.ErrTampered
+			}
+			want := deploy.ItemDevice(member)
 			if d.ID != want.ID || d.Mgmt != want.Mgmt || d.Site != want.Site {
 				t.Errorf("wrong reviewed identity: %+v", d)
 			}

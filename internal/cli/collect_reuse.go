@@ -25,9 +25,9 @@ import (
 )
 
 // collectionReuse verifies the latest acquisition for the selected environment and identity.
-func collectionReuse(ctx context.Context, e env, targets []device.Device, now time.Time, maxAge time.Duration) (map[netip.Addr]capture.Capture, error) {
+func collectionReuse(ctx context.Context, e env, targets []device.Device, now time.Time, maxAge time.Duration) (map[netip.Addr]fleet.ReusableCapture, error) {
 	if maxAge <= 0 || len(targets) == 0 {
-		return map[netip.Addr]capture.Capture{}, nil
+		return map[netip.Addr]fleet.ReusableCapture{}, nil
 	}
 	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
 	name := e.environmentName
@@ -54,7 +54,7 @@ func collectionReuse(ctx context.Context, e env, targets []device.Device, now ti
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	result := map[netip.Addr]capture.Capture{}
+	result := map[netip.Addr]fleet.ReusableCapture{}
 	wanted := map[string]device.Device{}
 	for _, d := range targets {
 		wanted[cache.DeviceKey(d, d.Labels["view"])] = d
@@ -78,7 +78,7 @@ func collectionReuse(ctx context.Context, e env, targets []device.Device, now ti
 			return slices.Contains(plan.Optional, o.Command) && (!freshCommand(o, now, maxAge) || !nxos.UsableOutput(o))
 		})
 		if boundaries.Check(d, c) == nil && completeWithin(ctx, c, now, maxAge, plan.Dimensions...) {
-			result[d.Mgmt] = c
+			result[d.Mgmt] = fleet.ReusableCapture{Capture: c, LastAttempt: m.Receipt.LastAttempt}
 		}
 	}
 	return result, ctx.Err()

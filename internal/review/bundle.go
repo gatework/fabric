@@ -88,12 +88,16 @@ func safe(name string) string {
 // ReadBundle loads a plan directory. Every plan envelope is verified by netops
 // and the bundle identifier recomputed; any edit is rejected.
 func ReadBundle(ctx context.Context, dir string) (*Bundle, error) {
+	return readBundleManifest(ctx, dir, manifestName)
+}
+
+func readBundleManifest(ctx context.Context, dir, name string) (*Bundle, error) {
 	st, err := store.OpenExisting(dir)
 	if err != nil {
 		return nil, fmt.Errorf("workflow: %w", err)
 	}
 	var m manifest
-	if err := st.ReadJSON(ctx, manifestName, 0, &m); err != nil {
+	if err := st.ReadJSON(ctx, name, 0, &m); err != nil {
 		return nil, fmt.Errorf("workflow: manifest: %w", err)
 	}
 	b := m.Bundle

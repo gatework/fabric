@@ -42,14 +42,14 @@ func TestIntentWritersCompareOriginalUnderOneLock(t *testing.T) {
 		}
 		go func() {
 			<-start
-			var path string
+			var receipt review.ProvisionReceipt
 			var err error
 			if action == "assign" {
-				path, err = review.SaveAssignment(t.Context(), file, plans, original, &review.Provisioned{Intent: in, Bundle: b})
+				receipt, err = review.SaveAssignment(t.Context(), file, plans, original, &review.Provisioned{Intent: in, Bundle: b})
 			} else {
-				path, err = review.SaveProvision(t.Context(), file, plans, original, in, b)
+				receipt, err = review.SaveProvision(t.Context(), file, plans, original, in, b)
 			}
-			results <- result{b.ID, want, path, err}
+			results <- result{b.ID, want, receipt.Path, err}
 		}()
 	}
 	close(start)

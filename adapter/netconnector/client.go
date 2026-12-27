@@ -150,6 +150,36 @@ func (c *Client) Save(ctx context.Context, verified, procedure evidence.Digest) 
 	return receipt, err
 }
 
+// VerifyStartup checks the reviewed driver and both configurations in one
+// read-only session. An unsupported or incomplete response is not evidence.
+func (c *Client) VerifyStartup(ctx context.Context, observed, procedure evidence.Digest) error {
+	if c.dev.Platform != nxos.Platform {
+		return failure.New(failure.CodeUnsupported, "netconnector: startup configuration")
+	}
+	return c.with(ctx, func(ctx context.Context, s *connector.Session) error {
+		if err := s.CheckSave(ctx, procedure); err != nil {
+			return err
+		}
+		running, err := readExpected(ctx, s, observed)
+		if err != nil {
+			return err
+		}
+		out, err := collect(ctx, s, []string{nxos.StartupConfig})
+		if err != nil {
+			return err
+		}
+		var startup device.Switch
+		nxos.Observe(ctx, &startup, device.DimConfig, out[nxos.StartupConfig])
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("netconnector: read startup configuration: %w", err)
+		}
+		if !startup.Configured() || startup.Config.Hostname != running.Hostname || startup.Config.Fingerprint != running.Fingerprint {
+			return failure.New(failure.CodeUnconfirmed, "netconnector: startup configuration")
+		}
+		return nil
+	})
+}
+
 func readExpected(ctx context.Context, s *connector.Session, expected evidence.Digest) (*device.Config, error) {
 	cfg, err := readConfig(ctx, s)
 	if err != nil {

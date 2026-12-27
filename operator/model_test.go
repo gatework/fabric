@@ -2,7 +2,9 @@ package operator
 
 import (
 	"encoding/json"
+	"errors"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -26,11 +28,26 @@ nve1 50000 n/a Down CP L3 [PRIVATE_VALUE]
 `
 
 func TestModelTables(t *testing.T) {
+	fixture := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile("../vendors/nxos/testdata/" + name + ".txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
 	for _, tc := range []struct {
 		table     string
 		dim       evidence.Dimension
 		raw, want string
 	}{
+		{"config", "configuration", "hostname PRIVATE_VALUE\nvrf context PRIVATE_VALUE\ninterface Ethernet1/2\n  description PRIVATE_VALUE\n", `"interfaces":1`},
+		{"interfaces", "interfaces", strings.ReplaceAll(fixture("interfaces"), "XCVR not inserted", "PRIVATE_VALUE"), `"up":false`},
+		{"vpc", "vpc", strings.ReplaceAll(fixture("vpc_ready"), "primary", "PRIVATE_VALUE"), `"active_vlans":"100-101,999"`},
+		{"ospf", "ospf", strings.ReplaceAll(fixture("ospf"), "default", "PRIVATE_VALUE"), `"full":false`},
+		{"cdp", "cdp", strings.ReplaceAll(fixture("cdp"), "DC1-SPN01", "PRIVATE_VALUE"), `"remote_port":"Ethernet1/1"`},
+		{"mac_ips", "mac_ips", fixture("macip_new"), `"ip":"10.10.100.22"`},
+		{"l2routes", "l2routes", fixture("l2routes"), `"remote_vtep":"10.0.1.200"`},
 		{"nve_vnis", "nve_vnis", vniBody, `"vlan":100`},
 		{"nve_peers", "nve_peers", "Interface Peer-IP State\nnve1 192.0.2.20 Down\n", `"up":false`},
 		{"bgp", "bgp_evpn", "Neighbor V AS MsgRcvd MsgSent TblVer InQ OutQ Up/Down State/PfxRcd\n192.0.2.20 4 65101 2 3 1 0 0 43w0d 0\n", `"prefixes":0`},
@@ -76,7 +93,13 @@ func modelRequest(t *testing.T, table string, dim evidence.Dimension, body strin
 		{Command: cmd, Raw: body, RecordedAt: at},
 	}}
 	plan := ops.CommandSet{"config": {nxos.RunningConfig}, dim: {cmd}}
-	rc := ops.Receipt(d, plan, []evidence.Dimension{"config", dim}, c, cache.SourceCollected, nil)
+	dims := []evidence.Dimension{"config", dim}
+	if cmd == nxos.RunningConfig {
+		c.Outputs = c.Outputs[1:]
+		dims = dims[1:]
+		delete(plan, "config")
+	}
+	rc := ops.Receipt(d, plan, dims, c, cache.SourceCollected, nil)
 	rc.Stored = true
 	m, err := environment.AttestedMember(rc, c)
 	if err != nil {
@@ -87,7 +110,11 @@ func modelRequest(t *testing.T, table string, dim evidence.Dimension, body strin
 
 func assertPublicRows(t *testing.T, req replay.Request, page replay.Page[modelRow], want string) {
 	t.Helper()
-	if !slices.Equal(page.Evidence, []string{environment.ObservationID(req.Ref.ID, req.DeviceKey, 1)}) {
+	index := 1
+	if req.Table == "config" {
+		index = 0
+	}
+	if !slices.Equal(page.Evidence, []string{environment.ObservationID(req.Ref.ID, req.DeviceKey, index)}) {
 		t.Fatalf("wrong command evidence: %q", page.Evidence)
 	}
 	body, err := json.Marshal(page.Rows)
@@ -127,7 +154,22 @@ func TestModelPinnedRegistryCall(t *testing.T) {
 		return r
 	}
 	r := registry(OperationsForEnvironment(req.Ref.Environment, t.TempDir()))
-	replaytest.Access(t, r, req.Ref.Module, "read")
+	// Fabric can filter the batch catalog by authorized device. Raw
+	// member and model listings still require the environment grant.
+	for _, rule := range []struct{ name, effect, scope string }{
+		{"current", "read", "environment"}, {"collections", "read", "device_filter"},
+		{"members", "read", "environment"}, {"model", "read", "environment"},
+		{"refresh", "collect", "observation"},
+	} {
+		item, ok := r.Lookup("fabric." + rule.name)
+		permission, scope := item.ManagedAccess()
+		if !ok || permission != rule.effect || item.Effect != rule.effect || scope != rule.scope || len(item.Route) != 0 {
+			t.Fatalf("%s: %v %s/%s/%s", rule.name, ok, permission, scope, item.Effect)
+		}
+	}
+	if _, err := r.Call(t.Context(), "fabric.refresh", nil, nil); !errors.Is(err, op.ErrDenied) {
+		t.Fatalf("read granted refresh: %v", err)
+	}
 	replaytest.Isolation(t, r, req)
 	input := replaytest.Discover(t, r, req, "PRIVATE_VALUE")
 	input["offset"], input["limit"] = 1, 1
@@ -150,7 +192,7 @@ func TestModelPinnedRegistryCall(t *testing.T) {
 
 func TestReviewedCatalog(t *testing.T) {
 	t.Parallel()
-	replaytest.Catalog(t, Operations(), OperationsForEnvironment("lab", t.TempDir()), 53)
+	replaytest.Catalog(t, Operations(), OperationsForEnvironment("lab", t.TempDir()), 67)
 }
 
 func TestModelConditionalReceipt(t *testing.T) {

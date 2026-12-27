@@ -99,22 +99,25 @@ func Endpoints(f *inventory.Fleet) *endpoint.Index {
 		for _, sw := range groups[name] {
 			domains[sw] = observation.BridgeDomains(sw)
 		}
-		regions = append(regions, endpoint.Region{Name: name, Switches: groups[name], Domains: domains, Peers: declaredPeers(f, name)})
+		peers, expected := declaredPeers(f, name)
+		regions = append(regions, endpoint.Region{Name: name, Switches: groups[name], Domains: domains, Peers: peers, ExpectedDomains: expected})
 	}
 	return endpoint.Build(regions)
 }
 
-func declaredPeers(f *inventory.Fleet, name string) map[string]string {
+func declaredPeers(f *inventory.Fleet, name string) (map[string]string, map[string]int) {
 	peers := map[string]string{}
+	domains := map[string]int{}
 	if f.Intent != nil {
 		if ir, ok := f.Intent.Region(name); ok {
 			for _, p := range ir.VPCPairs {
 				a, b := p.Members[0].Switch, p.Members[1].Switch
 				peers[a], peers[b] = b, a
+				domains[a], domains[b] = p.Domain, p.Domain
 			}
 		}
 	}
-	return peers
+	return peers, domains
 }
 
 // Topology audits the cabling of every intent region.

@@ -113,10 +113,11 @@ type Report struct {
 	OverlayOnly []string `json:"overlay_only,omitempty"`
 
 	// Leaf impact.
-	Peer        string   `json:"peer,omitempty"`
-	PeerIssues  []string `json:"peer_issues,omitempty"`
-	SingleHomed []Port   `json:"single_homed,omitempty"`
-	DualHomed   []Port   `json:"dual_homed,omitempty"`
+	Takeover    []TakeoverProof `json:"takeover,omitempty"`
+	Peer        string          `json:"peer,omitempty"`
+	PeerIssues  []string        `json:"peer_issues,omitempty"`
+	SingleHomed []Port          `json:"single_homed,omitempty"`
+	DualHomed   []Port          `json:"dual_homed,omitempty"`
 	// External lists devices CDP sees on host ports, such as storage or
 	// firewalls, attached to this switch alone.
 	External []topology.Neighbor `json:"external,omitempty"`
@@ -152,7 +153,7 @@ type Exit struct {
 }
 
 // Endpoints counts the MAC addresses on single- and dual-homed ports.
-func (r Report) Endpoints() (single, dual int) {
+func (r *Report) Endpoints() (single, dual int) {
 	for _, p := range r.SingleHomed {
 		single += len(p.MACs)
 	}
@@ -251,8 +252,12 @@ func leaf(rep *Report, a topology.Audit, byName map[string]*device.Switch) {
 		peer = byName[rep.Peer]
 		rep.PeerIssues = peerIssues(a, peer, rep.Peer)
 	}
+	var standby device.Memberships
+	if peer != nil {
+		standby = peer.Memberships()
+	}
 	for _, p := range hostPorts(sw, a) {
-		classifyHostPort(rep, sw, peer, pair.Domain, p)
+		classifyHostPort(rep, sw, peer, pair.Domain, p, standby)
 	}
 	for _, n := range a.Neighbors {
 		if n.Switch == rep.Switch && n.Kind == topology.NeighborExternal {
@@ -286,7 +291,7 @@ func leaf(rep *Report, a topology.Audit, byName map[string]*device.Switch) {
 
 // classifyHostPort counts a failed vPC as single-homed. Missing evidence
 // leaves the port unclassified until both peers have been observed.
-func classifyHostPort(rep *Report, sw, peer *device.Switch, domain int, p Port) {
+func classifyHostPort(rep *Report, sw, peer *device.Switch, domain int, p Port, standby device.Memberships) {
 	switch {
 	case p.VPC == 0:
 		rep.SingleHomed = append(rep.SingleHomed, p)
@@ -294,11 +299,28 @@ func classifyHostPort(rep *Report, sw, peer *device.Switch, domain int, p Port) 
 		rep.Missing = append(rep.Missing, fmt.Sprintf("%s 的 vPC %d 对端状态", p.Name, p.VPC))
 	case !peer.Has(device.DimPortChannels) || !sw.Has(device.DimPortChannels) || !sw.Has(device.DimVPC):
 		rep.Missing = append(rep.Missing, fmt.Sprintf("%s 的双端 vPC 和聚合状态", p.Name))
-	case vpcUp(peer, domain, p.VPC) && vpcUp(sw, domain, p.VPC):
-		rep.DualHomed = append(rep.DualHomed, p)
+	case !sw.Configured() || !peer.Configured():
+		rep.Missing = append(rep.Missing, fmt.Sprintf("%s 的双端配置", p.Name))
 	default:
-		rep.Blockers = append(rep.Blockers, fmt.Sprintf("%s 的 vPC %d 域、成员一致性或聚合链路未通过复核", p.Name, p.VPC))
-		rep.SingleHomed = append(rep.SingleHomed, p)
+		active, known := canTakeOver(sw, peer, domain, p)
+		runtime, proven := rep.verifyStandby(sw, peer, p, standby)
+		if !runtime && proven {
+			rep.SingleHomed = append(rep.SingleHomed, p)
+			return
+		}
+		if !proven && (!known || active) {
+			return
+		}
+		if !known {
+			rep.Missing = append(rep.Missing, fmt.Sprintf("%s 的双端 vPC %d 活动 VLAN 或 peer-link 证据", p.Name, p.VPC))
+			return
+		}
+		if !active {
+			rep.Blockers = append(rep.Blockers, fmt.Sprintf("%s 的 vPC %d 域、活动 VLAN、成员一致性或聚合链路未通过复核", p.Name, p.VPC))
+			rep.SingleHomed = append(rep.SingleHomed, p)
+			return
+		}
+		rep.DualHomed = append(rep.DualHomed, p)
 	}
 }
 
@@ -329,30 +351,30 @@ func peerIssues(a topology.Audit, peer *device.Switch, name string) []string {
 	return out
 }
 
-func vpcUp(sw *device.Switch, domain, id int) bool {
-	if sw.Config == nil || sw.Config.VPC == nil || sw.Config.VPC.ID != domain || !sw.State.VPC.ReadyForAccess(domain) {
-		return false
-	}
-	matches := 0
-	for _, m := range sw.State.VPC.Members {
-		if m.ID != id {
+// canTakeOver verifies every forwarding VLAN of this port on both legs.
+// A confirmed failure takes precedence over missing data on another VLAN.
+func canTakeOver(sw, peer *device.Switch, domain int, p Port) (active, known bool) {
+	known = len(p.VLANs) != 0
+	for _, n := range p.VLANs {
+		if n < int(fabric.MinVLAN) || n > int(fabric.MaxVLAN) {
+			known = false
 			continue
 		}
-		if !m.Up || !m.Consistent {
-			return false
+		vlan := fabric.VLAN(n)
+		local, lok := sw.ActiveVPCPort(domain, p.VPC, vlan)
+		remote, rok := peer.ActiveVPCPort(domain, p.VPC, vlan)
+		if lok && local != p.Name || rok && remote == "" {
+			return false, true
 		}
-		name, _ := device.CanonicalInterface(m.Port)
-		if sw.Config.Interfaces[name].VPC != id {
-			return false
+		_, localSVI := sw.Config.Interfaces[vlan.SVI()]
+		_, peerSVI := peer.Config.Interfaces[vlan.SVI()]
+		if localSVI != peerSVI || sw.Config.VLANs[vlan].VNI != peer.Config.VLANs[vlan].VNI ||
+			sw.Config.Interfaces[vlan.SVI()].VRF != peer.Config.Interfaces[vlan.SVI()].VRF {
+			return false, true
 		}
-		for _, pc := range sw.State.PortChannels {
-			bundle, _ := device.CanonicalInterface(pc.Name)
-			if bundle == name && pc.Up && slices.ContainsFunc(pc.Members, func(mem device.PortChannelMember) bool { return mem.Bundled }) {
-				matches++
-			}
-		}
+		known = known && lok && rok
 	}
-	return matches == 1
+	return known, known
 }
 
 // hostPorts groups the locally learned MAC addresses by host-facing

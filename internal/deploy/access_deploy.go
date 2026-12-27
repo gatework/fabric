@@ -113,6 +113,10 @@ func verifyAccessPorts(ctx context.Context, sw Switch, cfg *device.Config, it *r
 // Both members are leased, but only this wave's member may be written.
 // Compare an earlier wave with its verified readback, not its original plan.
 func checkDeploymentPeer(ctx context.Context, req Request, it *review.Item) error {
+	// Acquiring the wave leases and starting the journal can outlive a grant.
+	if err := req.checkPermissions(it); err != nil {
+		return err
+	}
 	if peer := req.itemsByName[it.Member.VPCPeer]; peer != nil {
 		return checkPlannedPeer(ctx, req, peer, createsPeerLink(it) && createsPeerLink(peer))
 	}
@@ -172,8 +176,8 @@ var errPeerDrift = errors.New("workflow: vPC peer drift")
 
 func checkLiveDomain(sw *device.Switch, domain int) error {
 	v := sw.State.VPC
-	if !sw.Has(device.DimVPC) || !v.ReadyForAccess(domain) {
-		return fmt.Errorf("%w: domain %d lacks healthy peer, keepalive or consistency evidence", errPeerDrift, domain)
+	if !sw.Has(device.DimVPC) || !v.ReadyForAccess(domain) || !v.PeerLinkReady(sw.Config) {
+		return fmt.Errorf("%w: domain %d lacks healthy peer, peer-link, keepalive or consistency evidence", errPeerDrift, domain)
 	}
 	return nil
 }

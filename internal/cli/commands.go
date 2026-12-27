@@ -32,6 +32,7 @@ import (
 	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/fabric"
+	"github.com/gatework/fabric/internal/app"
 	"github.com/gatework/fabric/internal/assure"
 	"github.com/gatework/fabric/internal/baseline"
 	"github.com/gatework/fabric/internal/bootstrap"
@@ -257,11 +258,14 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 		return err
 	}
 	// Preserve target outcomes even when no device produced a command body.
-	persist, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 30*time.Second)
-	defer cancel()
+
 	collection := environment.NewCollection("fabric", started)
 	collection.Finished = time.Now().UTC()
 	writeManifest := func() error {
+		// Preserve the small receipt even after interruption. The expensive
+		// preparation, database write and exports still obey the caller.
+		persist, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 5*time.Second)
+		defer cancel()
 		_, saveErr := st.WriteJSON(persist, "collection.json", struct {
 			CollectionID string                    `json:"collection_id,omitempty"`
 			Plan         collectionPlan            `json:"plan"`
@@ -277,8 +281,10 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 	}
 	var deliveryErr error
 	if root := layout.DatabaseTarget(name); root != "" {
-		if saveErr := environment.PublishStream(persist, root, name, collection, fabricMembers(persist, collection.ID, st.Root(), results)); saveErr != nil {
-			return errors.Join(err, saveErr, progressErr)
+		ctx, finish := app.TraceIndex(app.WithRiskLogger(cmd.Context(), ncli.OperationLogger(cmd.Context())))
+		defer finish()
+		if saveErr := environment.PublishStream(ctx, root, name, collection, fabricMembers(ctx, collection.ID, st.Root(), results, workers)); saveErr != nil {
+			return errors.Join(err, saveErr, progressErr, reportCollection(cmd, e, st.Root(), results))
 		}
 		e.collectionID = collection.ID
 		for i := range results {
@@ -289,7 +295,7 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 			deliveryErr = manifestErr
 		}
 	}
-	return deliverCollection(persist, cmd, e, layout, name, st, output, started, results, err, deliveryErr, progressErr)
+	return deliverCollection(cmd.Context(), cmd, e, layout, name, st, output, started, results, err, deliveryErr, progressErr)
 }
 
 func deliverCollection(persist context.Context, cmd *cobra.Command, e env, layout nboot.Env, name string, st *store.Store, output string, started time.Time, results []inventory.CollectResult, err, deliveryErr, progressErr error) error {

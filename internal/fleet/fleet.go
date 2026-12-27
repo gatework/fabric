@@ -31,6 +31,12 @@ import (
 // Unassigned is the region of switches the intent does not declare.
 const Unassigned = "unassigned"
 
+// Publication identifies one immutable member and its selected observations.
+type Publication struct {
+	BatchID        string
+	ObservationIDs map[string]string
+}
+
 // Fleet is every observed switch with the intent that names them.
 type Fleet struct {
 	Generation evidence.Digest
@@ -42,6 +48,7 @@ type Fleet struct {
 	Intent            *fabric.Intent
 	Switches          []*device.Switch
 	Freshness         []cache.Freshness
+	Publications      map[netip.Addr]Publication
 	// selected is the roster for this acquisition. A nil roster covers the full intent.
 	selected map[netip.Addr]bool
 	unseen   map[string][]fabric.Role // unobserved peers outside the intent roster
@@ -236,6 +243,12 @@ func LiveFleet(ctx context.Context, in *fabric.Intent, bits int, rows []batch.Re
 	for _, row := range rows {
 		f.selected[row.Device.Mgmt] = true
 		o := row.Value
+		if o.BatchID != "" {
+			if f.Publications == nil {
+				f.Publications = make(map[netip.Addr]Publication, len(rows))
+			}
+			f.Publications[row.Device.Mgmt] = Publication{BatchID: o.BatchID, ObservationIDs: maps.Clone(o.ObservationIDs)}
+		}
 		meta := o.Freshness
 		meta.Device = row.Device
 		if row.Err != nil {
@@ -460,7 +473,7 @@ func (f *Fleet) OwnerFor(addresses []string) string {
 
 // WithIntent re-identifies a copy without mutating the original roster.
 func (f *Fleet) WithIntent(in *fabric.Intent) *Fleet {
-	out := &Fleet{Generation: f.Generation, Owners: maps.Clone(f.Owners), SourceEnvironment: f.SourceEnvironment, Intent: in, Switches: make([]*device.Switch, 0, len(f.Switches))}
+	out := &Fleet{Generation: f.Generation, Publications: maps.Clone(f.Publications), Owners: maps.Clone(f.Owners), SourceEnvironment: f.SourceEnvironment, Intent: in, Switches: make([]*device.Switch, 0, len(f.Switches))}
 	for _, sw := range f.Switches {
 		next := *sw
 		out.Switches = append(out.Switches, &next)

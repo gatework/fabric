@@ -17,6 +17,9 @@ const Platform = "cisco_nxos"
 // RunningConfig is the NX-OS command that supplies configuration evidence.
 const RunningConfig = "show running-config"
 
+// StartupConfig is read only for independent persistence checks.
+const StartupConfig = "show startup-config"
+
 // ErrUnknownDimension reports a dimension without an NX-OS command.
 var ErrUnknownDimension = errors.New("nxos: unknown dimension")
 

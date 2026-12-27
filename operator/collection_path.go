@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 
+	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/internal/assure"
+	"github.com/gatework/fabric/internal/endpoint"
 	inventory "github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/internal/reach"
 	"github.com/gatework/fabric/internal/topology"
@@ -33,13 +35,16 @@ type CollectionPath struct {
 // TraceCollectionRequest pins both endpoint queries and the device selection
 // to one archived Fabric collection.
 type TraceCollectionRequest struct {
-	DBPath       string
-	CollectionID string
-	Source       string
-	Destination  string
-	SrcVRF       string
-	DstVRF       string
-	Selector     device.Selector
+	DBPath               string
+	CollectionID         string
+	Source               string
+	Destination          string
+	SrcRegion, DstRegion string
+	SrcVLAN, DstVLAN     fabric.VLAN
+	SrcVNI, DstVNI       fabric.VNI
+	SrcVRF               string
+	DstVRF               string
+	Selector             device.Selector
 }
 
 // TraceCollection derives both endpoints and their forwarding evidence from the pinned captures.
@@ -47,6 +52,13 @@ func TraceCollection(ctx context.Context, req TraceCollectionRequest) (Collectio
 	result := CollectionPath{
 		Status: "partial", Trace: pathTrace(reach.Trace{}), CollectionID: req.CollectionID,
 		Members: []PathMember{}, Evidence: []string{}, Issues: []evidence.CollectionGap{},
+	}
+	src := endpoint.Scope{Region: req.SrcRegion, VRF: req.SrcVRF, VLAN: req.SrcVLAN, VNI: req.SrcVNI}
+	dst := endpoint.Scope{Region: req.DstRegion, VRF: req.DstVRF, VLAN: req.DstVLAN, VNI: req.DstVNI}
+	for _, sc := range []endpoint.Scope{src, dst} {
+		if sc.VLAN != 0 && !sc.VLAN.Valid() || sc.VNI != 0 && !sc.VNI.Valid() {
+			return result, fabric.ErrInvalid
+		}
 	}
 	members, err := environment.CollectionMembers(ctx, req.DBPath, "fabric", req.CollectionID, req.Selector)
 	if errors.Is(err, environment.ErrReplayUnavailable) {
@@ -58,18 +70,10 @@ func TraceCollection(ctx context.Context, req TraceCollectionRequest) (Collectio
 	}
 	rows := make([]batch.Result[inventory.Observation], 0, len(members))
 	for _, m := range members {
-		member := pathMember(req.CollectionID, m)
-		result.Members = append(result.Members, member)
-		result.Evidence = append(result.Evidence, member.Evidence...)
-		if member.FirstObservedAt.IsZero() {
-			result.Issues = append(result.Issues, evidence.CollectionGap{Code: "path_evidence_time_unavailable", DeviceKey: member.DeviceKey})
-		}
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		if inventory.DegradedReceipt(&m.Receipt) || m.Capture.Empty() {
-			result.Issues = append(result.Issues, evidence.CollectionGap{Code: "member_incomplete", DeviceKey: m.Receipt.DeviceKey()})
-		}
+		result.addMember(m)
 		rows = append(rows, batch.Result[inventory.Observation]{Device: m.Device, Value: inventory.Observation{Capture: m.Capture}})
 	}
 	fleet := inventory.LiveFleet(ctx, nil, 24, rows, false)
@@ -84,9 +88,9 @@ func TraceCollection(ctx context.Context, req TraceCollectionRequest) (Collectio
 		return result, ctx.Err()
 	}
 	engine := assure.PathFabric(fleet)
-	result.SourceCandidates = pathCandidates(engine.Candidates(req.Source, req.SrcVRF))
-	result.DestinationCandidates = pathCandidates(engine.Candidates(req.Destination, req.DstVRF))
-	trace, err := engine.TraceScoped(req.Source, req.Destination, req.SrcVRF, req.DstVRF)
+	result.SourceCandidates = pathCandidates(engine.CandidatesIn(req.Source, src))
+	result.DestinationCandidates = pathCandidates(engine.CandidatesIn(req.Destination, dst))
+	trace, err := engine.TraceIn(req.Source, req.Destination, src, dst)
 	result.Trace = pathTrace(trace)
 	if trace.From.Switch != trace.To.Switch && len(engine.Audits) == 0 && (trace.Mode == reach.ModeBridged || trace.Mode == reach.ModeRouted) {
 		// A replay cannot use the current intent as proof of historical uplinks.
@@ -107,6 +111,18 @@ func TraceCollection(ctx context.Context, req TraceCollectionRequest) (Collectio
 		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "forwarding_unconfirmed"})
 	}
 	return result, ctx.Err()
+}
+
+func (result *CollectionPath) addMember(m environment.Member) {
+	member := pathMember(result.CollectionID, m)
+	result.Members = append(result.Members, member)
+	result.Evidence = append(result.Evidence, member.Evidence...)
+	if member.FirstObservedAt.IsZero() {
+		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "path_evidence_time_unavailable", DeviceKey: member.DeviceKey})
+	}
+	if inventory.DegradedReceipt(&m.Receipt) || m.Capture.Empty() {
+		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "member_incomplete", DeviceKey: m.Receipt.DeviceKey()})
+	}
 }
 
 func pathMember(id string, m environment.Member) PathMember {

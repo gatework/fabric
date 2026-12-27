@@ -184,25 +184,33 @@ func EnvironmentReader(ctx context.Context, layout nbootstrap.Env, profile nboot
 	})
 	policy := cache.Policy{Mode: mode, DefaultTTL: profile.RuntimeTTL,
 		TTL: map[evidence.Dimension]time.Duration{device.DimConfig: profile.ConfigTTL}}
-	return func(ctx context.Context, d ndevice.Device) (inventory.Observation, error) {
+	return func(ctx context.Context, d ndevice.Device) (obs inventory.Observation, err error) {
 		q := &netconnector.Query{Dialer: open, ConfigurationsDir: profile.Storage().Configurations, ConfigTTL: profile.ConfigTTL}
-		obs, err := inventory.ReadObservation(ctx, d, dims, raw, q, policy)
+		defer closeQuery(ctx, q.Close, &obs, &err)
+		obs, err = inventory.ReadObservation(ctx, d, dims, raw, q, policy)
 		if len(extra) != 0 && mode == cache.ModeLive && q.CanContinue(ctx, err) {
 			raw, readErr := q.CollectRaw(ctx, extra)
 			obs.Capture.Outputs = append(obs.Capture.Outputs, raw.Outputs...)
 			err = errors.Join(err, readErr)
 		}
-		closeErr := q.Close(ctx)
-		if closeErr != nil {
-			for _, r := range []*cache.Receipt{obs.Freshness.Receipt, obs.Freshness.Attempt} {
-				if r != nil {
-					r.CloseFailure = failure.Primary(closeErr)
-					r.Failure = cmp.Or(r.Failure, r.CloseFailure)
-				}
+		return obs, err
+	}
+}
+
+// Close the borrowed session even if a decoder panics. Recovery, if needed,
+// belongs to the outer worker. Keep cleanup failures with the original read.
+func closeQuery(ctx context.Context, closeSession func(context.Context) error, obs *inventory.Observation, err *error) {
+	closeErr := closeSession(ctx)
+
+	if closeErr != nil {
+		for _, r := range []*cache.Receipt{obs.Freshness.Receipt, obs.Freshness.Attempt} {
+			if r != nil {
+				r.CloseFailure = failure.Primary(closeErr)
+				r.Failure = cmp.Or(r.Failure, r.CloseFailure)
 			}
 		}
-		return obs, errors.Join(err, closeErr)
 	}
+	*err = errors.Join(*err, closeErr)
 }
 
 // connector assembles the net-connector dialer: SSH with the host key

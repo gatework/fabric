@@ -164,7 +164,7 @@ func (o *Overlay) project(sw *device.Switch, ev map[evidence.Dimension]Evidence)
 // A single healthy member cannot establish dual homing if the domain is
 // inconsistent, or if the running configuration names a different bundle.
 func activeMembers(cfg *device.Config, status *device.VPCStatus) []VPCMember {
-	if cfg.VPC == nil || !status.ReadyForAccess(cfg.VPC.ID) {
+	if cfg.VPC == nil || !status.ReadyForAccess(cfg.VPC.ID) || !status.PeerLinkReady(cfg) {
 		return nil
 	}
 	var members []VPCMember
@@ -190,12 +190,16 @@ func (base bridgeDomain) merge(sc Scope, at time.Time) bridgeDomain {
 	return bridgeDomain{Scope: sc, vniAt: at, vrfAt: base.vrfAt}
 }
 
-func (o *Overlay) segments(sw *device.Switch, ev map[evidence.Dimension]Evidence) map[int]bridgeDomain {
+func (o *Overlay) configuredSegments(sw *device.Switch, ev map[evidence.Dimension]Evidence) map[int]bridgeDomain {
 	scopes := map[int]bridgeDomain{}
 	cfg := sw.Config
 	config := ev[device.DimConfig]
 	if sw.Configured() {
+		routed := cfg.RoutedVLANs()
 		for _, id := range slices.Sorted(maps.Keys(cfg.VLANs)) {
+			if routed[id] != "" {
+				continue
+			}
 			sc := Scope{VLAN: int(id), VNI: int(cfg.VLANs[id].VNI)}
 			if svi, ok := cfg.Interfaces["Vlan"+id.String()]; ok {
 				sc.VRF = svi.VRF
@@ -212,6 +216,11 @@ func (o *Overlay) segments(sw *device.Switch, ev map[evidence.Dimension]Evidence
 			}
 		}
 	}
+	return scopes
+}
+
+func (o *Overlay) segments(sw *device.Switch, ev map[evidence.Dimension]Evidence) map[int]bridgeDomain {
+	scopes := o.configuredSegments(sw, ev)
 	nve := ev[device.DimNVEVNIs]
 	for _, v := range sw.State.NVEVNIs {
 		sc := Scope{VNI: int(v.VNI)}
@@ -284,6 +293,9 @@ func (o *Overlay) bindings(st *device.State, ev map[evidence.Dimension]Evidence,
 		o.routes(b, r.NextHops)
 	}
 	for _, m := range st.MACs {
+		if !EndpointEntry(m) {
+			continue
+		}
 		b := binding(device.DimMACs, m.VLAN.String(), m.MAC)
 		b.Flags = m.Marker
 		switch {
@@ -321,4 +333,10 @@ func (o *Overlay) routes(b Binding, hops []string) {
 func physicalOrBundle(name string) bool {
 	_, kind := device.CanonicalInterface(name)
 	return kind == device.KindEthernet || kind == device.KindPortChannel
+}
+
+// EndpointEntry rejects gateway, routed and supervisor entries. Remote and
+// peer-learned rows are retained as evidence, never promoted to local access.
+func EndpointEntry(m device.MACEntry) bool {
+	return m.VLAN.Valid() && !strings.Contains(m.Marker, "G") && (m.RemoteVTEP != "" || m.PeerLearned || physicalOrBundle(m.Port))
 }

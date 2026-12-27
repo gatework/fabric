@@ -74,7 +74,7 @@ func TestCollectionReusesOnlyVerifiedDeviceEvidence(t *testing.T) {
 	seed.SetContext(t.Context())
 	seed.Flags().Bool("quiet", true, "")
 	if err := collectBatch(seed, e, []device.Device{d}, root, 1, func(context.Context, device.Device) (inventory.Observation, error) {
-		return inventory.Observation{Capture: c}, nil
+		return inventory.Observation{Capture: c, Freshness: cache.Freshness{Attempt: &cache.Receipt{Device: d, LastAttempt: at}}}, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -137,6 +137,9 @@ func TestCollectionReusesOnlyVerifiedDeviceEvidence(t *testing.T) {
 		stored, err := reader(t.Context(), d)
 		if err != nil || stored.Freshness.Receipt == nil || !stored.Freshness.Receipt.BatchStored || stored.Freshness.Receipt.Stored {
 			t.Fatalf("offline publication lost its storage receipt: %+v %v", stored.Freshness, err)
+		}
+		if stored.BatchID != ref.ID || stored.ObservationIDs[nxos.RunningConfig] == "" || !stored.Freshness.Receipt.LastAttempt.Equal(at) || !doc.Result.Receipts[0].LastAttempt.Equal(at) {
+			t.Fatalf("republication lost provenance: batch %q refs %v attempt %v / %v", stored.BatchID, stored.ObservationIDs, stored.Freshness.Receipt.LastAttempt, doc.Result.Receipts[0].LastAttempt)
 		}
 		var p observation.Projection
 		if err := json.Unmarshal(m.Projection, &p); err != nil {

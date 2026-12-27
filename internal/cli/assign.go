@@ -107,6 +107,14 @@ func (f *assignFlags) runAssign(cmd *cobra.Command, e env) error {
 		return err
 	}
 	ctx := cmd.Context()
+	var k review.SaveKey
+	if f.save {
+		var replayed bool
+		k, replayed, err = f.submission(cmd, e, sheet)
+		if replayed || err != nil {
+			return err
+		}
+	}
 	file, err := f.readIntent(cmd)
 	if err != nil {
 		return err
@@ -133,22 +141,17 @@ func (f *assignFlags) runAssign(cmd *cobra.Command, e env) error {
 		}
 		return exit(ExitIncomplete, "端口分配未完成：%v", err)
 	}
-	path := ""
+	receipt := review.ProvisionReceipt{Revision: file.revision}
 	if f.save {
-		path, err = review.SaveAssignment(ctx, file.path, f.planRoot(cmd), file.original, out)
-		if err != nil {
-			return intentSaveError(cmd, fmt.Errorf("保存分配：%w", err))
-		}
-	}
-	result := assignmentReport{Saved: f.save, Wiring: out.Result.Wiring, Extensions: out.Result.Extensions, Commands: map[string]string{}, PlanPath: path, Snapshot: string(snapshotDigest(f.snapshot)), Revision: file.revision}
-	for _, it := range out.Bundle.Items {
-		result.Commands[it.Member.Name] = it.Review
-	}
-	if path != "" {
-		if err := e.indexSavedPlan(cmd, out.Bundle.ID); err != nil {
+		receipt, err = review.SaveProvisionFor(ctx, k, file.path, f.planRoot(cmd), file.original, out.Intent, out.Bundle)
+		if err := e.finishProvision(cmd, receipt, err); err != nil {
 			return err
 		}
-		result.PlanID = out.Bundle.ID
+	}
+	receipt.Indexed = receipt.PlanID != ""
+	result := assignmentReport{ProvisionReceipt: receipt, Wiring: out.Result.Wiring, Extensions: out.Result.Extensions, Commands: map[string]string{}, PlanPath: receipt.Path, Snapshot: string(snapshotDigest(f.snapshot))}
+	for _, it := range out.Bundle.Items {
+		result.Commands[it.Member.Name] = it.Review
 	}
 	if jsonRequested(cmd) {
 		return writeJSON(cmd, result)
@@ -161,14 +164,12 @@ func (f *assignFlags) runAssign(cmd *cobra.Command, e env) error {
 }
 
 type assignmentReport struct {
+	review.ProvisionReceipt
 	Extensions []provision.Placement  `json:"extensions,omitempty"`
-	Saved      bool                   `json:"saved"`
 	Wiring     []provision.AccessLink `json:"wiring"`
 	Commands   map[string]string      `json:"commands"`
 	Snapshot   string                 `json:"snapshot"`
-	Revision   string                 `json:"revision"`
 	PlanPath   string                 `json:"plan_path,omitempty"`
-	PlanID     string                 `json:"plan_id,omitempty"`
 }
 
 func printAssignment(w io.Writer, result assignmentReport, b *review.Bundle, customRoot string) error {

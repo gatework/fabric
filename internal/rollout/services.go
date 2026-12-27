@@ -9,6 +9,7 @@ import (
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
+	"github.com/gatework/netops/v2/set"
 )
 
 // Service identifies a bridged VLAN or routed VRF within a single switch.
@@ -101,7 +102,7 @@ func (d Transition) Check(before, after Health) []string {
 		_, ok := slices.BinarySearch(d.Removed.Peers, peer)
 		return ok
 	})
-	out := Gate(before, after)
+	out := gate(before, after, d.Removed.VNIs)
 	for _, s := range d.Added.VNIs {
 		if !slices.Contains(after.VNIs, s) {
 			out = append(out, "vni "+s.String()+" not up")
@@ -125,6 +126,37 @@ func (d Transition) Check(before, after Health) []string {
 	for _, peer := range d.Removed.Peers {
 		if slices.Contains(after.BGPSessions, peer) || slices.Contains(after.InactivePeers, peer) {
 			out = append(out, "evpn session "+peer+" still present")
+		}
+	}
+	return out
+}
+
+// Compare compact interval sets. Adding a VLAN or reordering a list is
+// harmless. Only an explicitly retired local L2 service may disappear.
+func activeLosses(before, after Health, retired []Service) []string {
+	var removed set.Builder[uint16]
+	for _, svc := range retired {
+		if id, err := fabric.ParseVLAN(svc.Domain); svc.Layer == "L2" && err == nil {
+			removed.Add(uint16(id), uint16(id))
+		}
+	}
+	allowed := removed.Build()
+	var out []string
+	for _, key := range slices.Sorted(maps.Keys(before.VPCVLANs)) {
+		current, present := after.VPCVLANs[key]
+		if !present {
+			// Gate already reports a missing link or member.
+			if slices.Contains(after.VPCChecks, key) {
+				out = append(out, "vpc "+key+" active VLANs unknown")
+			}
+			continue
+		}
+		old, valid := device.ActiveVLANs(before.VPCVLANs[key])
+		now, ok := device.ActiveVLANs(current)
+		if !valid || !ok {
+			out = append(out, "vpc "+key+" active VLANs unknown")
+		} else if lost := old.Difference(now).Difference(allowed); !lost.IsEmpty() {
+			out = append(out, "vpc "+key+" active VLANs "+lost.Compact()+" lost")
 		}
 	}
 	return out

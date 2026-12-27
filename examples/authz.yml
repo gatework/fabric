@@ -7,7 +7,7 @@
 # unscoped).
 roles:
   - name: dc1-change
-    permissions: [deploy]
+    permissions: [deploy, view]
     scope: ["site=dc1"]
   - name: rollback
     permissions: [rollback]

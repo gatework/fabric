@@ -1,6 +1,7 @@
 package operator_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -46,7 +47,7 @@ func inspectionFixture(t *testing.T) (*op.Registry, string, string) {
 	r := f.Intent.Regions[0]
 	var ds []device.Device
 	for _, s := range r.Switches {
-		d := device.Device{ID: s.Name, Name: s.Name, Platform: nxos.Platform, Mgmt: s.Mgmt.Addr, Site: r.Name}
+		d := device.Device{ID: s.Name, Name: s.Name, Platform: nxos.Platform, Mgmt: s.Mgmt.Addr, Site: r.Name, Labels: map[string]string{"internal": "inventory-only-marker"}}
 		ds = append(ds, d)
 		rc := cache.Receipt{Device: d}
 		c := capture.Capture{Host: d.Mgmt, DeviceKey: rc.DeviceKey()}
@@ -95,7 +96,7 @@ func TestLinkedInspectionOfPinnedFabric(t *testing.T) {
 	}{
 		{"locate", 2, map[string]any{"target": "10.0.10.2", "vrf": "PROD", "region": region}},
 		{"path", 2, map[string]any{"source": "10.0.10.2", "destination": "10.0.10.6", "src-vrf": "PROD", "dst-vrf": "PROD", "src-region": region, "dst-region": region}},
-		{"capacity", 1, map[string]any{"region": region}},
+		{"capacity", 2, map[string]any{"region": region}},
 		{"status", 1, map[string]any{"region": region}},
 		{"check", 1, map[string]any{"region": region}},
 	} {
@@ -110,5 +111,26 @@ func TestLinkedInspectionOfPinnedFabric(t *testing.T) {
 		if err != nil || encErr != nil || json.Unmarshal(raw, &out) != nil || out.Version != tc.version || out.Status != "ok" || len(out.Result) == 0 || string(out.Result) == "null" {
 			t.Errorf("%s: %v %v %.420s", tc.name, err, encErr, raw)
 		}
+	}
+}
+
+func TestInspectionReferencesAndCapacityTop(t *testing.T) {
+	reg, id, region := inspectionFixture(t)
+	doc, err := reg.Call(t.Context(), "fabric.capacity", map[string]any{"snapshot": id, "intent": "intent.yml", "region": region, "top": 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := json.Marshal(doc["evidence"])
+	if err != nil || bytes.Contains(e, []byte("inventory-only-marker")) || bytes.Contains(e, []byte("command")) || !bytes.Contains(e, []byte(id)) {
+		t.Fatalf("unexpected evidence projection: %s (%v)", e, err)
+	}
+	raw, err := json.Marshal(doc["result"])
+	var regions []struct {
+		Switches []json.RawMessage
+		Total    int `json:"switches_total"`
+		Omitted  int `json:"switches_omitted"`
+	}
+	if err != nil || json.Unmarshal(raw, &regions) != nil || len(regions) != 1 || len(regions[0].Switches) != 1 || regions[0].Total != 8 || regions[0].Omitted != 7 {
+		t.Fatalf("top result: %s (%v)", raw, err)
 	}
 }

@@ -142,18 +142,19 @@ func Validate(waves []Wave) error {
 
 // Health is the operational summary a gate compares.
 type Health struct {
-	Links         []string  `json:"links,omitempty"`
-	Bundles       []string  `json:"bundles,omitempty"`
-	Bundled       []string  `json:"bundled,omitempty"`
-	NVEPeers      []string  `json:"nve_peers"`
-	VNIs          []Service `json:"vnis,omitempty"`
-	InactiveVNIs  []Service `json:"inactive_vnis,omitempty"`
-	InactivePeers []string  `json:"inactive_peers,omitempty"`
-	VPCChecks     []string  `json:"vpc_checks,omitempty"`
-	BGPSessions   []string  `json:"bgp_sessions"`
-	OSPF          []string  `json:"ospf"`
-	VPCPeerOK     bool      `json:"vpc_peer_ok"`
-	HasVPC        bool      `json:"has_vpc"`
+	Links         []string          `json:"links,omitempty"`
+	Bundles       []string          `json:"bundles,omitempty"`
+	Bundled       []string          `json:"bundled,omitempty"`
+	NVEPeers      []string          `json:"nve_peers"`
+	VNIs          []Service         `json:"vnis,omitempty"`
+	InactiveVNIs  []Service         `json:"inactive_vnis,omitempty"`
+	InactivePeers []string          `json:"inactive_peers,omitempty"`
+	VPCChecks     []string          `json:"vpc_checks,omitempty"`
+	VPCVLANs      map[string]string `json:"vpc_active_vlans,omitempty"`
+	BGPSessions   []string          `json:"bgp_sessions"`
+	OSPF          []string          `json:"ospf"`
+	VPCPeerOK     bool              `json:"vpc_peer_ok"`
+	HasVPC        bool              `json:"has_vpc"`
 }
 
 // HealthOf summarizes a switch's operational state.
@@ -204,7 +205,7 @@ func HealthOf(st device.State) Health {
 	}
 	if st.VPC != nil {
 		h.HasVPC, h.VPCPeerOK = true, st.VPC.PeerOK && st.VPC.KeepaliveOK
-		h.VPCChecks = healthyVPCChecks(st.VPC)
+		h.VPCChecks, h.VPCVLANs = healthyVPCChecks(st.VPC)
 	}
 	slices.SortFunc(h.VNIs, compareServices)
 	slices.SortFunc(h.InactiveVNIs, compareServices)
@@ -215,10 +216,30 @@ func HealthOf(st device.State) Health {
 	return h
 }
 
+// ActiveVLANsKnown reports whether each up vPC leg has a usable baseline.
+// Refuse an unmeasurable change before taking any checkpoint.
+func (h Health) ActiveVLANsKnown() bool {
+	for _, ids := range h.VPCVLANs {
+		if ids == "" {
+			return false
+		}
+	}
+	return true
+}
+
 // Track each previously healthy property separately. One pre-existing
 // inconsistency must not mask another failure during a rollout.
-func healthyVPCChecks(v *device.VPCStatus) []string {
+func healthyVPCChecks(v *device.VPCStatus) ([]string, map[string]string) {
 	var checks []string
+	active := map[string]string{}
+	record := func(key, raw string) {
+		checks = append(checks, key)
+		if ids, ok := device.ActiveVLANs(raw); ok {
+			active[key] = ids.Compact()
+		} else {
+			active[key] = ""
+		}
+	}
 	if v.ConsistencyOK {
 		checks = append(checks, "configuration consistency")
 	}
@@ -230,19 +251,19 @@ func healthyVPCChecks(v *device.VPCStatus) []string {
 	}
 	for _, link := range v.PeerLinks {
 		if link.Up {
-			checks = append(checks, "peer-link "+link.Port)
+			record("peer-link "+link.Port, link.VLANs)
 		}
 	}
 	for _, member := range v.Members {
 		if member.Up {
-			checks = append(checks, fmt.Sprintf("member %d/%s", member.ID, member.Port))
+			record(fmt.Sprintf("member %d/%s", member.ID, member.Port), member.VLANs)
 		}
 		if member.Consistent {
 			checks = append(checks, fmt.Sprintf("consistency %d/%s", member.ID, member.Port))
 		}
 	}
 	slices.Sort(checks)
-	return checks
+	return checks, active
 }
 
 func serviceNames(services []Service) []string {
@@ -256,6 +277,10 @@ func serviceNames(services []Service) []string {
 // Gate returns what the switch lost between before and after. An empty
 // result means the rollout may continue.
 func Gate(before, after Health) []string {
+	return gate(before, after, nil)
+}
+
+func gate(before, after Health, retired []Service) []string {
 	var out []string
 	for _, l := range []struct {
 		what string
@@ -285,5 +310,5 @@ func Gate(before, after Health) []string {
 	if before.HasVPC && before.VPCPeerOK && !after.VPCPeerOK {
 		out = append(out, "vpc peer lost")
 	}
-	return out
+	return append(out, activeLosses(before, after, retired)...)
 }

@@ -326,3 +326,14 @@ func (s InterfaceStatus) Disconnected() bool {
 		return false
 	}
 }
+
+// Duplicate reports EVPN duplicate detection or permanently frozen learning.
+func (r L2Route) Duplicate() bool {
+	return strings.Contains(r.Flags, "Dup") || strings.Contains(r.Flags, "PF")
+}
+
+// RequiresPrefixes excludes down sessions and route reflectors from the
+// leaf receiving-prefix check.
+func (n BGPNeighbor) RequiresPrefixes(role fabric.Role) bool {
+	return n.Established && role != fabric.RoleSpine
+}
