@@ -13,7 +13,7 @@ import (
 )
 
 func accessSwitch(ports int) *device.Switch {
-	s := &device.Switch{Identity: device.Identity{Name: "oob", Mgmt: netip.MustParseAddr("192.0.2.8"), Role: fabric.RoleOOB}, Config: device.NewConfig()}
+	s := &device.Switch{Name: "oob", Mgmt: netip.MustParseAddr("192.0.2.8"), Role: fabric.RoleOOB, Config: device.NewConfig()}
 	s.Config.Hostname = s.Name
 	s.Config.VLANs[100] = device.VLAN{}
 	for _, dim := range []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs, device.DimPortChannels} {

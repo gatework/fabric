@@ -39,7 +39,7 @@ func pair(keepalive bool) (*fabric.Region, topology.Audit, []*device.Switch) {
 			sw.Coverage = sw.Coverage.With(d, evidence.StatusComplete)
 		}
 	}
-	l1 := &device.Switch{Identity: device.Identity{Name: "L1", Role: fabric.RoleLeaf}}
+	l1 := &device.Switch{Name: "L1", Role: fabric.RoleLeaf}
 	l1.Config = &device.Config{Interfaces: map[string]device.Interface{
 		"port-channel10": {Name: "port-channel10", Kind: device.KindPortChannel, VPC: 10, Description: "DB-01"},
 		"Ethernet1/5":    {Name: "Ethernet1/5", Kind: device.KindEthernet, Description: "LAB"},
@@ -54,7 +54,7 @@ func pair(keepalive bool) (*fabric.Region, topology.Audit, []*device.Switch) {
 	}
 	l1.State.MACIPs = []device.MACIPRoute{{Topology: "200", MAC: "5254.0000.0003", IP: "10.2.0.3", NextHops: []string{"Local"}}, {Topology: "300", MAC: "5254.0000.0003", IP: "10.3.0.3", NextHops: []string{"Local"}}}
 	full(l1, device.DimConfig, device.DimMACs, device.DimPortChannels)
-	l2 := &device.Switch{Identity: device.Identity{Name: "L2", Role: fabric.RoleLeaf}}
+	l2 := &device.Switch{Name: "L2", Role: fabric.RoleLeaf}
 	l2.State.VPC = &device.VPCStatus{PeerOK: true, KeepaliveOK: keepalive, KeepaliveStatus: "peer is not reachable", ConsistencyOK: true,
 		PerVLANConsistent: true, Type2Consistent: true, Members: []device.VPCMember{{ID: 10, Up: true}}}
 	full(l2, device.DimConfig, device.DimVPC)
@@ -136,7 +136,7 @@ func borders(kind string) (*fabric.Region, topology.Audit, []*device.Switch) {
 	}}
 	route := map[string]device.VRF{"VXLAN": {VNI: 20000, Routes: []device.StaticRoute{{Prefix: netip.MustParsePrefix("0.0.0.0/0"), NextHop: "192.0.2.1", NextHopVRF: "default"}}}}
 	mk := func(name string, neighbors []device.OSPFNeighbor, ifs map[string]device.Interface, ports []device.InterfaceStatus) *device.Switch {
-		sw := &device.Switch{Identity: device.Identity{Name: name, Role: fabric.RoleBorder}}
+		sw := &device.Switch{Name: name, Role: fabric.RoleBorder}
 		sw.Config = &device.Config{VRFs: route, Interfaces: ifs}
 		sw.State.OSPF, sw.State.Interfaces = neighbors, ports
 		for _, d := range []evidence.Dimension{device.DimConfig, device.DimOSPF, device.DimInterfaces, device.DimMACs} {

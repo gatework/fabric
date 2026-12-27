@@ -16,7 +16,7 @@ import (
 
 func observedLeaf() *device.Switch {
 	sw := &device.Switch{
-		Identity: device.Identity{Region: "west", Role: fabric.RoleLeaf, Name: "leaf", Mgmt: netip.MustParseAddr("192.0.2.8")},
+		Region: "west", Role: fabric.RoleLeaf, Name: "leaf", Mgmt: netip.MustParseAddr("192.0.2.8"),
 		Config: &device.Config{Hostname: "leaf", NVE: &device.NVE{}, VLANs: map[fabric.VLAN]device.VLAN{100: {VNI: 10100}},
 			Interfaces: map[string]device.Interface{"Vlan100": {VRF: "red"}, "port-channel3": {Kind: device.KindPortChannel}}},
 		State: device.State{

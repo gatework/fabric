@@ -31,7 +31,7 @@ func Derive(groups []Group) *Profile {
 }
 
 func deriveRegion(switches []*device.Switch) RegionProfile {
-	r := RegionProfile{Expectation: Expectation{Settings: map[device.Setting]string{}}, Roles: map[string]Expectation{}}
+	r := RegionProfile{Settings: map[device.Setting]string{}, Roles: map[string]Expectation{}}
 	var cfgs []*device.Config
 	byRole := map[string][]*device.Config{}
 	for _, sw := range switches {

@@ -102,7 +102,7 @@ func TestDeriveMajority(t *testing.T) {
 		if vpc {
 			c.VPC = &device.VPCDomain{ID: 1, PeerGateway: true}
 		}
-		sw := &device.Switch{Identity: device.Identity{Role: fabric.RoleLeaf}, Config: c}
+		sw := &device.Switch{Role: fabric.RoleLeaf, Config: c}
 		sw.Coverage = evidence.Coverage{}.With(device.DimConfig, evidence.StatusComplete)
 		return sw
 	}

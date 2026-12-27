@@ -16,7 +16,7 @@ import (
 )
 
 func templateSwitch(name, source, dest string) *device.Switch {
-	sw := &device.Switch{Identity: device.Identity{Name: name}, Config: device.NewConfig()}
+	sw := &device.Switch{Name: name, Config: device.NewConfig()}
 	sw.Coverage = sw.Coverage.With(device.DimConfig, evidence.StatusComplete)
 	sw.Config.VPC = &device.VPCDomain{ID: 1, KeepaliveSource: source, KeepaliveDest: dest}
 	for n := 1; n <= 6; n++ {

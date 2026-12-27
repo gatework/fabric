@@ -22,7 +22,7 @@ func leaf(t *testing.T, text string, last byte) *device.Switch {
 	t.Helper()
 	addr := netip.AddrFrom4([4]byte{198, 51, 100, 10 + last})
 	text = strings.Replace(text, "198.51.100.11/24", addr.String()+"/24", 1)
-	sw := &device.Switch{Identity: device.Identity{Mgmt: addr, Role: fabric.RoleLeaf}}
+	sw := &device.Switch{Mgmt: addr, Role: fabric.RoleLeaf}
 	if err := observation.Record(t.Context(), sw, device.DimConfig, text); err != nil || !sw.Configured() {
 		t.Fatalf("fixture: %v / %v", err, sw.Issues)
 	}

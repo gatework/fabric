@@ -23,7 +23,7 @@ const (
 
 func cabledSwitch(name string, ports ...int) *device.Switch {
 	address := map[string]string{leafA: "198.51.100.11", leafB: "198.51.100.12", "BMC-SW": "203.0.113.8"}
-	s := &device.Switch{Identity: device.Identity{Name: name, Mgmt: netip.MustParseAddr(address[name])}, Config: device.NewConfig()}
+	s := &device.Switch{Name: name, Mgmt: netip.MustParseAddr(address[name]), Config: device.NewConfig()}
 	s.Config.Hostname = name
 	s.State.VPC = &device.VPCStatus{DomainID: 10, PeerOK: true, KeepaliveOK: true, ConsistencyOK: true, PerVLANConsistent: true, Type2Consistent: true}
 	for _, dim := range []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs, device.DimPortChannels, device.DimVPC} {

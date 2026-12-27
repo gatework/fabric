@@ -29,7 +29,7 @@ func ProjectTables(ctx context.Context, c capture.Capture) (wire.Projection, dev
 	if !c.Host.IsValid() {
 		return wire.Projection{}, device.State{}, errors.New("fabric: missing projection identity")
 	}
-	sw := &device.Switch{Identity: device.Identity{Mgmt: c.Host}}
+	sw := &device.Switch{Mgmt: c.Host}
 	facts, err := projectOverlay(ctx, c, sw)
 	if err != nil {
 		return wire.Projection{}, device.State{}, err

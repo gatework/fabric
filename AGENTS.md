@@ -1,6 +1,6 @@
 # fabric development notes
 
-Follow [the gatework Go engineering standard](https://github.com/gatework/go-standards/blob/main/STANDARD.md) (go-standards/STANDARD.md); this file adds only what is specific to fabric. Run `make check` before every commit.
+Follow [the gatework Go engineering standard](https://github.com/gatework/go-standards/blob/v1.3.0/STANDARD.md) (go-standards/STANDARD.md); this file adds only what is specific to fabric. Run `make check` before every commit.
 
 Before any Go coding, review, debugging or setup task, load the `samber/cc-skills-golang@golang-how-to` skill first.
 

@@ -104,7 +104,7 @@ func IsOverlayCommand(command string) bool {
 // ProjectOverlay reads the last receipt for each dimension. Failures and
 // partial answers remain visible in Evidence. Cancellation discards the result.
 func ProjectOverlay(ctx context.Context, c capture.Capture) (Overlay, error) {
-	return projectOverlay(ctx, c, &device.Switch{Identity: device.Identity{Mgmt: c.Host}})
+	return projectOverlay(ctx, c, &device.Switch{Mgmt: c.Host})
 }
 
 func projectOverlay(ctx context.Context, c capture.Capture, sw *device.Switch) (Overlay, error) {
@@ -185,7 +185,7 @@ type bridgeDomain struct {
 // Preserve both claimed segments without inventing a domain for a conflicting binding.
 func (base bridgeDomain) merge(sc Scope, at time.Time) bridgeDomain {
 	if base.conflict || base.VNI != 0 && base.VNI != sc.VNI {
-		return bridgeDomain{Scope: Scope{VLAN: sc.VLAN}, conflict: true}
+		return bridgeDomain{VLAN: sc.VLAN, conflict: true}
 	}
 	return bridgeDomain{Scope: sc, vniAt: at, vrfAt: base.vrfAt}
 }
@@ -208,7 +208,7 @@ func (o *Overlay) segments(sw *device.Switch, ev map[evidence.Dimension]Evidence
 		}
 		for _, vrf := range slices.Sorted(maps.Keys(cfg.VRFs)) {
 			if vni := int(cfg.VRFs[vrf].VNI); vni > 0 {
-				o.Segments = append(o.Segments, Segment{Evidence: config, Scope: Scope{VRF: vrf, VNI: vni}, Layer: "L3"})
+				o.Segments = append(o.Segments, Segment{Evidence: config, VRF: vrf, VNI: vni, Layer: "L3"})
 			}
 		}
 	}
@@ -253,7 +253,7 @@ func isolateConflicts(scopes map[int]bridgeDomain, segments []Segment) {
 		} else if old != seg.VLAN {
 			for _, vlan := range []int{old, seg.VLAN} {
 				if vlan > 0 {
-					scopes[vlan] = bridgeDomain{Scope: Scope{VLAN: vlan}, conflict: true}
+					scopes[vlan] = bridgeDomain{VLAN: vlan, conflict: true}
 				}
 			}
 		}

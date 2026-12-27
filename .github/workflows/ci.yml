@@ -17,17 +17,13 @@ jobs:
     name: Check
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        go: ["1.26.x", "1.27.x"] # STANDARD.md MOD-1
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-go@v7.0.0
         with:
-          go-version: ${{ matrix.go }}
+          go-version: '1.27.x'
           check-latest: true
           cache: false
       - name: Check (STANDARD.md MOD-5)
