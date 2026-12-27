@@ -9,13 +9,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/collection"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/collection"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
 
 	"github.com/gatework/fabric/adapter/netconnector"
 	"github.com/gatework/fabric/vendors/nxos"
@@ -25,7 +26,7 @@ type switchPort struct {
 	opens int
 }
 
-func (*switchPort) CanConnect(context.Context, device.Device) bool { return true }
+func (*switchPort) CheckCredentials(context.Context, device.Device) error { return nil }
 
 func (p *switchPort) Open(ctx context.Context, d device.Device, run func(context.Context, ops.Session) error) (error, error) {
 	p.opens++
@@ -44,7 +45,7 @@ func (s *switchSession) ConfigCapture(context.Context) (string, capture.Capture,
 	return out.Raw, capture.Capture{Host: s.host, Outputs: []capture.Output{out}}, nil
 }
 
-func (s *switchSession) Collect(_ context.Context, commands []string) (capture.Capture, error) {
+func (s *switchSession) Collect(_ context.Context, commands []string, _ *budget.Budget) (capture.Capture, error) {
 	if !s.read {
 		return capture.Capture{}, failure.New(failure.CodeProtocol, "probes before configuration")
 	}

@@ -11,14 +11,14 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	nd "github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
-	shared "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	nd "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
+	shared "github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/adapter/snapshot"
@@ -33,6 +33,9 @@ const Unassigned = "unassigned"
 
 // Fleet is every observed switch with the intent that names them.
 type Fleet struct {
+	Generation evidence.Digest
+	// Owners is indexed by the management address of each bound inventory member.
+	Owners            map[string]string
 	SourceEnvironment string            // name of the inventory that supplied a current comparison
 	runningConfigs    map[string]string // captured only for an explicit configuration comparison
 	ReadFailed        bool              // a selected fixed-snapshot member could not be read
@@ -123,6 +126,9 @@ func LoadWithConfigs(ctx context.Context, dir string, in *fabric.Intent, opt Loa
 		return nil, err
 	}
 	f := &Fleet{Intent: in, Switches: make([]*device.Switch, 0, len(observations))}
+	if opt.Set != nil {
+		f.SourceEnvironment = opt.Set.Manifest.Environment
+	}
 	receipts := make(map[netip.Addr]cache.Freshness, len(observations))
 	for _, o := range observations {
 		f.Switches = append(f.Switches, o.sw)
@@ -196,7 +202,7 @@ func assembleCapture(ctx context.Context, id device.Identity, c capture.Capture)
 	outs := nxos.Outputs(ctx, c)
 	sw := nxos.Assemble(ctx, id, outs)
 	for _, p := range nxos.Probes() {
-		if o, ok := c.Output(p.Command); ok && !o.OK() && !nxos.Absent(sw.Config, p.Dimension) {
+		if o, ok := c.Output(p.Command); ok && !nxos.UsableOutput(o) && !nxos.Absent(sw.Config, p.Dimension) {
 			sw.Coverage = sw.Coverage.With(p.Dimension, evidence.StatusFailed)
 		}
 	}
@@ -212,8 +218,12 @@ func storedFreshness(c capture.Capture) cache.Freshness {
 	})
 	table, dims := probeTable(probes)
 	r := ops.Receipt(nd.Device{Mgmt: c.Host}, table, dims, c, cache.SourceStored, nil)
-	r.Stored = !c.Empty()
-	return cache.Freshness{Receipt: &r, Oldest: oldestAnswer(c)}
+	// The fixed export says nothing about the current cache or the publication
+	// of a batch. Preserve an identity conflict even when all reads succeeded.
+	if r.Identity == cache.IdentityMismatch {
+		r.Failure = failure.CodeDrifted
+	}
+	return cache.Freshness{Receipt: &r, Failure: r.Failure, Oldest: oldestAnswer(c)}
 }
 
 // LiveFleet assembles the evidence selected by the environment query for each device.
@@ -279,6 +289,10 @@ func snapshotIdentities(in *fabric.Intent, set *shared.Set) map[netip.Addr]snaps
 				d.Model, d.Vendor = cmp.Or(sw.Model, d.Model), cmp.Or(d.Vendor, "cisco")
 				if len(sw.Labels) > 0 {
 					labels := maps.Clone(sw.Labels)
+					// Only the original inventory may supply a historical view.
+					if set != nil {
+						delete(labels, "view")
+					}
 					maps.Copy(labels, d.Labels)
 					d.Labels = labels
 				}
@@ -299,6 +313,24 @@ func (id snapshotIdentity) observed(sw *device.Switch) snapshotIdentity {
 		d.Version = sw.Config.Version
 	}
 	return id
+}
+
+// ExpectDeclared keeps inventory omissions distinct from explicit selector exclusions.
+// No missing device is added to the list of actual collection targets.
+func (f *Fleet) ExpectDeclared(available []nd.Device, sel nd.Selector, region, name string) {
+	if f.Intent == nil || f.selected == nil {
+		return
+	}
+	declared := snapshotIdentities(f.Intent, nil)
+	for _, d := range available {
+		delete(declared, d.Mgmt)
+	}
+	for addr, id := range declared {
+		d := id.device
+		if (region == "" || region == d.Site) && (name == "" || name == d.Name) && sel.MatchNames(d, id.aliases...) {
+			f.selected[addr] = true
+		}
+	}
 }
 
 // ScopeInspection restricts a live regional inspection before opening device sessions.
@@ -411,9 +443,23 @@ func (f *Fleet) UnseenRoles(region string) []fabric.Role { return slices.Clone(f
 // ObservedDevice projects the observed identity for authorizations and leases.
 func ObservedDevice(sw *device.Switch) nd.Device { return (snapshotIdentity{}).observed(sw).device }
 
+// OwnerFor returns one common execution owner, or the empty string for
+// unresolved or mixed ownership. The unchanged vPC peer is in scope too.
+func (f *Fleet) OwnerFor(addresses []string) string {
+	var owner string
+	for _, addr := range addresses {
+		next := f.Owners[addr]
+		if (next != "cli" && next != "motor") || owner != "" && next != owner {
+			return ""
+		}
+		owner = next
+	}
+	return owner
+}
+
 // WithIntent re-identifies a copy without mutating the original roster.
 func (f *Fleet) WithIntent(in *fabric.Intent) *Fleet {
-	out := &Fleet{Intent: in, Switches: make([]*device.Switch, 0, len(f.Switches))}
+	out := &Fleet{Generation: f.Generation, Owners: maps.Clone(f.Owners), SourceEnvironment: f.SourceEnvironment, Intent: in, Switches: make([]*device.Switch, 0, len(f.Switches))}
 	for _, sw := range f.Switches {
 		next := *sw
 		out.Switches = append(out.Switches, &next)

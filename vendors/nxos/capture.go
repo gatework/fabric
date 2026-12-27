@@ -5,7 +5,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // promptLine matches an NX-OS prompt such as "leaf1#" or "leaf1(config)#".
@@ -52,11 +53,18 @@ func Clean(raw, command, prompt string) string {
 	}
 }
 
-// Outputs returns each command’s last answer only if that attempt succeeded.
+// UsableOutput keeps failed or identity-conflicted observations available for
+// audit without using their bodies to infer facts about this switch.
+func UsableOutput(o capture.Output) bool {
+	return o.OK() && o.Identity != evidence.IdentityMismatch
+}
+
+// Outputs returns each command’s last answer only if that attempt succeeded
+// and the device did not contradict its expected identity.
 func Outputs(ctx context.Context, c capture.Capture) map[string]string {
 	out := make(map[string]string, len(c.Outputs))
 	for _, o := range c.Outputs {
-		if o.OK() {
+		if UsableOutput(o) {
 			out[o.Command] = Text(ctx, o)
 		} else {
 			delete(out, o.Command)

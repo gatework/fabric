@@ -2,7 +2,7 @@ package rollout
 
 import (
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // HealthDimensions selects the operational tables compared by Gate. The

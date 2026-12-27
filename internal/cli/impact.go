@@ -7,11 +7,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/term"
+	ncli "github.com/gatework/netops/v2/cli"
 
-	"github.com/gatework/fabric/device"
+	"github.com/gatework/netops/v2/term"
+
+	"github.com/gatework/fabric/internal/app"
 	"github.com/gatework/fabric/internal/assure"
 	inventory "github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/internal/maintenance"
@@ -29,8 +29,7 @@ func newImpact(e env) *cobra.Command {
 		Example:           "  fabric impact SHA2-SPN01\n  fabric impact SHA2-LEF15 -v",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: switchArg(e),
-		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimCDP, device.DimInterfaces, device.DimOSPF,
-			device.DimBGP, device.DimPortChannels, device.DimVPC, device.DimMACs, device.DimMACIPs}, func(cmd *cobra.Command, args []string, fleet *inventory.Fleet) error {
+		RunE: ff.query(e, app.MaintenanceDimensions(), func(cmd *cobra.Command, args []string, fleet *inventory.Fleet) error {
 			rep, err := assure.Maintenance(fleet, args[0])
 			if err != nil {
 				return exit(ExitError, "%v（可用 Tab 补全交换机名）", err)

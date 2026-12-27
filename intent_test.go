@@ -113,7 +113,7 @@ func TestValidateReportsEveryProblem(t *testing.T) {
 
 func TestDecodeIntentRejectsUnknownFields(t *testing.T) {
 	t.Parallel()
-	if _, err := fabric.DecodeIntent([]byte("schema: 1\nregion: []\n")); err == nil {
+	if _, err := fabric.DecodeIntent([]byte("schema: 2\nregion: []\n")); err == nil {
 		t.Fatal("unknown field accepted")
 	}
 }
@@ -156,7 +156,7 @@ func FuzzDecodeIntent(f *testing.F) {
 
 func TestOOBIntentRoundTrip(t *testing.T) {
 	t.Parallel()
-	const document = `schema: 1
+	const document = `schema: 2
 regions:
   - name: management
     switches:

@@ -11,10 +11,12 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store/snapshot"
+	inventory "github.com/gatework/fabric/internal/fleet"
+
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 func TestCollectPreviewIntersectsConfiguredIntent(t *testing.T) {
@@ -125,12 +127,12 @@ func TestCollectQuietRetainsSnapshotPath(t *testing.T) {
 	cmd.SetOut(&out)
 	cmd.Flags().Bool("json", true, "")
 	cmd.Flags().Bool("quiet", true, "")
-	targets, err := collectTargets("", []string{"192.0.2.11"})
+	targets, err := collectTargets(t.Context(), "", []string{"192.0.2.11"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = collectBatch(cmd, e, targets, t.TempDir(), 1, func(_ context.Context, d device.Device) (capture.Capture, error) {
-		return capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "show version", Raw: "version", RecordedAt: time.Now()}}}, nil
+	err = collectBatch(cmd, e, targets, t.TempDir(), 1, func(_ context.Context, d device.Device) (inventory.Observation, error) {
+		return inventory.Observation{Capture: capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "show version", Raw: "version", RecordedAt: time.Now()}}}}, nil
 	})
 	if err != nil || diag.Len() != 0 {
 		t.Fatalf("quiet: %v stderr %q", err, diag.String())
@@ -147,8 +149,8 @@ func TestCollectQuietRetainsSnapshotPath(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(result.Result.Path, "collection.json")); err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Result.Receipts) != 1 || !result.Result.Receipts[0].Stored {
-		t.Fatal("missing successful collection receipt")
+	if len(result.Result.Receipts) != 1 || result.Result.Receipts[0].Stored {
+		t.Fatal("export must not claim that a current snapshot was merged")
 	}
 	receipt := result.Result.Receipts[0]
 	proof := receipt.Dimensions[0].Commands[0]

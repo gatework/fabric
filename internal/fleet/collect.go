@@ -5,20 +5,21 @@ import (
 	"errors"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"time"
 
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 // Collector reads the original command receipts for one device.
-type Collector func(context.Context, device.Device) (capture.Capture, error)
+type Collector func(context.Context, device.Device) (Observation, error)
 
 // CommandFailure identifies the failed response without disclosing its body.
 type CommandFailure struct {
@@ -39,13 +40,22 @@ type CollectResult struct {
 
 // Collect writes this attempt's receipts to a new batch directory. Each
 // device is published atomically, including any failed or partial responses.
-func Collect(ctx context.Context, targets []device.Device, root string, workers int, events batch.Events[CollectResult], reusable map[netip.Addr]capture.Capture, fetch Collector) ([]CollectResult, error) {
+func Collect(ctx context.Context, targets []device.Device, root, environment string, workers int, events batch.Events[CollectResult], reusable map[netip.Addr]capture.Capture, fetch Collector) ([]CollectResult, error) {
 	report, err := batch.Run(ctx, targets, batch.Options[CollectResult]{Workers: workers, Events: events, Task: func(ctx context.Context, d device.Device) (CollectResult, error) {
 		c, ok := reusable[d.Mgmt]
 		var err error
+		var meta *cache.Receipt
 		source := cache.SourceReused
 		if !ok {
-			c, err = fetch(ctx, d)
+			var o Observation
+			o, err = fetch(ctx, d)
+			c, meta = o.Capture, o.Freshness.Attempt
+			if meta == nil {
+				meta = o.Freshness.Receipt
+			}
+			if meta != nil && meta.DeviceKey() != cache.DeviceKey(d, d.Labels["view"]) {
+				return CollectResult{}, failure.New(failure.CodeDrifted, "fabric: receipt identity")
+			}
 			source = cache.SourceCollected
 		}
 		if !c.Empty() {
@@ -57,37 +67,17 @@ func Collect(ctx context.Context, targets []device.Device, root string, workers 
 			// Publish bytes already received, including the response that was interrupted.
 			persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
-			if writeErr := snapshot.WriteDir(persist, filepath.Join(root, d.Mgmt.String()), c); writeErr != nil {
+			if writeErr := snapshot.WriteExport(persist, filepath.Join(root, d.Mgmt.String()), environment, d, c); writeErr != nil {
 				return CollectResult{}, errors.Join(failure.Wrap(failure.CodeStorage, "fabric: collection export", writeErr), err)
 			}
 		}
-		row := CollectResult{Commands: len(c.Outputs)}
-		commands := make([]string, 0, len(c.Outputs))
-		for _, o := range c.Outputs {
-			commands = append(commands, o.Command)
-			if o.OK() {
-				row.Succeeded++
-				continue
-			}
-			if o.Failure == failure.CodeRejected {
-				row.Rejected++
-			}
-			row.Failures = append(row.Failures, CommandFailure{Command: o.Command, Code: o.Failure})
-		}
-		if !c.Empty() {
-			// The fabric plan is conditional on the observed configuration.
-			// Attest the commands this session actually ran, including optional VRF reads.
-			const dim evidence.Dimension = "commands"
-			row.Receipt = ops.Receipt(d, ops.CommandSet{dim: commands}, []evidence.Dimension{dim}, c, source, err)
-			row.Receipt.Stored = true
-		}
-		return row, err
+		return collectionResult(d, c, source, meta, err), err
 	}})
 	results := make([]CollectResult, 0, len(report.Results))
 	for _, r := range report.Results {
 		row := r.Value
 		row.Mgmt = r.Device.Mgmt.String()
-		if !row.Receipt.Stored {
+		if row.Receipt.Device.ID == "" {
 			row.Receipt = cache.Receipt{Device: r.Device, Source: cache.SourceUnavailable, Failure: failure.Primary(r.Err)}
 		}
 		if r.State != batch.StateSucceeded {
@@ -100,4 +90,36 @@ func Collect(ctx context.Context, targets []device.Device, root string, workers 
 		results = append(results, row)
 	}
 	return results, err
+}
+
+func collectionResult(d device.Device, c capture.Capture, source cache.Source, meta *cache.Receipt, err error) CollectResult {
+	row := CollectResult{Commands: len(c.Outputs)}
+	commands := make([]string, 0, len(c.Outputs))
+	for _, o := range c.Outputs {
+		commands = append(commands, o.Command)
+		if o.OK() {
+			row.Succeeded++
+			continue
+		}
+		if o.Failure == failure.CodeRejected {
+			row.Rejected++
+		}
+		row.Failures = append(row.Failures, CommandFailure{Command: o.Command, Code: o.Failure})
+	}
+	if !c.Empty() {
+		// The fabric plan is conditional on the observed configuration.
+		// Attest the commands this session actually ran, including optional VRF reads.
+		const dim evidence.Dimension = "commands"
+		row.Receipt = ops.Receipt(d, ops.CommandSet{dim: commands}, []evidence.Dimension{dim}, c, source, err)
+	} else {
+		row.Receipt = cache.Receipt{Device: d, Source: cache.SourceUnavailable, Failure: failure.Primary(err)}
+	}
+	// Exporting a batch never implies that its commands won a merge.
+	if meta != nil {
+		row.Receipt.Snapshot = slices.Clone(meta.Snapshot)
+		row.Receipt.Stored = meta.Stored && meta.Snapshot.Stored() && slices.EqualFunc(meta.Snapshot, c.Outputs, func(m cache.CommandMerge, o capture.Output) bool { return m.Command == o.Command })
+		row.Receipt.CloseFailure = meta.CloseFailure
+		row.Receipt.StorageFailure = meta.StorageFailure
+	}
+	return row
 }

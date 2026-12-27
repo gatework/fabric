@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/capacity"

@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/journal"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/journal"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -24,7 +24,7 @@ import (
 	"github.com/gatework/fabric/internal/plan"
 	"github.com/gatework/fabric/internal/provision"
 	"github.com/gatework/fabric/internal/review"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 func assignmentFixture(t *testing.T) (string, string) {
@@ -100,14 +100,14 @@ func TestServerWiringAcrossFormats(t *testing.T) {
 		}
 		out := runOK(t, "assign", "--file", reqFile, "--intent", in, "<capture>", snap, "--json", "-o", plans)
 		var envelope struct {
-			Result assignmentReport
-			Schema string
+			Result            assignmentReport
+			Schema, Operation string
 		}
 		if err = json.Unmarshal([]byte(out), &envelope); err != nil {
 			t.Fatal(err)
 		}
 		rep := envelope.Result
-		if envelope.Schema != "fabric.assign.v1" || len(rep.Wiring) != 3 || len(rep.Commands) != 3 || rep.PlanPath != "" || rep.Saved {
+		if envelope.Schema != "gatework.operation.v2" || envelope.Operation != "fabric.assign" || len(rep.Wiring) != 3 || len(rep.Commands) != 3 || rep.PlanPath != "" || rep.Saved {
 			t.Fatalf("unexpected preview %s", out)
 		}
 		if strings.Contains(rep.Commands["OOB01"], "router") || !strings.Contains(rep.Commands["OOB01"], "access vlan 100") {
@@ -198,6 +198,7 @@ func TestAssignmentReplanChecksBothPeers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.Owners = map[string]string{"198.51.100.11": "cli", "198.51.100.12": "cli"}
 	req := review.PlanRequest{Fleet: f, Switches: []string{first}}
 	if b, err := review.PlanContext(t.Context(), req); err == nil || b != nil {
 		t.Fatalf("one-sided abbreviated vPC accepted: %v", err)

@@ -7,18 +7,19 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/operator"
-
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/authz"
-	ndevice "github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store"
-	njournal "github.com/gatework/netops/store/journal"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/authz"
+	ncli "github.com/gatework/netops/v2/cli"
+	ndevice "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/store"
+	njournal "github.com/gatework/netops/v2/store/journal"
+	"github.com/gatework/netops/v2/term"
 
+	"github.com/gatework/fabric/internal/bootstrap"
 	"github.com/gatework/fabric/internal/deploy"
 	"github.com/gatework/fabric/internal/review"
 	"github.com/gatework/fabric/vendors/nxos"
@@ -114,7 +115,17 @@ func showScripts(e env, b *review.Bundle) error {
 
 func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 	ctx := cmd.Context()
+	if e.linked || e.operatorNetwork != "" || operator.ManagedActor(ctx) != "" {
+		return exit(ExitError, "设备写入仅允许在本地 CLI 审阅并确认后执行")
+	}
 	b, err := reviewed(ctx, f.plans, f.applyID)
+	if err != nil {
+		return err
+	}
+	if b.ExecutionOwner != "cli" {
+		return errExecutionOwner
+	}
+	perm, err := permissionForPlan(ctx, f.plans, f.ledger, b)
 	if err != nil {
 		return err
 	}
@@ -122,18 +133,12 @@ func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	guard, err := newGuard(e, f.authzPath)
+	guard, err := newGuard(ctx, e, f.authzPath)
 	if err != nil {
 		return err
 	}
 	guard.bind(ctx, devices)
-	if actor := operator.ManagedActor(ctx); actor != "" {
-		guard.actor = actor
-	}
-	perm, err := permissionForPlan(ctx, f.plans, f.ledger, b)
-	if err != nil {
-		return err
-	}
+	logger := ncli.OperationLogger(ctx).With("module", "fabric", "operation", "fabric.change.apply")
 	a, err := njournal.StartAttempt(ctx, f.ledger, b.ID)
 	if err != nil {
 		return err
@@ -149,7 +154,15 @@ func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	rep := deploy.Deploy(ctx, deploy.Request{Attempt: a.ID, Bundle: b, Dial: dial, Journal: a,
+	// A panic during deployment cannot prove that no bytes were sent.
+	// Preserve the durable attempt for manual reconciliation at the boundary.
+	executing := true
+	defer func() {
+		if executing {
+			e.delivery.Sent(a.ID)
+		}
+	}()
+	rep := deploy.Deploy(ctx, deploy.Request{Logger: logger, Attempt: a.ID, Bundle: b, Dial: dial, Journal: a,
 		ApproveRestore: func(digest evidence.Digest, d ndevice.Device) error {
 			if string(digest) != f.confirm || perm != authz.PermRollback {
 				return review.ErrTampered
@@ -160,6 +173,7 @@ func (f *changeOptions) apply(cmd *cobra.Command, e env) error {
 			_, err := st.WriteJSON(ctx, deploy.CheckpointPath(a.ID, r.Mgmt), r)
 			return err
 		}, Gate: f.gate.options(), Authorize: guard.authorize(perm), Reauthorize: guard.recheck(ctx, e, b, f.authzPath, perm), AuthorizePeer: guard.authorize(authz.PermView), Leases: guard.leases, Holder: guard.holder(a.ID), LeaseTTL: f.leaseTTL})
+	executing = false
 	for _, item := range rep.Results {
 		if item.Record != nil && item.Record.Sent() || item.Saved || item.Checkpoint != "" {
 			e.delivery.Sent(a.ID)
@@ -195,6 +209,9 @@ func permissionForPlan(ctx context.Context, plans, ledger string, b *review.Bund
 	source, err := reviewed(ctx, plans, original.Plan)
 	if err != nil {
 		return authz.PermRollback, err
+	}
+	if b.Environment != source.Environment || b.Generation != source.Generation || b.ExecutionOwner != source.ExecutionOwner || b.Snapshot != source.Snapshot {
+		return authz.PermRollback, review.ErrTampered
 	}
 	return authz.PermRollback, deploy.CheckRestore(ctx, ledger, original, source, it, b.RestoreHealth)
 }
@@ -365,7 +382,11 @@ func (f *changeOptions) planRollback(cmd *cobra.Command, e env) error {
 		return fmt.Errorf("恢复计划申请人必须与当前操作人一致")
 	}
 	record.Requester = actor
-	restore, err := deploy.PlanRestore(ctx, f.ledger, source, b, f.rollbackSwitch, dial(f.rollbackSwitch), f.save, record, now)
+	procedure, err := bootstrap.SaveProcedure(f.save)
+	if err != nil {
+		return err
+	}
+	restore, err := deploy.PlanRestore(ctx, f.ledger, source, b, f.rollbackSwitch, dial(f.rollbackSwitch), procedure, record, now)
 	if err != nil {
 		return err
 	}
@@ -376,11 +397,11 @@ func (f *changeOptions) planRollback(cmd *cobra.Command, e env) error {
 	if err := review.WriteBundle(ctx, st, restore); err != nil {
 		return err
 	}
-	if err := e.indexChange(ctx, restore.ID, "", ""); err != nil {
+	if err := e.indexSavedPlan(cmd, restore.ID); err != nil {
 		return err
 	}
 	if jsonRequested(cmd) {
-		return writeChange(cmd, "plan.rollback", reviewBundle(restore))
+		return writeJSON(cmd, reviewBundle(restore))
 	}
 	_, err = fmt.Fprintln(e.stdout, restore.ID, restore.Items[0].Review)
 	return err

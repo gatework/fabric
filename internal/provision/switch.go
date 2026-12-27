@@ -5,7 +5,7 @@ import (
 	"net/netip"
 	"slices"
 
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/set"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -212,6 +212,9 @@ func (q PairVPC) pair(r *fabric.Region, obs *Observation, used []netip.Addr, res
 		}
 	}
 	p := &fabric.VPCPair{Domain: q.Domain, PeerLink: q.PeerLink}
+	if p.Domain != 0 && (p.Domain < 1 || p.Domain > 1000 || !domainPool(r).Contains(uint16(p.Domain)) || usedDomains(r, obs).Contains(uint16(p.Domain))) {
+		return fmt.Errorf("%w: vPC domain %d unavailable", ErrConflict, p.Domain)
+	}
 	if p.Domain == 0 {
 		d, err := numbering.Lowest(domainPool(r), usedDomains(r, obs))
 		if err != nil {
@@ -294,6 +297,19 @@ func (q RemoveSwitch) Apply(in *fabric.Intent, _ *Observation) (Result, error) {
 		if slices.Contains(a.Switches(), q.Name) {
 			return res, fmt.Errorf("%w: %s still has %s", ErrInUse, q.Name, a.Key())
 		}
+	}
+	for _, n := range r.Networks {
+		if n.Placement == fabric.PlaceSelected && len(n.Switches) == 1 && n.Switches[0] == q.Name {
+			return res, fmt.Errorf("%w: last placement of vlan %s", ErrInUse, n.VLAN)
+		}
+	}
+	for _, t := range r.Tenants {
+		if t.Placement == fabric.PlaceSelected && len(t.Switches) == 1 && t.Switches[0] == q.Name {
+			return res, fmt.Errorf("%w: last placement of tenant %s", ErrInUse, t.Name)
+		}
+	}
+	for _, t := range r.Tenants {
+		t.Switches = slices.DeleteFunc(t.Switches, func(name string) bool { return name == q.Name })
 	}
 	for _, n := range r.Networks {
 		n.Switches = slices.DeleteFunc(n.Switches, func(s string) bool { return s == q.Name })

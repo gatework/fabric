@@ -360,7 +360,7 @@ func (a *adopter) tenants() {
 		if len(out) > 0 {
 			a.conflict("tenants["+name+"]", fmt.Sprintf("l3vni %s vlan %s", k.vni, k.vlan), out, "switches map the tenant differently")
 		}
-		a.rep.Region.Tenants = append(a.rep.Region.Tenants, &fabric.Tenant{Name: name, L3VNI: k.vni, VLAN: k.vlan})
+		a.rep.Region.Tenants = append(a.rep.Region.Tenants, &fabric.Tenant{Placement: fabric.PlaceSelected, Switches: slices.Sorted(slices.Values(votes[name].by[k])), Name: name, L3VNI: k.vni, VLAN: k.vlan})
 	}
 }
 
@@ -419,8 +419,9 @@ func (a *adopter) networks() {
 	a.dedupeVNIs()
 }
 
-func (a *adopter) network(v fabric.VLAN, seen map[string]observed) *fabric.Network {
-	subject := "networks[" + v.String() + "]"
+// excludeLocalGateways leaves routed and intentionally unnumbered SVIs
+// outside the vote for a distributed gateway.
+func (a *adopter) excludeLocalGateways(subject string, seen map[string]observed) {
 	var routed, bare []string
 	for who, o := range seen {
 		switch {
@@ -440,21 +441,17 @@ func (a *adopter) network(v fabric.VLAN, seen map[string]observed) *fabric.Netwo
 		slices.Sort(bare)
 		a.conflict(subject, "", bare, "switches keep the gateway SVI without an address; left unmanaged there")
 	}
+}
+
+func (a *adopter) network(v fabric.VLAN, seen map[string]observed) *fabric.Network {
+	subject := "networks[" + v.String() + "]"
+	a.excludeLocalGateways(subject, seen)
 	if len(seen) == 0 {
 		return nil
 	}
 	var vni vote[fabric.VNI]
-	var name, acl vote[string]
-	var gw vote[netip.Prefix]
-	var tenant vote[string]
 	for who, o := range seen {
 		vni.add(o.vni, who)
-		name.add(o.name, who)
-		if o.gateway.IsValid() {
-			gw.add(o.gateway, who)
-			tenant.add(o.tenant, who)
-			acl.add(o.acl, who)
-		}
 	}
 	id, out, ok := vni.winner()
 	if !ok {
@@ -465,42 +462,42 @@ func (a *adopter) network(v fabric.VLAN, seen map[string]observed) *fabric.Netwo
 	if len(out) > 0 {
 		a.conflict(subject, id.String(), out, "switches map the VLAN to another VNI")
 	}
-	if nm, _, ok := name.winner(); ok {
-		n.Name = nm
+	// Vote only among the winning VNI's carriers. Never combine separate
+	// majorities into a gateway tuple no device has actually observed.
+	type binding struct {
+		gateway     netip.Prefix
+		tenant, acl string
 	}
-	a.gateway(n, subject, &gw, &tenant, &acl, len(seen))
-	members := slices.Sorted(maps.Keys(seen))
-	members = slices.DeleteFunc(members, func(s string) bool { return slices.Contains(out, s) })
-	if len(members) < len(a.vteps) {
-		n.Switches = members
+	var names vote[string]
+	var bindings vote[binding]
+	members := vni.by[id]
+	slices.Sort(members)
+	n.Placement = fabric.PlaceSelected
+	n.Switches = members
+	for _, who := range members {
+		o := seen[who]
+		names.add(o.name, who)
+		if o.gateway.IsValid() {
+			bindings.add(binding{o.gateway, o.tenant, o.acl}, who)
+		}
+	}
+	n.Name, _, _ = names.winner()
+	if len(bindings.by) == 0 {
+		return n
+	}
+	g, other, agreed := bindings.winner()
+	if !agreed || g.tenant == "" {
+		a.conflict(subject, "", bindings.all(), "no gateway majority for address, VRF and ACL; left as L2-only")
+		return n
+	}
+	n.Gateway, n.Tenant, n.ACLIn = fabric.PrefixOf(g.gateway), g.tenant, g.acl
+	if len(other) > 0 {
+		a.conflict(subject+".gateway", g.gateway.String(), other, "switches use another gateway address, VRF or ACL")
+	}
+	if missing := len(members) - len(bindings.all()); missing > 0 {
+		a.conflict(subject+".gateway", g.gateway.String(), nil, "%d switches carry the VLAN without the gateway; planning adds it", missing)
 	}
 	return n
-}
-
-func (a *adopter) gateway(n *fabric.Network, subject string, gw *vote[netip.Prefix], tenant, acl *vote[string], carriers int) {
-	g, out, ok := gw.winner()
-	if !ok {
-		if len(gw.by) > 0 {
-			a.conflict(subject, "", out, "no gateway majority; left as L2-only")
-		}
-		return
-	}
-	n.Gateway = fabric.PrefixOf(g)
-	if len(out) > 0 {
-		a.conflict(subject+".gateway", g.String(), out, "switches use another gateway address")
-	}
-	if missing := carriers - len(gw.all()); missing > 0 {
-		a.conflict(subject+".gateway", g.String(), nil, "%d switches carry the VLAN without the gateway; planning adds it", missing)
-	}
-	if t, _, ok := tenant.winner(); ok {
-		n.Tenant = t
-	}
-	if l, out, ok := acl.winner(); ok {
-		n.ACLIn = l
-		if len(out) > 0 && l != "" {
-			a.conflict(subject+".acl_in", l, out, "switches bind another inbound ACL")
-		}
-	}
 }
 
 // dedupeVNIs drops later networks that reuse a VNI, which the intent
@@ -525,7 +522,7 @@ func (a *adopter) dedupeVNIs() {
 			continue
 		}
 		for _, g := range gateways {
-			if g.Gateway.Overlaps(n.Gateway.Prefix) {
+			if !r.IsolatedVRFs(g.Tenant, n.Tenant) && g.Gateway.Overlaps(n.Gateway.Prefix) {
 				a.conflict("networks["+n.VLAN.String()+"].gateway", "", nil,
 					"gateway overlaps VLAN %s; left as L2-only", g.VLAN)
 				n.Gateway, n.Tenant, n.ACLIn = fabric.Prefix{}, "", ""
@@ -538,8 +535,8 @@ func (a *adopter) dedupeVNIs() {
 	}
 	for _, n := range r.Networks {
 		if n.Tenant != "" {
-			if _, ok := r.Tenant(n.Tenant); !ok {
-				a.conflict("networks["+n.VLAN.String()+"]", "", nil, "gateway VRF %s is not a tenant; left as L2-only", n.Tenant)
+			if t, ok := r.Tenant(n.Tenant); !ok || slices.ContainsFunc(n.Switches, func(name string) bool { return !slices.Contains(t.Switches, name) }) {
+				a.conflict("networks["+n.VLAN.String()+"]", "", nil, "gateway VRF %s is not placed on every member; left as L2-only", n.Tenant)
 				n.Gateway, n.Tenant, n.ACLIn = fabric.Prefix{}, "", ""
 			}
 		}

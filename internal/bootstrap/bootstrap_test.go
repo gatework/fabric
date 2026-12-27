@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/gatework/fabric/internal/bootstrap"
-	"github.com/gatework/netops/store/recording"
+	"github.com/gatework/netops/v2/store/recording"
 )
 
 func TestCredentialsFromEnv(t *testing.T) {
@@ -26,13 +26,13 @@ func TestCredentialsFromEnv(t *testing.T) {
 
 func TestReadFilesOptional(t *testing.T) {
 	t.Parallel()
-	if in, err := bootstrap.ReadIntent(""); in != nil || err != nil {
+	if in, err := bootstrap.ReadIntent(t.Context(), ""); in != nil || err != nil {
 		t.Fatal("empty intent path must mean none")
 	}
-	if _, err := bootstrap.ReadIntent("../../testdata/intent.yaml"); err != nil {
+	if _, err := bootstrap.ReadIntent(t.Context(), "../../testdata/intent.yaml"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := bootstrap.ReadPolicy("missing.yaml"); err == nil {
+	if _, err := bootstrap.ReadPolicy(t.Context(), "missing.yaml"); err == nil {
 		t.Fatal("missing policy accepted")
 	}
 }

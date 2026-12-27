@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/set"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"

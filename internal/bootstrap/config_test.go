@@ -26,7 +26,7 @@ func TestLoadConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data := filepath.Join(home, ".local", "share", "gatework", "v1", "environments", "lab", "tools", "fabric")
+	data := filepath.Join(home, ".local", "share", "gatework", "v2", "environments", "lab", "tools", "fabric")
 	tests := []struct{ name, got, want string }{
 		{"path", c.Path, filepath.Join(dir, "fabric.yml")},
 		{"intent relative to the file", c.Intent, filepath.Join(dir, "fabric", "intent.yaml")},
@@ -52,11 +52,11 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	selected, err := bootstrap.LoadSettings(t.Context(), map[string]string{"GATEWORK_DATA_HOME": override}, home, "", "", false)
-	if err != nil || selected.Network != "blue" || selected.Plans != filepath.Join(override, "v1", "environments", "blue", "tools", "fabric", "plans") {
+	if err != nil || selected.Network != "blue" || selected.Plans != filepath.Join(override, "v2", "environments", "blue", "tools", "fabric", "plans") {
 		t.Fatalf("suite environment paths = %s %s, %v", selected.Network, selected.Plans, err)
 	}
 	scoped, err := bootstrap.LoadSettings(t.Context(), map[string]string{"GATEWORK_ENVIRONMENT": "lab", "GATEWORK_DATA_HOME": override}, home, "", "branch", false)
-	if err != nil || scoped.Plans != filepath.Join(override, "v1", "environments", "branch", "tools", "fabric", "plans") {
+	if err != nil || scoped.Plans != filepath.Join(override, "v2", "environments", "branch", "tools", "fabric", "plans") {
 		t.Fatalf("explicit environment plan root: %q, %v", scoped.Plans, err)
 	}
 
@@ -84,8 +84,26 @@ func TestCustomPrivateRoots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Intent != filepath.Join(root, "intent.yml") || cfg.Snapshots != filepath.Join(root, "captures", "v1") ||
-		cfg.Plans != filepath.Join(root, "plans", "v1") || cfg.Journal != filepath.Join(root, "ledger", "v1") {
+	if cfg.Intent != filepath.Join(root, "intent.yml") || cfg.Snapshots != filepath.Join(root, "captures", "v2") ||
+		cfg.Plans != filepath.Join(root, "plans", "v2") || cfg.Journal != filepath.Join(root, "ledger", "v2") {
 		t.Fatalf("private roots %+v", cfg)
+	}
+}
+
+func TestEnvironmentCannotInheritForeignFiles(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	file := filepath.Join(home, "fabric.yml")
+	if err := os.WriteFile(file, []byte("environment: site1\nintent: intent.yml\nplans: plans\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ flag, variable string }{{"site2", ""}, {"", "site2"}} {
+		if _, err := bootstrap.LoadSettings(t.Context(), map[string]string{"GATEWORK_ENVIRONMENT": tc.variable}, home, file, tc.flag, false); err == nil {
+			t.Fatal("accepted cross-environment settings")
+		}
+	}
+	c, err := bootstrap.LoadOperatorSettings(t.Context(), map[string]string{"FABRIC_CONFIG": file}, home, "site2")
+	if err != nil || c.Network != "site2" || c.Intent != "" || c.Path != "" {
+		t.Fatalf("linked settings: %+v %v", c, err)
 	}
 }

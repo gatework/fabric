@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -34,7 +34,10 @@ func cabledSwitch(name string, ports ...int) *device.Switch {
 		s.Config.Interfaces[p] = device.Interface{Name: p, Kind: device.KindEthernet}
 		s.State.Interfaces = append(s.State.Interfaces, device.InterfaceStatus{Name: p, Status: "down", Reason: "Link not connected"})
 	}
-	s.Config.VLANs[100], s.Config.VLANs[200] = device.VLAN{}, device.VLAN{}
+	s.Config.VLANs[100], s.Config.VLANs[200] = device.VLAN{VNI: 10100}, device.VLAN{VNI: 10200}
+	if name == "BMC-SW" {
+		s.Config.VLANs[100] = device.VLAN{}
+	}
 	return s
 }
 

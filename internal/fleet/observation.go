@@ -6,12 +6,12 @@ import (
 	"errors"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	nd "github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	nd "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/vendors/nxos"
@@ -34,7 +34,7 @@ func ReadObservation(ctx context.Context, d nd.Device, dims []evidence.Dimension
 	var o Observation
 	err := o.read(ctx, req, probes)
 	answer, ok := o.Capture.Answer(config.Command)
-	if !ok {
+	if !ok || !nxos.UsableOutput(answer) {
 		return o, err
 	}
 	sw := &device.Switch{}
@@ -57,7 +57,7 @@ func (o *Observation) read(ctx context.Context, req ops.RefreshRequest, probes [
 		sw := &device.Switch{}
 		eligible := make(map[evidence.Dimension]bool, len(probes))
 		for _, p := range probes {
-			if answer, ok := c.Answer(p.Command); ok {
+			if answer, ok := c.Answer(p.Command); ok && nxos.UsableOutput(answer) {
 				nxos.Observe(ctx, sw, p.Dimension, nxos.Text(ctx, answer))
 				eligible[p.Dimension] = sw.Has(p.Dimension)
 			}
@@ -69,6 +69,9 @@ func (o *Observation) read(ctx context.Context, req ops.RefreshRequest, probes [
 		return errors.Join(err, failure.New(failure.CodeIncomplete, "fabric: no device result"))
 	}
 	meta := result.Freshness[0]
+	if r := meta.Receipt; r != nil && r.Identity == cache.IdentityMismatch {
+		meta.Failure, r.Failure = failure.CodeDrifted, failure.CodeDrifted
+	}
 	var chosen capture.Capture
 	if len(result.Captures) != 0 {
 		chosen = result.Captures[0]
@@ -110,7 +113,7 @@ func (o *Observation) read(ctx context.Context, req ops.RefreshRequest, probes [
 // answer and the receipt identifies the historical evidence it used.
 func completeFallback(f cache.Freshness) bool {
 	r := f.Receipt
-	if r == nil || r.StorageFailure != "" || f.Failure == failure.CodeStorage || f.Failure == failure.CodeInvalid || f.Failure == failure.CodeCancelled {
+	if r == nil || r.StorageFailure != "" || f.Failure == failure.CodeStorage || f.Failure == failure.CodeDrifted || f.Failure == failure.CodeInvalid || f.Failure == failure.CodeCancelled {
 		return false
 	}
 	var fallback bool
@@ -148,15 +151,13 @@ func combineReceipts(first, next *cache.Receipt) *cache.Receipt {
 	}
 	first.Dimensions = append(first.Dimensions, owned.Dimensions...)
 	first.Stored = first.Stored && next.Stored
+	first.Snapshot = append(first.Snapshot, owned.Snapshot...)
+	first.Identity = cache.ObservationIdentity(first.Dimensions)
+	first.BatchStored = first.BatchStored && next.BatchStored
 	first.Failure = cmp.Or(first.Failure, next.Failure)
 	first.CloseFailure = cmp.Or(first.CloseFailure, next.CloseFailure)
 	first.StorageFailure = cmp.Or(first.StorageFailure, next.StorageFailure)
-	for _, origin := range []cache.Source{cache.SourceCollected, cache.SourceFallback, cache.SourceReused, cache.SourceStored} {
-		if first.Source == origin || next.Source == origin {
-			first.Source = origin
-			break
-		}
-	}
+	first.Source = cache.MergeSource(first.Source, next.Source)
 	return first
 }
 
@@ -173,7 +174,7 @@ func probeTable(probes []nxos.Probe) (ops.ProbeTable, []evidence.Dimension) {
 func oldestAnswer(c capture.Capture) time.Time {
 	var at time.Time
 	for _, o := range c.Outputs {
-		if !o.OK() {
+		if !nxos.UsableOutput(o) {
 			continue
 		}
 		if o.RecordedAt.IsZero() {

@@ -9,11 +9,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/evidence"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/evidence"
 
-	"github.com/gatework/fabric/internal/bootstrap"
 	"github.com/gatework/fabric/internal/rollout"
 )
 
@@ -31,7 +30,6 @@ type changeOptions struct {
 	prune, save                bool
 	strategy                   rollout.Strategy
 	record                     recordFlags
-	ssh                        bootstrap.SSH
 	gate                       gateFlags
 	authzPath                  string
 	leaseTTL                   time.Duration
@@ -84,7 +82,6 @@ func newChange(e env) *cobra.Command {
 	flags.StringVar(&f.authzPath, "authz", "", "执行时使用的设备权限策略")
 	flags.DurationVar(&f.leaseTTL, "lease-ttl", time.Hour, "执行时的设备租约时长")
 	f.bindPlan(c)
-	sshFlags(c, &f.ssh)
 	f.gate.bind(c)
 	c.MarkFlagsMutuallyExclusive("plan", "show", "apply", "verify")
 	return c
@@ -104,6 +101,9 @@ func (f *changeOptions) bindPlan(c *cobra.Command) {
 }
 
 func (f *changeOptions) validate(cmd *cobra.Command, args []string) error {
+	if f.planRequested && cmd.Flags().Changed("rollback-from") {
+		ncli.SetResultSchema(cmd, "fabric.change.rollback_plan.v1")
+	}
 	if err := cobra.NoArgs(cmd, args); err != nil {
 		return err
 	}
@@ -165,7 +165,7 @@ func (f *changeOptions) validateOptions(cmd *cobra.Command) error {
 		{f.planRequested, "rollback-from switch save ticket requester reason window tz ttl"},
 		{f.planRequested && f.rollbackFrom == "", "snapshot intent subnet-bits baseline region prune wave-size no-canary"},
 		{f.applyID != "", "confirm authz lease-ttl ack-risk emergency emergency-reason require-ticket"},
-		{f.applyID != "" || f.verifyID != "" || f.rollbackFrom != "", "port known-hosts host-key-policy login-timeout command-timeout env-file"},
+		{false, "env-file"},
 	}
 	for _, group := range groups {
 		if group.allowed {

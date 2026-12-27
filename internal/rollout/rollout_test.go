@@ -77,7 +77,7 @@ func TestGateKeepsParallelLinksAndServicesDistinct(t *testing.T) {
 			{Process: "1", VRF: "default", RouterID: "192.0.2.1", Interface: "Eth1/1", Full: true},
 			{Process: "1", VRF: "default", RouterID: "192.0.2.1", Interface: "Eth1/2", Full: true},
 		},
-		NVEVNIs: []device.NVEVNI{{VNI: 10100, Up: true}},
+		NVEVNIs: []device.NVEVNI{{VNI: 10100, Layer: "L2", Domain: "100", Up: true}},
 		VPC: &device.VPCStatus{
 			PeerOK: true, KeepaliveOK: true, PerVLANConsistent: true,
 			Members: []device.VPCMember{{ID: 42, Port: "port-channel42", Up: true, Consistent: true}},
@@ -89,11 +89,64 @@ func TestGateKeepsParallelLinksAndServicesDistinct(t *testing.T) {
 	after := device.State{OSPF: before.OSPF[:1], VPC: &device.VPCStatus{PeerOK: true, KeepaliveOK: true}}
 	got := rollout.Gate(rollout.HealthOf(before), rollout.HealthOf(after))
 	want := []string{
-		"bundle member port-channel42/Ethernet1/3 lost", "vni 10100 lost",
+		"bundle member port-channel42/Ethernet1/3 lost", "vni 10100 L2 [100] lost",
 		"ospf neighbor " + before.OSPF[1].Key() + " lost",
 		"vpc consistency 42/port-channel42 lost", "vpc member 42/port-channel42 lost", "vpc per-VLAN consistency lost",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("service losses = %v, want %v", got, want)
+	}
+}
+
+func TestReviewedServiceTransition(t *testing.T) {
+	t.Parallel()
+	before, after := device.NewConfig(), device.NewConfig()
+	after.NVE = &device.NVE{Members: map[fabric.VNI]device.NVEMember{10100: {}, 50000: {AssociateVRF: true}}}
+	after.VLANs[100] = device.VLAN{VNI: 10100}
+	after.VRFs["PROD"] = device.VRF{VNI: 50000}
+	after.BGP = &device.BGP{Neighbors: map[string]device.BGPPeer{"10.0.0.1": {}, "10.1.0.0/24": {}}}
+	gain, err := rollout.Between(before, after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loss, err := rollout.Between(after, before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := rollout.Health{
+		VNIs:        []rollout.Service{{VNI: 10100, Layer: "L2", Domain: "100"}, {VNI: 50000, Layer: "L3", Domain: "PROD"}},
+		BGPSessions: []string{"10.0.0.1"},
+	}
+	if issues := gain.Check(rollout.Health{}, good); len(issues) > 0 {
+		t.Fatalf("healthy activation: %v", issues)
+	}
+	if issues := loss.Check(good, rollout.Health{}); len(issues) > 0 {
+		t.Fatalf("approved retirement: %v", issues)
+	}
+	for _, broken := range []rollout.Health{
+		{},
+		{VNIs: good.VNIs},
+		{VNIs: good.VNIs[:1], BGPSessions: good.BGPSessions, InactiveVNIs: good.VNIs[1:]},
+		{VNIs: []rollout.Service{{VNI: 10100, Layer: "L2", Domain: "200"}, good.VNIs[1]}, BGPSessions: good.BGPSessions},
+		{VNIs: []rollout.Service{good.VNIs[0], {VNI: 50000, Layer: "L2", Domain: "PROD"}}, BGPSessions: good.BGPSessions},
+	} {
+		if issues := gain.Check(rollout.Health{}, broken); len(issues) == 0 {
+			t.Fatalf("accepted incomplete activation: %+v", broken)
+		}
+	}
+	for _, remaining := range []rollout.Health{
+		good,
+		{InactivePeers: good.BGPSessions},
+		{InactiveVNIs: good.VNIs},
+		{VNIs: []rollout.Service{{VNI: 10100, Layer: "L2", Domain: "101"}}},
+	} {
+		if issues := loss.Check(good, remaining); len(issues) == 0 {
+			t.Fatalf("accepted incomplete retirement: %+v", remaining)
+		}
+	}
+	prior := good
+	prior.NVEPeers = []string{"192.0.2.1"}
+	if issues := loss.Check(prior, rollout.Health{}); !slices.Equal(issues, []string{"nve peer 192.0.2.1 lost"}) {
+		t.Fatalf("unrelated adjacency loss missed: %+v", issues)
 	}
 }

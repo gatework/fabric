@@ -3,7 +3,7 @@ package netconnector
 import (
 	"context"
 
-	"github.com/gatework/netops/change"
+	"github.com/gatework/netops/v2/change"
 )
 
 // PrepareWrites checks the entire approved command list before the first intent.

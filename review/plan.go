@@ -7,15 +7,28 @@ import (
 	"reflect"
 	"slices"
 
-	"github.com/gatework/netops/change"
-	netdevice "github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/change"
+	netdevice "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/plan"
 	"github.com/gatework/fabric/vendors/nxos"
 )
+
+// Format identifies the canonical review document. Changing the scope
+// contract requires a fresh plan and approval, even for identical scripts.
+const Format = 3
+
+// Segment is the reviewed target bridge domain and its routing context.
+// VLAN is local to the target and may differ from the source VLAN.
+type Segment struct {
+	Region string
+	VNI    fabric.VNI
+	VLAN   fabric.VLAN
+	VRF    string
+}
 
 // Plan is an immutable, reviewed leaf repair. It has no execution capability.
 type Plan struct {
@@ -32,6 +45,11 @@ func (p *Plan) Matches(sourceID string, kind Kind, vni fabric.VNI, vlan fabric.V
 
 // Target returns the inventory identity bound to the plan.
 func (p *Plan) Target() netdevice.Device { return p.bound.Target() }
+
+// Segment returns a copy of the scope to bind to external evidence.
+func (p *Plan) Segment() Segment {
+	return Segment{Region: p.source.Region, VNI: p.source.VNI, VLAN: p.vlan, VRF: p.source.VRF}
+}
 
 // Baseline identifies the observed target configuration.
 func (p *Plan) Baseline() evidence.Digest { return p.bound.Baseline() }
@@ -60,13 +78,13 @@ func (p *Plan) Encode() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(document{Format: 2, Kind: p.kind, Source: p.source, VLAN: p.vlan, Plan: raw})
+	return json.Marshal(document{Format: Format, Kind: p.kind, Source: p.source, VLAN: p.vlan, Plan: raw})
 }
 
 // Decode rejects legacy bare envelopes and unapproved or inverted plans.
 func Decode(body []byte, approved evidence.Digest) (*Plan, error) {
 	var doc document
-	if evidence.DigestOf(body) != approved || json.Unmarshal(body, &doc) != nil || doc.Format != 2 || !doc.VLAN.Valid() || !doc.Source.valid() || (doc.Kind != AddGateway && doc.Kind != MapVLAN) {
+	if evidence.DigestOf(body) != approved || json.Unmarshal(body, &doc) != nil || doc.Format != Format || !doc.VLAN.Valid() || !doc.Source.valid() || (doc.Kind != AddGateway && doc.Kind != MapVLAN) {
 		return nil, change.ErrInvalid
 	}
 	codec, err := plan.Codec(nxos.Renderer{})

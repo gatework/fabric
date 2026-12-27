@@ -9,8 +9,8 @@ import (
 	"strings"
 
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/store"
 
 	"github.com/gatework/fabric/internal/governance"
 	"github.com/gatework/fabric/internal/plan"
@@ -178,6 +178,9 @@ func (b *Bundle) Validate() error {
 		if it == nil || it.Plan == nil || names[safe(it.Member.Name)] || addresses[it.Mgmt] ||
 			it.Member.Name != it.Plan.Target().Name || it.Mgmt != it.Plan.Target().Mgmt.String() || it.Plan.Target().ID != it.Mgmt || it.Plan.Target().Platform != nxos.Platform {
 			return fmt.Errorf("%w: invalid or repeated switch", ErrTampered)
+		}
+		if b.Save && !it.SaveProcedure.Valid() || !b.Save && it.SaveProcedure != "" {
+			return fmt.Errorf("%w: save procedure missing or unexpected", ErrTampered)
 		}
 		if p := it.Peer; p != nil && (p.Device.Name != it.Member.VPCPeer || !p.Device.Mgmt.IsValid() || p.Device.Mgmt.String() == it.Mgmt || p.Hostname == "" || !p.Fingerprint.Valid() || p.Domain < 1) {
 			return fmt.Errorf("%w: invalid unchanged peer baseline", ErrTampered)

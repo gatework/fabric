@@ -14,9 +14,9 @@ import (
 	"strings"
 
 	domain "github.com/gatework/fabric/internal/cli"
-	"github.com/gatework/netops/bootstrap"
-	op "github.com/gatework/netops/operator"
-	"github.com/gatework/netops/store/artifact"
+	"github.com/gatework/netops/v2/bootstrap"
+	op "github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/store/artifact"
 )
 
 type invocation struct {
@@ -73,7 +73,7 @@ func (s scope) prepare(ctx context.Context, t task, in map[string]any) (*invocat
 		}
 		c.refs[local] = ref
 		c.staged[field] = local
-		if t.direct != nil {
+		if t.direct != nil || inspection(t.path) {
 			delete(args, field)
 			continue
 		}
@@ -114,11 +114,36 @@ func (c *invocation) restoreReferences(doc map[string]any) error {
 	if err != nil {
 		return err
 	}
-	for local, ref := range c.refs {
-		from, _ := json.Marshal(local)
-		to, _ := json.Marshal(ref)
-		raw = bytes.ReplaceAll(raw, from, to)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return err
+	}
+	value = c.restoreFields(value)
+	raw, err = json.Marshal(value)
+	if err != nil {
+		return err
 	}
 	doc["result"] = json.RawMessage(raw)
 	return nil
+}
+
+// Restrict restoration to JSON values. Keys and arbitrary substrings are data.
+func (c *invocation) restoreFields(value any) any {
+	switch v := value.(type) {
+	case string:
+		if ref, ok := c.refs[v]; ok {
+			return ref
+		}
+	case []any:
+		for i, entry := range v {
+			v[i] = c.restoreFields(entry)
+		}
+	case map[string]any:
+		for key, entry := range v {
+			v[key] = c.restoreFields(entry)
+		}
+	}
+	return value
 }

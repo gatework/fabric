@@ -32,7 +32,7 @@ func TestIntentWritersCompareOriginalUnderOneLock(t *testing.T) {
 		f := fleet(t)
 		in := f.Intent
 		in.Regions[0].Name = action
-		b, err := review.Plan(review.PlanRequest{Fleet: f})
+		b, err := review.Plan(review.PlanRequest{Fleet: f, Switches: leafNames()})
 		if err != nil || len(b.Items) == 0 {
 			t.Fatalf("create plan: %v", err)
 		}

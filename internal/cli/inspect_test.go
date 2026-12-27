@@ -10,8 +10,8 @@ import (
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/internal/synth"
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
 )
 
 const testIntent = "../../testdata/intent.yaml"

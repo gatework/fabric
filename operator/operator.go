@@ -10,10 +10,10 @@ import (
 	"strings"
 
 	domain "github.com/gatework/fabric/internal/cli"
-	"github.com/gatework/netops/evidence"
-	op "github.com/gatework/netops/operator"
-	"github.com/gatework/netops/operator/replay"
-	"github.com/gatework/netops/store/artifact"
+	"github.com/gatework/netops/v2/evidence"
+	op "github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/operator/replay"
+	"github.com/gatework/netops/v2/store/artifact"
 )
 
 // Operations returns operations for the environment selected by a suite client.
@@ -22,10 +22,9 @@ func Operations() []op.Operation { return catalog(scope{}) }
 // OperationsForEnvironment binds every invocation to the serving environment
 // and confines client-supplied files to its artifact directory.
 func OperationsForEnvironment(environment, artifactRoot string) []op.Operation {
-	items := catalog(scope{environment: environment, artifacts: artifactRoot, bound: true})
-	return op.BindManagedChange(items, "fabric", environment, func(ctx context.Context, argv []string, out, diagnostics io.Writer) int {
-		return domain.RunOperatorEnvironment(ctx, environment, argv, out, diagnostics)
-	}, "rollback")
+	// A linked invocation can only hand off a device write to a human.
+	// Do not install callbacks that a host could enable as managed writes.
+	return catalog(scope{environment: environment, artifacts: artifactRoot, bound: true})
 }
 
 type scope struct {
@@ -51,8 +50,8 @@ func tasks() []task {
 		{path: "port.free", effect: "read", flags: "snapshot switch subnet-bits", files: "intent"},
 		{path: "cache.status", effect: "read"},
 		{path: "status", effect: "read", flags: "region verbose fail-on snapshot subnet-bits", files: "intent baseline"},
-		{path: "locate", effect: "read", operands: "target", flags: "snapshot subnet-bits", files: "intent"},
-		{path: "path", effect: "read", operands: "source destination", flags: "snapshot subnet-bits", files: "intent"},
+		{path: "locate", effect: "read", operands: "target", flags: "snapshot subnet-bits region vrf vlan vni", files: "intent"},
+		{path: "path", effect: "read", operands: "source destination", flags: "snapshot subnet-bits src-region dst-region src-vrf dst-vrf", files: "intent"},
 		{path: "capacity", effect: "read", flags: "snapshot subnet-bits region max-vlans max-macs max-nve-peers max-port-channels top", files: "intent"},
 		{path: "topology", effect: "read", flags: "region detail matrix all switch verbose snapshot subnet-bits", files: "intent"},
 		{path: "switch.show", effect: "read", operands: "target", flags: "snapshot subnet-bits verbose", files: "intent baseline"},
@@ -97,18 +96,34 @@ func catalog(s scope) []op.Operation {
 		}
 		return c.run(args, out, errOut)
 	}, routes)
+	// The CLI also has local-only commands (e.g. intent migration). Publish
+	// only routes with explicit input, effect and file-handling declarations.
+	ops = slices.DeleteFunc(ops, func(item op.Operation) bool {
+		_, declared := definitions[item.ID]
+		return !declared
+	})
 	for i := range ops {
 		declareResult(&ops[i])
-		if t, ok := definitions[ops[i].ID]; ok {
-			configure(&ops[i], s, t)
-		}
+		configure(&ops[i], s, definitions[ops[i].ID])
 	}
 	ops = append(ops, replay.Operations(ops, "fabric", s.environment, s.bound)...)
 	ops = append(ops, modelOperation(s), reprojectOperation(s))
+	for i := range ops {
+		ops[i] = ops[i].WithResultVersions(resultVersion(ops[i].ID))
+	}
 	if s.bound {
 		return managedAccess(ops)
 	}
 	return ops
+}
+
+func resultVersion(id string) int {
+	switch id {
+	case "fabric.locate", "fabric.path":
+		return 2
+	default:
+		return 1
+	}
 }
 
 func configure(item *op.Operation, s scope, t task) {
@@ -208,18 +223,24 @@ func handoff(item *op.Operation, s scope, path string, fields map[string]any) {
 	}
 }
 
+func validFields(in, fields map[string]any, required []string) bool {
+	for key := range in {
+		if fields[key] == nil {
+			return false
+		}
+	}
+	return !slices.ContainsFunc(required, func(key string) bool { return in[key] == nil })
+}
+
 func bindInvocation(item *op.Operation, s scope, t task, required []string, fields map[string]any) {
 	invoke, id := item.Invoke, item.ID
+	validate := op.InputValidator(item.InputSchema)
 	item.Invoke = func(ctx context.Context, in map[string]any) (map[string]any, error) {
-		for key := range in {
-			if fields[key] == nil {
-				return invalid(id), nil
-			}
+		if !validFields(in, fields, required) {
+			return invalid(id), nil
 		}
-		for _, key := range required {
-			if in[key] == nil {
-				return invalid(id), nil
-			}
+		if inspection(t.path) && validate(in) != nil {
+			return invalid(id), nil
 		}
 		c, args, err := s.prepare(ctx, t, in)
 		if err != nil {
@@ -233,7 +254,9 @@ func bindInvocation(item *op.Operation, s scope, t task, required []string, fiel
 		}
 		defer c.files.Close()
 		var doc map[string]any
-		if t.direct != nil {
+		if inspection(t.path) {
+			doc, err = c.inspect(id)
+		} else if t.direct != nil {
 			doc, err = c.directResult(id)
 		} else {
 			doc, err = invoke(context.WithValue(ctx, invocationKey{}, c), args)
@@ -254,5 +277,5 @@ func bindInvocation(item *op.Operation, s scope, t task, required []string, fiel
 var errArgument = errors.New("invalid operation argument")
 
 func invalid(id string) map[string]any {
-	return map[string]any{"schema": id + ".error.v1", "status": "invalid", "result": nil, "evidence": []any{}, "issues": []any{map[string]string{"code": "invalid_arguments"}}, "next_actions": []any{}}
+	return map[string]any{"schema": resultSchema(id), "status": "invalid", "result": nil, "evidence": []any{}, "issues": []any{map[string]string{"code": "invalid_arguments"}}, "next_actions": []any{}}
 }

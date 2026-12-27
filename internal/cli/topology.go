@@ -8,9 +8,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/term"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/assure"

@@ -15,20 +15,19 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/batch"
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/change"
-	ncli "github.com/gatework/netops/cli"
-	nd "github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/disk"
-	"github.com/gatework/netops/store/environment"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/batch"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/change"
+	ncli "github.com/gatework/netops/v2/cli"
+	nd "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/disk"
+	"github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/internal/assure"
@@ -94,6 +93,9 @@ func newCollect(e env) *cobra.Command {
 		Short: "采集交换机运行配置与运行状态到快照目录",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			maxAge, _ := cmd.Flags().GetDuration("max-age")
+			if err := bootstrap.ValidateParallel(parallel); err != nil {
+				return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
+			}
 			if err := ncli.ValidateCollection(true, maxAge); err != nil {
 				return err
 			}
@@ -113,23 +115,20 @@ func newCollect(e env) *cobra.Command {
 			if profile != nil {
 				return collectEnvironment(cmd, e, env, *profile, intentPath, sel, hostSel, output, parallel)
 			}
-			scoped := registered || cmd.Flags().Changed("select") || cmd.Flags().Changed("exclude")
 			explicitHosts := hosts
-			if scoped && intentPath != "" || registered {
-				// With selectors the configured intent bounds the collection.
+			if intentPath != "" || registered {
+				// Explicit hosts always intersect the inventory, even without --select.
 				explicitHosts = nil
-			} else if len(hosts) > 0 && !cmd.Flags().Changed("intent") {
-				intentPath = ""
 			}
 			dryRun, _ := cmd.Flags().GetBool("dry-run")
 			if dryRun && intentPath == "" && len(explicitHosts) == 0 {
 				return previewCollection(cmd, nil)
 			}
-			targets, err := collectTargets(intentPath, explicitHosts)
+			targets, err := collectTargets(cmd.Context(), intentPath, explicitHosts)
 			if err != nil {
 				return err
 			}
-			targets = slices.DeleteFunc(targets, func(d nd.Device) bool { return !sel.Match(d) || scoped && !hostSel.Match(d) })
+			targets = slices.DeleteFunc(targets, func(d nd.Device) bool { return !sel.Match(d) || !hostSel.Match(d) })
 			if dryRun {
 				return previewCollection(cmd, targets)
 			}
@@ -162,10 +161,10 @@ func lazyCollector(ctx context.Context, e env, ssh bootstrap.SSH) inventory.Coll
 		}
 		return ssh.Collector(creds)
 	})
-	return func(ctx context.Context, d nd.Device) (capture.Capture, error) {
+	return func(ctx context.Context, d nd.Device) (inventory.Observation, error) {
 		fetch, err := open()
 		if err != nil {
-			return capture.Capture{}, err
+			return inventory.Observation{}, err
 		}
 		return fetch(ctx, d)
 	}
@@ -206,7 +205,7 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 	}
 	started := time.Now().UTC()
 	maxAge, _ := cmd.Flags().GetDuration("max-age")
-	reuse, err := collectionReuse(cmd.Context(), e, targets, output, started, maxAge)
+	reuse, err := collectionReuse(cmd.Context(), e, targets, started, maxAge)
 	if err != nil {
 		return err
 	}
@@ -224,12 +223,18 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 			progress.Finish(r.Device.Mgmt, r.State == batch.StateSucceeded)
 		}
 	}
-	results, err := inventory.Collect(cmd.Context(), targets, st.Root(), workers, events, reuse, fetch)
+	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
+	name := e.environmentName
+	if name == "" {
+		name = layout.EnvironmentName(nil)
+	}
+	results, err := inventory.Collect(cmd.Context(), targets, st.Root(), name, workers, events, reuse, fetch)
+	// Diagnostic delivery is independent of device receipts. A broken
+	// progress stream must not orphan the captures that just completed.
+	var progressErr error
 	if progress != nil {
 		progress.Close()
-		if writeErr := progress.Err(); writeErr != nil {
-			return writeErr
-		}
+		progressErr = progress.Err()
 	}
 	if err != nil && len(results) == 0 {
 		return err
@@ -244,22 +249,20 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 		Receipts []cache.Receipt           `json:"receipts"`
 	}{started, time.Now().UTC(), results, collectionReceipts(results)})
 	if saveErr != nil {
-		return errors.Join(err, saveErr)
+		return errors.Join(err, saveErr, progressErr)
 	}
-	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
 	if root := layout.DataRoot(); root != "" {
 		collection := environment.NewCollection("fabric", started)
 		collection.Finished = time.Now().UTC()
-		name := e.environmentName
-		if name == "" {
-			name = layout.EnvironmentName(nil)
-		}
 		if saveErr := environment.PublishStream(persist, root, name, collection, fabricMembers(persist, collection.ID, st.Root(), results)); saveErr != nil {
-			return errors.Join(err, saveErr)
+			return errors.Join(err, saveErr, progressErr)
 		}
 		e.collectionID = collection.ID
+		for i := range results {
+			results[i].Receipt.BatchStored = true
+		}
 	}
-	return errors.Join(err, reportCollection(cmd, e, st.Root(), results))
+	return errors.Join(err, reportCollection(cmd, e, st.Root(), results), progressErr)
 }
 
 func collectionReceipts(results []inventory.CollectResult) []cache.Receipt {
@@ -306,7 +309,7 @@ func reportCollection(cmd *cobra.Command, e env, path string, results []inventor
 	return nil
 }
 
-func collectTargets(intentPath string, hosts []string) ([]nd.Device, error) {
+func collectTargets(ctx context.Context, intentPath string, hosts []string) ([]nd.Device, error) {
 	targets := make(map[netip.Addr]nd.Device, len(hosts))
 	for _, h := range hosts {
 		a, err := netip.ParseAddr(h)
@@ -315,7 +318,7 @@ func collectTargets(intentPath string, hosts []string) ([]nd.Device, error) {
 		}
 		targets[a] = bootstrap.Switch(a)
 	}
-	in, err := bootstrap.ReadIntent(intentPath)
+	in, err := bootstrap.ReadIntent(ctx, intentPath)
 	if err != nil {
 		return nil, err
 	}
@@ -356,7 +359,7 @@ func (f *fleetFlags) bindInputs(c *cobra.Command) {
 
 // load reads the snapshot; dims limits parsing (nil reads everything).
 func (f *fleetFlags) load(cmd *cobra.Command, e env, dims []evidence.Dimension, partial bool) (*inventory.Fleet, error) {
-	in, err := bootstrap.ReadIntent(f.intent)
+	in, err := bootstrap.ReadIntent(cmd.Context(), f.intent)
 	if err != nil {
 		return nil, err
 	}
@@ -405,7 +408,7 @@ func (f *fleetReadFlags) query(e env, dims []evidence.Dimension, render func(*co
 		if !jsonRequested(cmd) {
 			reportFreshness(e.stderr, fleet.Freshness)
 		}
-		if readErr != nil && len(fleet.Switches) == 0 {
+		if readErr != nil && len(fleet.Switches) == 0 && fleet.Intent == nil {
 			if jsonRequested(cmd) {
 				if err := ncli.WriteCommandResult(cmd, nil, fleet.Freshness); err != nil {
 					return err
@@ -441,10 +444,10 @@ func checkCommand(e env, fixed bool) *cobra.Command {
 		RunE: ff.query(e, nil, func(cmd *cobra.Command, _ []string, fleet *inventory.Fleet) error {
 			var err error
 			req := assure.CheckRequest{Fleet: fleet, Region: region}
-			if req.Baseline, err = bootstrap.ReadBaseline(basePath); err != nil {
+			if req.Baseline, err = bootstrap.ReadBaseline(cmd.Context(), basePath); err != nil {
 				return err
 			}
-			if req.Policy, err = bootstrap.ReadPolicy(policyPath); err != nil {
+			if req.Policy, err = bootstrap.ReadPolicy(cmd.Context(), policyPath); err != nil {
 				return err
 			}
 			if prevPath != "" {
@@ -630,7 +633,10 @@ func (f *changeOptions) plan(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	base, err := bootstrap.ReadBaseline(f.baseline)
+	if err := bindFleet(cmd.Context(), e, fleet, e.sets[f.fleet.snapshot]); err != nil {
+		return err
+	}
+	base, err := bootstrap.ReadBaseline(cmd.Context(), f.baseline)
 	if err != nil {
 		return err
 	}
@@ -639,9 +645,13 @@ func (f *changeOptions) plan(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
+	procedure, err := bootstrap.SaveProcedure(f.save)
+	if err != nil {
+		return err
+	}
 	b, err := review.PlanContext(cmd.Context(), review.PlanRequest{
 		Fleet: fleet, Snapshot: snapshotDigest(f.fleet.snapshot), Baseline: base, Region: f.region, Switches: f.switches,
-		Prune: f.prune, Save: f.save, Strategy: f.strategy, Now: now, Change: rec,
+		Prune: f.prune, SaveProcedure: procedure, Strategy: f.strategy, Now: now, Change: rec,
 	})
 	if err != nil {
 		return err
@@ -666,7 +676,7 @@ func (f *changeOptions) plan(cmd *cobra.Command, e env) error {
 	if err := review.WriteBundle(cmd.Context(), st, b); err != nil {
 		return err
 	}
-	if err := e.indexChange(cmd.Context(), b.ID, "", ""); err != nil {
+	if err := e.indexSavedPlan(cmd, b.ID); err != nil {
 		return err
 	}
 	if machine {
@@ -696,9 +706,10 @@ func snapshotDigest(dir string) evidence.Digest {
 func reviewBundle(b *review.Bundle) any {
 	type reviewed struct {
 		*review.Bundle
-		Steps []change.Envelope `json:"steps"`
+		Steps    []change.Envelope `json:"steps"`
+		RiskCode string            `json:"risk_code"`
 	}
-	r := reviewed{Bundle: b}
+	r := reviewed{Bundle: b, RiskCode: b.Risk.Class.Code()}
 	for _, it := range b.Items {
 		e, _ := it.Plan.Envelope()
 		r.Steps = append(r.Steps, e)
@@ -720,6 +731,9 @@ func printBundle(e env, b *review.Bundle) {
 		_, _ = fmt.Fprintf(w, "\n第 %d 批（%s）\n", wave.Index, wave.Label)
 		for _, m := range wave.Switches {
 			it, _ := b.Item(m.Name)
+			if it.SaveProcedure != "" {
+				_, _ = fmt.Fprintf(w, "  %s 保存规程 %s\n", m.Name, it.SaveProcedure)
+			}
 			var parts []string
 			for k, n := range it.Summary {
 				parts = append(parts, fmt.Sprintf("%s×%d", k, n))
@@ -729,55 +743,10 @@ func printBundle(e env, b *review.Bundle) {
 	}
 }
 
-// filterCheck keeps the findings about one switch and at or above a
-// severity. Rule outcomes stay, so coverage is still reported.
-func filterCheck(rep check.Report, fleet *inventory.Fleet, only, minSeverity string) (check.Report, error) {
-	floor := assess.SeverityUnset
-	if minSeverity != "" {
-		s, err := assess.ParseSeverity(minSeverity)
-		if err != nil {
-			return rep, exit(ExitError, "--severity %q 无效，可选 critical、high、medium、low、info", minSeverity)
-		}
-		floor = s
+func filterCheck(rep check.Report, f *inventory.Fleet, only, severity string) (check.Report, error) {
+	view, err := assure.FilterCheck(rep, f, only, severity)
+	if err != nil {
+		return rep, exit(ExitError, "%v", err)
 	}
-	key := ""
-	if only != "" {
-		sw, err := fleet.Switch(only)
-		if err != nil {
-			return rep, exit(ExitError, "%v（可用 Tab 补全交换机名）", err)
-		}
-		key = sw.Key()
-	}
-	if floor == assess.SeverityUnset && only == "" {
-		return rep, nil
-	}
-	keep := func(name string, a assess.Assessment, switchLevel bool) assess.Assessment {
-		var fs []assess.Finding
-		for _, f := range a.Findings {
-			if f.Severity < floor {
-				continue
-			}
-			if only != "" && !(switchLevel && name == key) && !assure.Names(f.Subject, only) {
-				continue
-			}
-			fs = append(fs, f)
-		}
-		a.Findings = fs
-		a.Counts = map[assess.Severity]int{}
-		for _, f := range fs {
-			a.Counts[f.Severity]++
-		}
-		return a
-	}
-	out := check.Report{Fabrics: map[string]assess.Assessment{}, Switches: map[string]assess.Assessment{}}
-	for name, a := range rep.Fabrics {
-		out.Fabrics[name] = keep(name, a, false)
-	}
-	for name, a := range rep.Switches {
-		if only != "" && name != key {
-			continue
-		}
-		out.Switches[name] = keep(name, a, true)
-	}
-	return out, nil
+	return view, nil
 }

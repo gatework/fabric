@@ -3,7 +3,7 @@ package provision
 import (
 	"fmt"
 
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/set"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/internal/numbering"
@@ -45,18 +45,14 @@ func (q AddTenant) Apply(in *fabric.Intent, obs *Observation) (Result, error) {
 		}
 	}
 	if vni == 0 {
-		pool := defaultL3VNIs()
-		if r.Underlay != nil && r.Underlay.Pools.L3VNIs != nil {
-			pool = *r.Underlay.Pools.L3VNIs
-		}
-		v, err := numbering.Lowest(pool, used)
+		v, err := numbering.Lowest(l3vniPool(r), used)
 		if err != nil {
 			return res, err
 		}
 		vni = fabric.VNI(v)
 		res.allocate("l3vni", vni)
 	}
-	r.Tenants = append(r.Tenants, &fabric.Tenant{Name: q.Name, L3VNI: vni, VLAN: vlan})
+	r.Tenants = append(r.Tenants, &fabric.Tenant{Placement: fabric.PlaceAll, Name: q.Name, L3VNI: vni, VLAN: vlan})
 	res.change("tenants["+q.Name+"]", "新增租户 %s：L3VNI %s，核心 VLAN %s", q.Name, vni, vlan)
 	for _, s := range r.VTEPs() {
 		res.affect(s.Name)

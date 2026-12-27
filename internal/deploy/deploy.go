@@ -12,14 +12,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/change"
-	ndevice "github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/lease"
-	"github.com/gatework/netops/ops"
-	nrollout "github.com/gatework/netops/rollout"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/change"
+	ndevice "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/lease"
+	"github.com/gatework/netops/v2/ops"
+	nrollout "github.com/gatework/netops/v2/rollout"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -37,8 +37,8 @@ type Switch interface {
 	Read(ctx context.Context) (*device.Config, error)
 	// CheckpointFor and Save must compare the running fingerprint on
 	// their own session before issuing the respective device operation.
-	CheckpointFor(ctx context.Context, name string, baseline evidence.Digest, commands []change.Command, save bool) (*device.Config, error)
-	Save(ctx context.Context, verified evidence.Digest) error
+	CheckpointFor(ctx context.Context, name string, baseline evidence.Digest, commands []change.Command, procedure evidence.Digest) (*device.Config, error)
+	Save(ctx context.Context, verified, procedure evidence.Digest) (ops.SaveReceipt, error)
 	// Apply lends one session to netops apply and reports the operation
 	// and close errors separately.
 	Apply(ctx context.Context, run func(context.Context, apply.Session[*device.Config]) error) (opErr, closeErr error)
@@ -69,20 +69,21 @@ const (
 
 // SwitchResult is one switch's deployment record.
 type SwitchResult struct {
-	Switch                string          `json:"switch"`
-	Started               time.Time       `json:"started"`
-	Ended                 time.Time       `json:"ended"`
-	Before                *rollout.Health `json:"health_before,omitempty"`
-	After                 *rollout.Health `json:"health_after,omitempty"`
-	Mgmt                  string          `json:"mgmt"`
-	Wave                  int             `json:"wave"`
-	Outcome               Outcome         `json:"outcome"`
-	Checkpoint            string          `json:"checkpoint,omitempty"`
-	CheckpointFingerprint string          `json:"checkpoint_fingerprint,omitempty"`
-	Lost                  []string        `json:"lost,omitempty"`
-	Saved                 bool            `json:"saved,omitempty"`
-	Detail                string          `json:"detail,omitempty"`
-	Record                *apply.Record   `json:"state,omitempty"`
+	Switch                string           `json:"switch"`
+	Started               time.Time        `json:"started"`
+	Ended                 time.Time        `json:"ended"`
+	Before                *rollout.Health  `json:"health_before,omitempty"`
+	After                 *rollout.Health  `json:"health_after,omitempty"`
+	Mgmt                  string           `json:"mgmt"`
+	Wave                  int              `json:"wave"`
+	Outcome               Outcome          `json:"outcome"`
+	Checkpoint            string           `json:"checkpoint,omitempty"`
+	CheckpointFingerprint string           `json:"checkpoint_fingerprint,omitempty"`
+	Lost                  []string         `json:"lost,omitempty"`
+	SaveReceipt           *ops.SaveReceipt `json:"save_receipt,omitempty"`
+	Saved                 bool             `json:"saved,omitempty"`
+	Detail                string           `json:"detail,omitempty"`
+	Record                *apply.Record    `json:"state,omitempty"`
 	// observed is also available for a read-only satisfied attempt.
 	observed evidence.Digest
 }
@@ -133,8 +134,8 @@ type Request struct {
 	// Authorize, when set, must allow every switch of the bundle before
 	// any device is contacted; one refusal refuses the bundle.
 	Authorize func(ndevice.Device) error
-	// Reauthorize runs on the reviewed item before each write, after the
-	// durable intent. It must be safe for concurrent wave members.
+	// Reauthorize runs for the whole wave before dialing and again before
+	// each write after the durable intent. It must be safe for concurrent wave members.
 	Reauthorize func(ndevice.Device) error
 	// ApproveRestore confirms the full recovery bundle digest for the
 	// authenticated holder, who must be independent of its requester.
@@ -165,6 +166,9 @@ func Deploy(ctx context.Context, req Request) (rep Report) {
 	if req.Now == nil {
 		req.Now = time.Now
 	}
+	if req.Bundle == nil {
+		return Report{Attempt: req.Attempt, Denied: []string{"missing reviewed plan"}}
+	}
 	rep = Report{Attempt: req.Attempt, Bundle: req.Bundle.ID, Change: req.Bundle.Change, Risk: req.Bundle.Risk, Started: req.Now()}
 	defer func() { rep.Ended = req.Now() }()
 	gate := req.Gate
@@ -175,6 +179,10 @@ func Deploy(ctx context.Context, req Request) (rep Report) {
 	}
 	if err := errors.Join(req.Bundle.RefusalError(), req.Bundle.Validate()); err != nil {
 		rep.Denied = []string{err.Error()}
+		return rep
+	}
+	if req.Bundle.ExecutionOwner != "cli" {
+		rep.Denied = []string{"CLI execution ownership missing or conflicting"}
 		return rep
 	}
 	if req.Logger == nil {
@@ -197,7 +205,7 @@ func Deploy(ctx context.Context, req Request) (rep Report) {
 		req.Holder.Purpose = cmp.Or(req.Attempt, req.Holder.Purpose, req.Bundle.ID) + "/" + rand.Text()
 	}
 	pending, _, err := ops.RunWaves(ctx, req.Bundle.Waves, nrollout.Strategy{}, func(ctx context.Context, w rollout.Wave) (int, error) {
-		if err := req.checkWindow(); err != nil {
+		if err := req.checkWave(w); err != nil {
 			rep.StoppedAt = w.Index
 			for _, m := range w.Switches {
 				rep.Results = append(rep.Results, SwitchResult{Switch: m.Name, Mgmt: req.itemsByName[m.Name].Mgmt,
@@ -237,6 +245,22 @@ func Deploy(ctx context.Context, req Request) (rep Report) {
 	return rep
 }
 
+// Validate the whole wave before contacting any member. Each native step
+// repeats the check through apply.Attempt after its intent is durable.
+func (req Request) checkWave(w rollout.Wave) error {
+	if err := req.checkWindow(); err != nil {
+		return err
+	}
+	if req.Reauthorize != nil {
+		for _, member := range w.Switches {
+			if err := req.Reauthorize(ItemDevice(req.itemsByName[member.Name])); err != nil {
+				return failure.New(failure.CodeRejected, "wave authorization")
+			}
+		}
+	}
+	return nil
+}
+
 func (req Request) checkWindow() error {
 	gate := req.Gate
 	gate.Now = req.Now()
@@ -250,9 +274,17 @@ func runWave(ctx context.Context, req Request, w rollout.Wave) []SwitchResult {
 	for i, m := range w.Switches {
 		wg.Go(func() {
 			it := req.itemsByName[m.Name]
+			started := time.Now()
+			defer func() {
+				if recover() != nil {
+					// Even the final journal or logger may fail after a write.
+					out[i].Switch, out[i].Wave = m.Name, w.Index
+					out[i].Outcome, out[i].Detail = OutcomeUncertain, string(failure.CodeInternal)
+				}
+			}()
 			out[i] = deploySwitch(ctx, req, it)
 			out[i].Wave = w.Index
-			req.Logger.InfoContext(ctx, "switch deployed", "switch", m.Name, "wave", w.Index, "outcome", out[i].Outcome)
+			req.Logger.InfoContext(ctx, "deployment", "stage", "switch_finished", "attempt", req.Attempt, "wave", w.Index, "member", i+1, "plan_id", req.Bundle.ID, "environment", req.Bundle.Environment, "device_key", it.Plan.Target().ID, "duration_ms", time.Since(started).Milliseconds(), "outcome", out[i].Outcome)
 		})
 	}
 	wg.Wait()
@@ -319,9 +351,10 @@ func deploySwitch(ctx context.Context, req Request, it *review.Item) (res Switch
 		return res
 	}
 	state := memberAttempt{attempt: a, stage: apply.StagePrecheck}
-	err = state.deploy(ctx, req, it, &res)
+	err = state.run(ctx, req, it, &res)
 	rec, finalErr := a.Finalize(ctx, state.stage, err, state.closeErr)
 	res.Record = &rec
+	res.SaveReceipt = rec.Clone().SaveReceipt
 	// Save may succeed before a journal ACK fails. Only the durable final
 	// record establishes that it completed, without retrying the device save.
 	res.Saved = !rec.Unconfirmed && saved(rec)
@@ -341,6 +374,18 @@ type memberAttempt struct {
 	attempt  *apply.Attempt[*device.Config]
 	stage    apply.Stage
 	closeErr error
+}
+
+// Stop at the worker boundary but still finalize the journal. Finalize
+// distinguishes preflight failures from an outstanding or acknowledged write.
+func (m *memberAttempt) run(ctx context.Context, req Request, it *review.Item, res *SwitchResult) (err error) {
+	defer func() {
+		if recover() != nil {
+			res.Outcome = ""
+			err = failure.New(failure.CodeInternal, "deploy")
+		}
+	}()
+	return m.deploy(ctx, req, it, res)
 }
 
 func (m *memberAttempt) deploy(ctx context.Context, req Request, it *review.Item, res *SwitchResult) error {
@@ -451,8 +496,8 @@ func (m *memberAttempt) execute(ctx context.Context, req Request, it *review.Ite
 	}
 	if req.Bundle.Save {
 		m.stage = apply.StageSave
-		if err := m.attempt.Save(ctx, func(ctx context.Context) error {
-			return sw.Save(ctx, rec.Observed)
+		if err := m.attempt.SaveWithReceipt(ctx, func(ctx context.Context) (ops.SaveReceipt, error) {
+			return sw.Save(ctx, rec.Observed, it.SaveProcedure)
 		}); err != nil {
 			res.Outcome = OutcomeSaveFailed
 			return err
@@ -464,7 +509,7 @@ func (m *memberAttempt) execute(ctx context.Context, req Request, it *review.Ite
 
 func (m *memberAttempt) checkHealth(ctx context.Context, req Request, it *review.Item, res *SwitchResult, after rollout.Health) error {
 	m.stage = apply.StageHealth
-	res.After, res.Lost = &after, healthLoss(it, *res.Before, after)
+	res.After, res.Lost = &after, it.Services.Check(*res.Before, after)
 	if req.Bundle.RestoreHealth != nil {
 		res.Lost = append(res.Lost, rollout.Gate(*req.Bundle.RestoreHealth, after)...)
 	}
@@ -494,7 +539,7 @@ func (m *memberAttempt) prepare(ctx context.Context, req Request, it *review.Ite
 	m.stage = apply.StageCheckpoint
 	if err := m.attempt.Checkpoint(ctx, name, func(ctx context.Context) error {
 		var err error
-		cfg, err = sw.CheckpointFor(ctx, name, it.Plan.Baseline(), it.Plan.Commands(), req.Bundle.Save)
+		cfg, err = sw.CheckpointFor(ctx, name, it.Plan.Baseline(), it.Plan.Commands(), it.SaveProcedure)
 		if errors.Is(err, change.ErrDrifted) {
 			res.Outcome = OutcomeDrifted
 		}

@@ -123,6 +123,9 @@ func (f *assignFlags) runAssign(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
+	if err := bindFleet(ctx, e, fleet, e.sets[f.snapshot]); err != nil {
+		return err
+	}
 	out, err := review.PrepareAssignment(ctx, fleet, snapshotDigest(f.snapshot), sheet, record, now)
 	if err != nil {
 		if errors.Is(err, fabric.ErrInvalid) {

@@ -7,11 +7,12 @@ import (
 	"errors"
 	"net/netip"
 	"slices"
+	"strings"
 	"time"
 
-	"github.com/gatework/netops/change"
-	netdevice "github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/change"
+	netdevice "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -57,7 +58,7 @@ type Source struct{ value source }
 
 // NewSource refuses ambiguous mappings, infrastructure VLANs and multiple addresses.
 func NewSource(sw *device.Switch, vni fabric.VNI) (Source, error) {
-	if !eligible(sw) || !vni.Valid() || !eligibleVNI(sw.Config, vni) {
+	if !eligible(sw) || !validScopeName(sw.Region) || !vni.Valid() || !eligibleVNI(sw.Config, vni) {
 		return Source{}, ErrSource
 	}
 	cfg := sw.Config
@@ -68,7 +69,7 @@ func NewSource(sw *device.Switch, vni fabric.VNI) (Source, error) {
 	svi := cfg.Interfaces[ids[0].SVI()]
 	addr, ok := svi.Primary()
 	if !ok || !addr.Addr().Is4() || !addr.Addr().IsGlobalUnicast() || len(svi.Addresses) != 1 || len(svi.Secondary) != 0 ||
-		svi.VRF == "" || !svi.Anycast || svi.Admin == device.AdminDown || len(svi.Unsupported) != 0 {
+		!validScopeName(svi.VRF) || !svi.Anycast || svi.Admin == device.AdminDown || len(svi.Unsupported) != 0 {
 		return Source{}, ErrSource
 	}
 	return Source{value: source{
@@ -152,8 +153,12 @@ func PlanIncrement(ctx context.Context, r Increment) (Candidate, error) {
 	return c, nil
 }
 
+func validScopeName(name string) bool {
+	return name != "" && strings.TrimSpace(name) == name
+}
+
 func (s source) valid() bool {
-	return s.ID != "" && s.Mgmt.IsGlobalUnicast() && s.VNI.Valid() && s.VRF != "" && s.Address.IsValid() &&
+	return s.ID != "" && s.Mgmt.IsGlobalUnicast() && s.VNI.Valid() && validScopeName(s.Region) && validScopeName(s.VRF) && s.Address.IsValid() &&
 		s.Address.Addr().Is4() && s.Address.Addr().IsGlobalUnicast() && s.Hostname != "" && s.Fingerprint.Valid()
 }
 

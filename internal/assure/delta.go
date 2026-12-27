@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 
 	"github.com/gatework/net-connector/profiles"
-	"github.com/gatework/netops/cache"
-	nd "github.com/gatework/netops/device"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/cache"
+	nd "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -49,7 +49,7 @@ func Diff(ctx context.Context, req DiffRequest) (delta.Report, error) {
 	} else {
 		textB = after.RunningConfigs()
 	}
-	byKey, order := pairSwitches(before, after, req.Current != nil)
+	byKey, order := pairSwitches(before, after)
 	var pairs []delta.Pair
 	for _, k := range order {
 		p := byKey[k]
@@ -88,26 +88,40 @@ func Diff(ctx context.Context, req DiffRequest) (delta.Report, error) {
 	return delta.Compare(from, to, pairs), nil
 }
 
-func pairSwitches(before, after *inventory.Fleet, useIdentity bool) (map[string]*delta.Pair, []string) {
-	// A replacement device may reuse an address. Pair named inventory observations
-	// by their persistent identities, including the management view.
-	identities := func(f *inventory.Fleet) map[string]string {
-		keys := map[string]string{}
-		if useIdentity {
-			for _, fr := range f.Freshness {
-				d := fr.Device
-				keys[d.Mgmt.String()] = cache.DeviceKey(d, d.Labels["view"])
-			}
+// identityKeys excludes display names. Renames are comparable, while a
+// replacement switch or a changed logical view starts a separate history.
+func identityKeys(f *inventory.Fleet) map[string]string {
+	keys := make(map[string]string, len(f.Freshness))
+	for _, fr := range f.Freshness {
+		d := fr.Device
+		if d.ID == "" || !d.Mgmt.IsValid() || d.Platform == "" || fr.Receipt != nil && fr.Receipt.Identity == cache.IdentityMismatch {
+			continue
 		}
-		return keys
+		keys[d.Mgmt.String()] = f.SourceEnvironment + "\x00" + cache.DeviceKey(d, d.Labels["view"])
 	}
-	oldKeys, newKeys := identities(before), identities(after)
+	return keys
+}
+
+// A missing comparison must remain a coverage gap in the regression rules.
+func previousSwitches(before, after *inventory.Fleet) map[string]*device.Switch {
+	oldKeys, newKeys := identityKeys(before), identityKeys(after)
+	previous := before.ByKey()
+	for k := range previous {
+		if oldKeys[k] == "" || oldKeys[k] != newKeys[k] {
+			delete(previous, k)
+		}
+	}
+	return previous
+}
+
+func pairSwitches(before, after *inventory.Fleet) (map[string]*delta.Pair, []string) {
+	oldKeys, newKeys := identityKeys(before), identityKeys(after)
 	byKey := map[string]*delta.Pair{}
 	var order []string
 	add := func(sw *device.Switch, later bool, ids map[string]string) {
-		k := sw.Key()
-		if id, ok := ids[k]; ok {
-			k = id
+		k := ids[sw.Key()]
+		if k == "" {
+			k = fmt.Sprintf("unbound:%t:%s", later, sw.Key())
 		}
 		p, ok := byKey[k]
 		if !ok {

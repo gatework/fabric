@@ -2,13 +2,13 @@ package capacity
 
 import (
 	"math"
+	"math/bits"
 	"net/netip"
 	"strings"
 
-	"github.com/gatework/netops/set"
-
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/internal/provision"
 )
 
 // Usage is used out of total. A negative Used or a zero Total denotes unknown utilization.
@@ -85,7 +85,7 @@ func scale(sw *device.Switch, lim Limits) Switch {
 	eth, pcs := 0, 0
 	ports := sw.State.PortIndex()
 	interfacesKnown := sw.Has(device.DimInterfaces)
-	macsKnown := sw.Has(device.DimMACs)
+	idleEvidence := sw.Has(device.DimMACs) && sw.Has(device.DimPortChannels) && sw.Has(device.DimCDP)
 	for name, i := range cfg.Interfaces {
 		switch i.Kind {
 		case device.KindEthernet:
@@ -99,7 +99,7 @@ func scale(sw *device.Switch, lim Limits) Switch {
 				s.PortsUp++
 			case i.Reserved() || st.PortChannel != 0 || ports.Member(name) || ports.HasNeighbor(name) || ports.LearnedOn(name) > 0:
 				s.PortsReserved++
-			case interfacesKnown && observed && st.Disconnected() && macsKnown:
+			case interfacesKnown && observed && st.Disconnected() && idleEvidence:
 				s.PortsIdle++
 			default:
 				s.PortsUnknown++
@@ -125,121 +125,56 @@ func scale(sw *device.Switch, lim Limits) Switch {
 	return s
 }
 
-func hosts(p fabric.Prefix) int {
-	if !p.IsValid() {
-		return 0
-	}
-	bits := p.Addr().BitLen() - p.Bits()
-	if bits >= 31 {
-		return math.MaxInt32
-	}
-	return max(1<<bits-1, 0)
-}
-
-func inPool(p fabric.Prefix, addrs []netip.Addr) int {
-	n := 0
-	for _, a := range addrs {
-		if p.IsValid() && p.Contains(a) {
-			n++
-		}
-	}
-	return n
-}
-
 func pools(r *fabric.Region, switches []*device.Switch) []Usage {
-	out := []Usage{vlanPool(r)}
-	if u := l3vniPool(r); u.Used > 0 || (r.Underlay != nil && r.Underlay.Pools.L3VNIs != nil) {
-		out = append(out, u)
+	claims := provision.NewObservation(switches).Reserved(r)
+	usage := func(name string, counts provision.PoolUsage) Usage {
+		return Usage{Name: name, Used: counts.Used, Total: counts.Total}
+	}
+	out := []Usage{usage("VLAN", claims.VLANs)}
+	if claims.L3VNIs.Used > 0 || r.Underlay != nil && r.Underlay.Pools.L3VNIs != nil {
+		out = append(out, usage("L3VNI", claims.L3VNIs))
 	}
 	if u := r.Underlay; u != nil {
-		var ids, vteps, anycast []netip.Addr
-		for _, s := range r.Switches {
-			ids = append(ids, s.RouterID.Addr)
-			vteps = append(vteps, s.VTEP.Addr)
-		}
-		for _, p := range r.VPCPairs {
-			anycast = append(anycast, p.AnycastVTEP.Addr)
+		anycast := u.Pools.AnycastVTEP
+		if !anycast.IsValid() {
+			anycast = u.Pools.VTEP
 		}
 		out = append(out,
-			Usage{Name: "router-id 地址池", Used: inPool(u.Pools.RouterID, ids), Total: hosts(u.Pools.RouterID)},
-			Usage{Name: "VTEP 地址池", Used: inPool(u.Pools.VTEP, vteps), Total: hosts(u.Pools.VTEP)},
-			Usage{Name: "anycast VTEP 地址池", Used: inPool(u.Pools.AnycastVTEP, anycast), Total: hosts(u.Pools.AnycastVTEP)},
-			linkPool(r),
+			addressPool("router-id 地址池", u.Pools.RouterID, 0, claims.Addresses),
+			addressPool("VTEP 地址池", u.Pools.VTEP, 0, claims.Addresses),
+			addressPool("anycast VTEP 地址池", anycast, 0, claims.Addresses),
+			addressPool("互联子网", u.Pools.Links, u.LinkPrefix, claims.Addresses),
 		)
 	}
-	out = append(out, Usage{Name: "vPC 域号", Used: len(r.VPCPairs), Total: 1000}, portChannelPool(r, switches))
-	return out
+	return append(out, usage("vPC 域号", claims.VPCDomains), usage("port-channel 编号（单机最多）", claims.PortChannels))
 }
 
-func size16(s set.Set[uint16]) int {
-	n, _ := s.Size()
-	return int(n)
-}
-
-func vlanPool(r *fabric.Region) Usage {
-	pool := set.New(set.Range[uint16]{Min: 2, Max: 3967})
-	if r.Underlay != nil && r.Underlay.Pools.VLANs != nil {
-		pool = *r.Underlay.Pools.VLANs
+// Hosts exclude the network address. Subnet allocation excludes an entire
+// aligned link block whenever even one of its addresses is already claimed.
+func addressPool(name string, pool fabric.Prefix, prefix int, addresses []netip.Addr) Usage {
+	u := Usage{Name: name}
+	if !pool.IsValid() {
+		return u
 	}
-	var used set.Builder[uint16]
-	for _, n := range r.Networks {
-		used.Add(uint16(n.VLAN), uint16(n.VLAN))
+	host := prefix == 0
+	if host {
+		prefix = pool.Addr().BitLen()
 	}
-	for _, t := range r.Tenants {
-		used.Add(uint16(t.VLAN), uint16(t.VLAN))
+	width := prefix - pool.Bits()
+	if width < 0 || width >= bits.UintSize-1 || prefix > pool.Addr().BitLen() {
+		return u
 	}
-	return Usage{Name: "VLAN", Used: size16(pool.Intersection(used.Build())), Total: size16(pool)}
-}
-
-func l3vniPool(r *fabric.Region) Usage {
-	pool := set.New(set.Range[uint32]{Min: 50000, Max: 59999})
-	if r.Underlay != nil && r.Underlay.Pools.L3VNIs != nil {
-		pool = *r.Underlay.Pools.L3VNIs
+	u.Total = 1 << width
+	if host {
+		u.Total--
 	}
-	used := 0
-	for _, t := range r.Tenants {
-		if pool.Contains(uint32(t.L3VNI)) {
-			used++
+	network := pool.Masked().Addr()
+	used := map[netip.Prefix]struct{}{}
+	for _, addr := range addresses {
+		if pool.Contains(addr) && (!host || addr != network) {
+			used[netip.PrefixFrom(addr, prefix).Masked()] = struct{}{}
 		}
 	}
-	n, _ := pool.Size()
-	return Usage{Name: "L3VNI", Used: used, Total: int(n)}
-}
-
-func linkPool(r *fabric.Region) Usage {
-	u := r.Underlay
-	total := 0
-	if u.Pools.Links.IsValid() && u.LinkPrefix >= u.Pools.Links.Bits() {
-		total = 1 << (u.LinkPrefix - u.Pools.Links.Bits())
-	}
-	used := 0
-	for _, l := range r.Links {
-		if u.Pools.Links.IsValid() && u.Pools.Links.Contains(l.A.Address.Addr()) {
-			used++
-		}
-	}
-	return Usage{Name: "互联子网", Used: used, Total: total}
-}
-
-// portChannelPool counts the largest number of bundles any one switch uses
-// against the numbering pool.
-func portChannelPool(r *fabric.Region, switches []*device.Switch) Usage {
-	total := 4096
-	if r.Underlay != nil && r.Underlay.Pools.PortChannels != nil {
-		total = size16(*r.Underlay.Pools.PortChannels)
-	}
-	most := 0
-	for _, sw := range switches {
-		if sw.Config == nil {
-			continue
-		}
-		n := 0
-		for _, i := range sw.Config.Interfaces {
-			if i.Kind == device.KindPortChannel {
-				n++
-			}
-		}
-		most = max(most, n)
-	}
-	return Usage{Name: "port-channel 编号（单机最多）", Used: most, Total: total}
+	u.Used = len(used)
+	return u
 }

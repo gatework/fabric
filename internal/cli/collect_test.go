@@ -15,9 +15,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
 
 	inventory "github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/vendors/nxos"
@@ -42,19 +42,19 @@ func TestCollectBatchInterrupted(t *testing.T) {
 	}
 	calls := 0
 	vrf := nxos.RawCaptures()
-	err := collectBatch(cmd, e, targets, t.TempDir(), 1, func(_ context.Context, d device.Device) (capture.Capture, error) {
+	err := collectBatch(cmd, e, targets, t.TempDir(), 1, func(_ context.Context, d device.Device) (inventory.Observation, error) {
 		calls++
 		switch calls {
 		case 1:
-			return capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{
+			return inventory.Observation{Capture: capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{
 				{Command: vrf[0], Raw: "BGP summary information for VRF VXLAN", RecordedAt: time.Now()},
 				{Command: vrf[1], Failure: failure.CodeRejected, Raw: "Invalid command", RecordedAt: time.Now()},
-			}}, nil
+			}}}, nil
 		case 2:
-			return capture.Capture{}, failure.New(failure.CodeUnreachable, "unreachable")
+			return inventory.Observation{}, failure.New(failure.CodeUnreachable, "unreachable")
 		default:
 			cancel()
-			return capture.Capture{}, context.Canceled
+			return inventory.Observation{}, context.Canceled
 		}
 	})
 	if !errors.Is(err, context.Canceled) || calls != 3 || !strings.Contains(diag.String(), "已成功 1 台，未成功完成 3 台（执行中 1，未开始 1，此前失败 1）") {

@@ -12,9 +12,9 @@ import (
 
 	inventory "github.com/gatework/fabric/internal/fleet"
 
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/disk"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/internal/governance"
@@ -78,22 +78,26 @@ func ProvisionContext(ctx context.Context, req ProvisionRequest) (*Provisioned, 
 			present[sw.Name] = true
 		}
 	}
-	var observed []string
+	var required []string
 	for _, name := range res.Affected {
-		if present[name] {
-			observed = append(observed, name)
-		} else {
+		if !present[name] {
 			out.Unobserved = append(out.Unobserved, name)
+			// A newly declared switch has no prior running state. Existing
+			// members are still required, including its uplink peers.
+			if _, _, existed := req.Intent.Locate(name); !existed {
+				continue
+			}
 		}
+		required = append(required, name)
 	}
 	if len(out.Unobserved) > 0 && (len(res.Reset) > 0 || len(res.RemovedNetworks) > 0 || len(res.RemovedNeighbors) > 0) {
 		return nil, fmt.Errorf("%w: cannot plan partial removal, missing observations for %s", provision.ErrNotFound, strings.Join(out.Unobserved, ", "))
 	}
-	if len(observed) == 0 {
+	if len(required) == 0 {
 		return out, nil
 	}
 	out.Bundle, err = PlanContext(ctx, PlanRequest{
-		Fleet: fleet, Snapshot: req.Snapshot, Switches: observed, Extensions: res.Extensions, Reset: res.Reset, Networks: res.RemovedNetworks,
+		Fleet: fleet, Snapshot: req.Snapshot, Switches: required, Extensions: res.Extensions, Reset: res.Reset, Networks: res.RemovedNetworks,
 		Removed: res.RemovedNeighbors, Now: req.Now, Before: req.Intent, Change: req.Change,
 	})
 	return out, err

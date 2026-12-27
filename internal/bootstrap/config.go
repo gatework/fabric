@@ -7,9 +7,8 @@ import (
 	"path/filepath"
 	"strconv"
 
-	"github.com/gatework/netops/batch"
-
-	nbootstrap "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/v2/batch"
+	nbootstrap "github.com/gatework/netops/v2/bootstrap"
 )
 
 // App is the tool name in the shared gatework layout.
@@ -34,11 +33,37 @@ type Config struct {
 	BackupSnapshot string `yaml:"backup_snapshot,omitempty"`
 
 	// Output roots; each defaults to a directory under
-	// ~/.local/share/gatework/v1/environments/lab/tools/fabric.
+	// ~/.local/share/gatework/v2/environments/lab/tools/fabric.
 	Snapshots string `yaml:"snapshots,omitempty"` // collect --output
 	Plans     string `yaml:"plans,omitempty"`     // plan --output
 	Journal   string `yaml:"journal,omitempty"`   // deploy --journal
 
+}
+
+// ValidateParallel is shared by file and explicit flag validation.
+func ValidateParallel(n int) error {
+	if n < 1 || n > batch.MaxWorkers {
+		return fmt.Errorf("%w: parallel must be between 1 and %d", nbootstrap.ErrConfig, batch.MaxWorkers)
+	}
+	return nil
+}
+
+// DecodeSettings validates explicit values before applying any environment defaults.
+func DecodeSettings(body []byte) (Config, error) {
+	var c Config
+	if err := nbootstrap.DecodeYAML(body, &c); err != nil {
+		return Config{}, err
+	}
+	var keys map[string]any
+	if err := nbootstrap.DecodeYAML(body, &keys); err != nil {
+		return Config{}, err
+	}
+	if _, ok := keys["parallel"]; ok {
+		if err := ValidateParallel(c.Parallel); err != nil {
+			return Config{}, err
+		}
+	}
+	return c, nil
 }
 
 // LoadSettings resolves tool defaults without opening the device credentials file.
@@ -52,6 +77,31 @@ func LoadOperatorSettings(ctx context.Context, environ map[string]string, home, 
 	return loadSettings(ctx, environ, home, "", network, false, true)
 }
 
+func scopedSettings(ctx context.Context, c Config, e nbootstrap.Env, path, environment string, bound bool) (Config, error) {
+	if target := cmp.Or(environment, e.Environ["GATEWORK_ENVIRONMENT"]); !bound && target != "" && c.Network != "" && target != c.Network {
+		return Config{}, fmt.Errorf("%w: environment %q conflicts with %q in settings, choose matching settings or --no-settings", nbootstrap.ErrConfig, target, c.Network)
+	}
+	if bound {
+		owner := c.Network
+		if owner == "" {
+			name, _, _, err := e.SuiteProfile(ctx, "", "")
+			owner = name
+			if err != nil {
+				return Config{}, err
+			}
+		}
+		if owner != environment {
+			// Other namespaces can still parse artifacts and use their own cache.
+			c = Config{}
+		} else {
+			c.Path = path
+		}
+	} else {
+		c.Path = path
+	}
+	return c, nil
+}
+
 func loadSettings(ctx context.Context, environ map[string]string, home, settings, environment string, disabled, bound bool) (Config, error) {
 	e := nbootstrap.Env{App: App, Environ: environ, Home: home}
 	var c Config
@@ -60,29 +110,13 @@ func loadSettings(ctx context.Context, environ map[string]string, home, settings
 		return Config{}, err
 	}
 	if document.Path != "" {
-		if err := nbootstrap.DecodeYAML(document.Body, &c); err != nil {
+		if c, err = DecodeSettings(document.Body); err != nil {
 			return Config{}, fmt.Errorf("bootstrap: %s: %w", document.Path, err)
 		}
-		if bound {
-			owner := c.Network
-			if owner == "" {
-				owner, _, _, err = e.SuiteProfile(ctx, "", "")
-				if err != nil {
-					return Config{}, err
-				}
-			}
-			if owner != environment {
-				// Other namespaces can still parse artifacts and use their own cache.
-				c = Config{}
-			} else {
-				c.Path = document.Path
-			}
-		} else {
-			c.Path = document.Path
+		c, err = scopedSettings(ctx, c, e, document.Path, environment, bound)
+		if err != nil {
+			return Config{}, err
 		}
-	}
-	if c.Parallel < 0 || c.Parallel > batch.MaxWorkers {
-		return Config{}, fmt.Errorf("%w: parallel must be between 1 and %d", nbootstrap.ErrConfig, batch.MaxWorkers)
 	}
 	base := "."
 	if c.Path != "" {

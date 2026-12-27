@@ -7,9 +7,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/assess"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/assess"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/assure"
@@ -30,7 +30,7 @@ func newSwitchShow(e env) *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: switchArg(e),
 		RunE: ff.query(e, nil, func(cmd *cobra.Command, args []string, fleet *inventory.Fleet) error {
-			base, err := bootstrap.ReadBaseline(basePath)
+			base, err := bootstrap.ReadBaseline(cmd.Context(), basePath)
 			if err != nil {
 				return err
 			}

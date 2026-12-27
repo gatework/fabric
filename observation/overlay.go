@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -119,7 +119,7 @@ func projectOverlay(ctx context.Context, c capture.Capture, sw *device.Switch) (
 		switch {
 		case !exists:
 			e.Absent = sw.Configured() && nxos.Absent(sw.Config, p.Dimension)
-		case !o.OK():
+		case !nxos.UsableOutput(o):
 			e.Status = evidence.StatusFailed
 		default:
 			body := nxos.Text(ctx, o)

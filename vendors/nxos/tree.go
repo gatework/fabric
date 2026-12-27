@@ -3,7 +3,7 @@ package nxos
 import (
 	"strings"
 
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/parse"
 )
 
 // node is one configuration line and the lines indented beneath it.

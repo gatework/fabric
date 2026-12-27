@@ -177,3 +177,69 @@ func TestPruneConsidersRoutingDependenciesTogether(t *testing.T) {
 		})
 	}
 }
+
+func TestResetRequiresOriginalAttachment(t *testing.T) {
+	t.Parallel()
+	const name = "Ethernet1/3"
+	cfg := device.NewConfig()
+	before, after := plan.NewDesired(), plan.NewDesired()
+	before.Ports[name] = plan.PortIntent{Mode: fabric.PortAccess, VLANs: []fabric.VLAN{100}}
+	after.Reset = []string{name}
+	port := device.Interface{Name: name, Kind: device.KindEthernet, Layer2: true, Mode: fabric.PortAccess, AccessVLAN: 100}
+	cfg.Interfaces[name] = port
+	ops, err := plan.Delta(before, after, cfg, plan.Options{})
+	if err != nil || len(ops) != 1 || ops[0].Ref().Kind != plan.KindInterfaceRst {
+		t.Fatalf("owned reset: %v, %v", ops, err)
+	}
+	for _, mutate := range []func(*device.Interface){
+		func(i *device.Interface) { i.AccessVLAN = 200 },
+		func(i *device.Interface) { i.VPC = 12 },
+		func(i *device.Interface) { i.ChannelGroup = 42 },
+		func(i *device.Interface) { i.ACLIn = "protect" },
+		func(i *device.Interface) { i.Description = "new server" },
+		func(i *device.Interface) { i.Routed, i.Layer2 = true, false },
+	} {
+		changed := port
+		mutate(&changed)
+		cfg.Interfaces[name] = changed
+		if got, err := plan.Delta(before, after, cfg, plan.Options{}); !errors.Is(err, plan.ErrUnsafe) || len(got) > 0 {
+			t.Fatalf("reset a repurposed port %+v: %v, %v", changed, got, err)
+		}
+	}
+	cfg.Interfaces[name] = port
+	if _, err := plan.Delta(plan.NewDesired(), after, cfg, plan.Options{}); !errors.Is(err, plan.ErrUnsafe) {
+		t.Fatalf("reset without previous ownership: %v", err)
+	}
+}
+
+func TestRoutedUpdatePreservesUnmanagedInterfaceFields(t *testing.T) {
+	t.Parallel()
+	const name = "Ethernet1/3"
+	cfg := device.NewConfig()
+	address := netip.MustParsePrefix("10.0.0.1/30")
+	cfg.Interfaces[name] = device.Interface{Name: name, Kind: device.KindEthernet, Routed: true, MTU: 1500, Description: "core", ACLOut: "egress", Addresses: []netip.Prefix{address}}
+	have := plan.L3{Routed: true, MTU: 1500, Address: address}
+	want := have
+	want.MTU = 9216
+	ops := []plan.Op{plan.InterfaceOp{Interface: name, Have: &have, Want: &want}}
+	after, err := plan.Simulate(cfg, ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.Untouched(cfg, after, ops); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*device.Interface){
+		func(i *device.Interface) { i.ACLOut = "" },
+		func(i *device.Interface) { i.Description = "" },
+		func(i *device.Interface) { i.Addresses = append(i.Addresses, netip.MustParsePrefix("10.0.0.5/30")) },
+	} {
+		changed := after.Clone()
+		i := changed.Interfaces[name]
+		mutate(&i)
+		changed.Interfaces[name] = i
+		if err := plan.Untouched(cfg, changed, ops); !errors.Is(err, plan.ErrCollateral) {
+			t.Fatalf("overlooked collateral on %s: %+v, %v", name, i, err)
+		}
+	}
+}

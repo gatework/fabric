@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/change"
-	nd "github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/change"
+	nd "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -22,7 +22,7 @@ func leaf(t *testing.T, text string, last byte) *device.Switch {
 	t.Helper()
 	addr := netip.AddrFrom4([4]byte{198, 51, 100, 10 + last})
 	text = strings.Replace(text, "198.51.100.11/24", addr.String()+"/24", 1)
-	sw := &device.Switch{Mgmt: addr, Role: fabric.RoleLeaf}
+	sw := &device.Switch{Mgmt: addr, Role: fabric.RoleLeaf, Region: "west"}
 	if err := observation.Record(t.Context(), sw, device.DimConfig, text); err != nil || !sw.Configured() {
 		t.Fatalf("fixture: %v / %v", err, sw.Issues)
 	}

@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/store"
 
 	"github.com/gatework/fabric/internal/assure"
 	inventory "github.com/gatework/fabric/internal/fleet"
@@ -27,7 +27,7 @@ func TestPlanRefusesIncompleteEvidence(t *testing.T) {
 	t.Parallel()
 	f := fleet(t)
 	f.Switches[0].Config = nil
-	b, err := review.Plan(review.PlanRequest{Fleet: f})
+	b, err := review.Plan(review.PlanRequest{Fleet: f, Switches: leafNames()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func TestPlanNeedsIntent(t *testing.T) {
 	t.Parallel()
 	f := fleet(t)
 	f.Intent = nil
-	if _, err := review.Plan(review.PlanRequest{Fleet: f}); err == nil {
+	if _, err := review.Plan(review.PlanRequest{Fleet: f, Switches: leafNames()}); err == nil {
 		t.Fatal("planned without intent")
 	}
 }

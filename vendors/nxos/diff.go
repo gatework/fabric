@@ -4,9 +4,9 @@ import (
 	"context"
 	"strings"
 
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/diff"
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/diff"
+	"github.com/gatework/netops/v2/parse"
 )
 
 // ConfigDiff compares two running configurations block by block. ACL

@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/failure"
-	shared "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/failure"
+	shared "github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/fabric/adapter/snapshot"
 )

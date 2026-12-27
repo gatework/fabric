@@ -6,8 +6,8 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	shared "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/capture"
+	shared "github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/fabric/vendors/nxos"
 )

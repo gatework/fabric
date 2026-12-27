@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/authz"
-	ndevice "github.com/gatework/netops/device"
-	"github.com/gatework/netops/lease"
-	filelease "github.com/gatework/netops/store/lease"
+	"github.com/gatework/netops/v2/authz"
+	ndevice "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/lease"
+	filelease "github.com/gatework/netops/v2/store/lease"
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/deploy"

@@ -6,9 +6,9 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/journal"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/journal"
 
 	"github.com/gatework/fabric/internal/deploy"
 	"github.com/gatework/fabric/internal/governance"
@@ -36,7 +36,7 @@ func (j *failSaveAck) Write(ctx context.Context, r apply.Record) error {
 func TestFinalizePreservesAcknowledgedSaveAfterJournalFailure(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	b, err := review.Plan(review.PlanRequest{Fleet: fleet(t), Save: true})
+	b, err := review.Plan(review.PlanRequest{Fleet: fleet(t), Switches: leafNames(), SaveProcedure: reviewedSave(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/gatework/netops/parse"
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/parse"
+	"github.com/gatework/netops/v2/store/disk"
 
 	"github.com/gatework/fabric/adapter/snapshot"
 	"github.com/gatework/fabric/device"

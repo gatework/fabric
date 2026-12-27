@@ -1,4 +1,4 @@
-schema: 1
+schema: 2
 regions:
   - name: dc1
     fabric:
@@ -41,12 +41,12 @@ regions:
       - a: {switch: DC1-LEF01, interface: Ethernet1/49, address: 10.1.0.1/30}
         b: {switch: DC1-SPN01, interface: Ethernet1/1, address: 10.1.0.2/30}
     tenants:
-      - {name: PROD, l3vni: 50000, vlan: 999}
+      - {placement: all, name: PROD, l3vni: 50000, vlan: 999}
     networks:
-      - {name: web, vlan: 100, tenant: PROD, gateway: 10.10.100.1/24, acl_in: WEB-IN}
-      - {vlan: 101, tenant: PROD, gateway: 10.10.101.1/24}
-      - {name: l2only, vlan: 200, switches: [DC1-LEF01, DC1-LEF02]}
-      - {name: app, vlan: 300, tenant: PROD, gateway: 10.10.44.1/24}
+      - {placement: all, name: web, vlan: 100, tenant: PROD, gateway: 10.10.100.1/24, acl_in: WEB-IN}
+      - {placement: all, vlan: 101, tenant: PROD, gateway: 10.10.101.1/24}
+      - {placement: selected, name: l2only, vlan: 200, switches: [DC1-LEF01, DC1-LEF02]}
+      - {placement: all, name: app, vlan: 300, tenant: PROD, gateway: 10.10.44.1/24}
     port_profiles:
       - {name: server-trunk, mode: trunk, networks: [100, 101, 300], mtu: 9216, edge: true}
       - {name: app-access, mode: access, networks: [300]}

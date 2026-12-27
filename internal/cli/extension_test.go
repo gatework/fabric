@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -28,7 +28,7 @@ func TestAssignExplicitPlacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := in.Regions[0]
-	r.Networks = append(r.Networks, &fabric.Network{VLAN: 250, Name: "batch", Switches: []string{"DC1-BDR01"}})
+	r.Networks = append(r.Networks, &fabric.Network{Placement: fabric.PlaceSelected, VLAN: 250, Name: "batch", Switches: []string{"DC1-BDR01"}})
 	original, err := fabric.EncodeIntent(in)
 	if err != nil {
 		t.Fatal(err)

@@ -14,11 +14,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	nd "github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	nd "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/fabric/internal/bootstrap"
 )
@@ -28,7 +28,7 @@ func TestApplyDefaults(t *testing.T) {
 	var out bytes.Buffer
 	root := newRoot(env{stdin: strings.NewReader(""), stdout: &out, stderr: &out, lookup: func(string) (string, bool) { return "", false }})
 	cfg := bootstrap.Config{Parallel: 3, Intent: "/i.yaml", Snapshot: "/snap", BackupSnapshot: "/backups", Plans: "/plans", Journal: "/journal", Snapshots: "/snaps"}
-	applyDefaults(root, cfg)
+
 	tests := []struct{ cmd, flag, want string }{
 		{"check", "intent", "/i.yaml"},
 		{"check", "snapshot", "/snap"},
@@ -46,6 +46,9 @@ func TestApplyDefaults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if err := applyDefaults(c, cfg); err != nil {
+			t.Fatal(err)
+		}
 		if got := c.Flag(tt.flag).Value.String(); got != tt.want {
 			t.Errorf("%s --%s = %q, want %q", tt.cmd, tt.flag, got, tt.want)
 		}
@@ -56,7 +59,10 @@ func TestBackupRequiresBackupSnapshot(t *testing.T) {
 	t.Parallel()
 	var out bytes.Buffer
 	root := newRoot(env{stdout: &out, stderr: &out})
-	applyDefaults(root, bootstrap.Config{Snapshot: "/snap"})
+	backup, _, _ := root.Find([]string{"backup"})
+	if err := applyDefaults(backup, bootstrap.Config{Snapshot: "/snap"}); err != nil {
+		t.Fatal(err)
+	}
 	root.SetArgs([]string{"backup"})
 	err := root.ExecuteContext(t.Context())
 	if err == nil || !strings.Contains(err.Error(), `required flag(s) "snapshot" not set`) {
@@ -144,7 +150,7 @@ func TestEnvironmentQueryUsesSelectedDimensionsAndSource(t *testing.T) {
 	write(filepath.Join(dir, "devices.yml"), "devices: [{id: leaf, mgmt: 127.0.0.1, platform: cisco_nxos}]\n")
 	d := nd.Device{ID: "leaf", Mgmt: netip.MustParseAddr("127.0.0.1"), Platform: "cisco_nxos"}
 	e.environ = map[string]string{"FABRIC_CONFIG": settings, "GATEWORK_DATA_HOME": t.TempDir()}
-	raw, err := snapshot.OpenDevice(filepath.Join(e.environ["GATEWORK_DATA_HOME"], "v1", "environments", "lab", "cache"), d)
+	raw, err := snapshot.OpenDevice(filepath.Join(e.environ["GATEWORK_DATA_HOME"], "v2", "environments", "lab", "cache"), d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +159,9 @@ func TestEnvironmentQueryUsesSelectedDimensionsAndSource(t *testing.T) {
 		{Command: "show running-config", Raw: "hostname lab", RecordedAt: at},
 		{Command: "show interface brief", Raw: "Ethernet VLAN Type Mode Status Reason Speed Port\n", RecordedAt: at.Add(time.Second)},
 		{Command: "show mac address-table", Raw: "VLAN MAC Address Type age Secure NTFY Ports\n", RecordedAt: at.Add(time.Second)},
-		{Command: "show nve peers", RecordedAt: at.Add(-24 * time.Hour)},
+		{Command: "show port-channel summary", Raw: "Group Port-channel Type Protocol Member Ports\n", RecordedAt: at.Add(time.Second)},
+		{Command: "show cdp neighbors detail", Raw: "Device ID:peer\nInterface: Ethernet1/10, Port ID (outgoing port): Ethernet1/20\n", RecordedAt: at.Add(time.Second)},
+		{Command: "show ip ospf neighbors", RecordedAt: at.Add(-24 * time.Hour)},
 	}}
 	if err := raw.Save(t.Context(), c); err != nil {
 		t.Fatal(err)
@@ -167,7 +175,7 @@ func TestEnvironmentQueryUsesSelectedDimensionsAndSource(t *testing.T) {
 		}
 		write(body[0], "damaged")
 	}
-	corrupt("*show-nve-peers.txt")
+	corrupt("*show-ip-ospf-neighbors.txt")
 	invoke := func(args ...string) int {
 		t.Helper()
 		out.Reset()
@@ -186,14 +194,14 @@ func TestEnvironmentQueryUsesSelectedDimensionsAndSource(t *testing.T) {
 			t.Fatal("missing query freshness", err)
 		}
 		f := doc.Freshness[0]
-		if f.Failure != "" || f.Refreshed || !f.Oldest.Equal(at) || len(f.Stale) != 0 || f.Receipt == nil || len(f.Receipt.Dimensions) != 3 {
-			t.Fatal("freshness includes unrelated or configuration-disabled evidence")
+		if f.Failure != "" || f.Refreshed || !f.Oldest.Equal(at) || len(f.Stale) != 0 || f.Receipt == nil || len(f.Receipt.Dimensions) != 5 {
+			t.Fatalf("unexpected freshness %+v, dimensions %+v", f, f.Receipt)
 		}
 	}
 	if code := invoke("capacity", "--offline"); code != ExitError {
 		t.Fatalf("environment variable precedence: %d", code)
 	}
-	if code := invoke("capacity", "--snapshot", importCaptureFixture(t, &e, snapshotDir(t)), "--json"); code != ExitOK {
+	if code := invoke("capacity", "--no-settings", "--snapshot", importCaptureFixture(t, &e, snapshotDir(t)), "--json"); code != ExitOK {
 		t.Fatalf("explicit snapshot: %d", code)
 	}
 	e.environ["GATEWORK_ENVIRONMENT"] = "lab"
@@ -247,5 +255,20 @@ func TestReadOnlyFleetFlags(t *testing.T) {
 		if slices.Contains([]string{"topology", "impact", "port free"}, path) && len(required) == 0 {
 			t.Errorf("%s lost required intent", path)
 		}
+	}
+}
+
+func TestInvalidDefaultDoesNotSatisfyRequiredFlag(t *testing.T) {
+	t.Parallel()
+	root := &cobra.Command{Use: "fabric"}
+	root.Flags().Int("snapshot", 0, "")
+	if err := root.MarkFlagRequired("snapshot"); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyDefaults(root, bootstrap.Config{Snapshot: "invalid"}); err == nil || !strings.Contains(err.Error(), "--snapshot") {
+		t.Fatalf("invalid default: %v", err)
+	}
+	if err := root.ValidateRequiredFlags(); err == nil {
+		t.Fatal("invalid default satisfied required flag")
 	}
 }

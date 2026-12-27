@@ -9,10 +9,10 @@ import (
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/vendors/nxos"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/evidence"
-	op "github.com/gatework/netops/operator"
-	"github.com/gatework/netops/operator/replay"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/evidence"
+	op "github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/operator/replay"
 )
 
 // modelRow is a public projection, independent of the private switch and its

@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"strings"
 
 	"go.yaml.in/yaml/v3"
 
@@ -32,14 +33,21 @@ type RegionProfile struct {
 	Roles       map[string]Expectation `yaml:"roles,omitempty" json:"roles,omitempty"`
 }
 
+// List distinguishes inheritance (nil) from a layer that explicitly clears
+// its parent's list. YAML omitempty calls IsZero before checking its length.
+type List[T any] []T
+
+// IsZero reports whether a layer inherits this list.
+func (l List[T]) IsZero() bool { return l == nil }
+
 // Expectation is what a switch must look like. An absent field is not
 // managed; a setting listed with an empty value must be off or unset.
 type Expectation struct {
-	Features          []string                  `yaml:"features,omitempty" json:"features,omitempty"`
-	ForbiddenFeatures []string                  `yaml:"forbidden_features,omitempty" json:"forbidden_features,omitempty"`
+	Features          List[string]              `yaml:"features,omitempty" json:"features,omitzero"`
+	ForbiddenFeatures List[string]              `yaml:"forbidden_features,omitempty" json:"forbidden_features,omitzero"`
 	Settings          map[device.Setting]string `yaml:"settings,omitempty" json:"settings,omitempty"`
-	NTPServers        []device.NTPServer        `yaml:"ntp_servers,omitempty" json:"ntp_servers,omitempty"`
-	LogServers        []device.LogServer        `yaml:"logging_servers,omitempty" json:"logging_servers,omitempty"`
+	NTPServers        List[device.NTPServer]    `yaml:"ntp_servers,omitempty" json:"ntp_servers,omitzero"`
+	LogServers        List[device.LogServer]    `yaml:"logging_servers,omitempty" json:"logging_servers,omitzero"`
 	// ExclusiveServers makes the server lists complete: other servers
 	// are deviations and remediation removes them.
 	ExclusiveServers *bool `yaml:"exclusive_servers,omitempty" json:"exclusive_servers,omitempty"`
@@ -117,33 +125,92 @@ func (x Expectation) Desired(cfg *device.Config) *plan.Desired {
 	return d
 }
 
-func (p *Profile) validate() error {
-	check := func(where string, e Expectation) error {
-		for s := range e.Settings {
-			if !s.Valid() {
-				return fmt.Errorf("baseline: %s: unknown setting %q", where, s)
-			}
-		}
-		return nil
-	}
-	if err := check("default", p.Default); err != nil {
+// ApplyTo overlays only the fields managed by a baseline. An explicit
+// intent requirement cannot be disabled or replaced by a profile.
+func (x Expectation) ApplyTo(d *plan.Desired, cfg *device.Config) error {
+	if err := x.validate(); err != nil {
 		return err
 	}
-	for role, e := range p.Roles {
-		if _, err := fabric.ParseRole(role); err != nil {
-			return fmt.Errorf("baseline: roles: %w", err)
-		}
-		if err := check("roles."+role, e); err != nil {
-			return err
+	base := x.Desired(cfg)
+	for _, feature := range slices.Sorted(maps.Keys(base.Features)) {
+		if v, ok := d.Features[feature]; ok && v != base.Features[feature] {
+			return fmt.Errorf("%w: baseline conflicts with required feature %q", plan.ErrUnsafe, feature)
 		}
 	}
-	for name, r := range p.Regions {
-		if err := check("regions."+name, r.Expectation); err != nil {
-			return err
+	// Check even settings that are currently inapplicable: intent can
+	// introduce their parent (for example a new vPC domain) in this plan.
+	for _, key := range slices.Sorted(maps.Keys(x.Settings)) {
+		if v, ok := d.Settings[key]; ok && v != x.Settings[key] {
+			return fmt.Errorf("%w: baseline conflicts with required setting %q", plan.ErrUnsafe, key)
 		}
-		for role, e := range r.Roles {
-			if err := check("regions."+name+".roles."+role, e); err != nil {
-				return err
+	}
+	maps.Copy(d.Features, base.Features)
+	maps.Copy(d.Settings, base.Settings)
+	maps.Copy(d.NTPServers, base.NTPServers)
+	maps.Copy(d.LogServers, base.LogServers)
+	d.ExclusiveServers = base.ExclusiveServers
+	return nil
+}
+
+func (x Expectation) validate() error {
+	seen := map[string]bool{}
+	for _, list := range [][]string{x.Features, x.ForbiddenFeatures} {
+		for _, name := range list {
+			if name == "" || strings.Join(strings.Fields(name), " ") != name || name != strings.ToLower(name) || seen[name] {
+				return fmt.Errorf("baseline: invalid, repeated or conflicting feature %q", name)
+			}
+			seen[name] = true
+		}
+	}
+	for _, s := range slices.Sorted(maps.Keys(x.Settings)) {
+		if !s.Valid() {
+			return fmt.Errorf("baseline: unknown setting %q", s)
+		}
+	}
+	seen = map[string]bool{}
+	for _, server := range x.NTPServers {
+		if strings.TrimSpace(server.Address) == "" || seen[server.Address] {
+			return fmt.Errorf("baseline: missing or repeated NTP server address")
+		}
+		seen[server.Address] = true
+	}
+	clear(seen)
+	for _, server := range x.LogServers {
+		if strings.TrimSpace(server.Address) == "" || seen[server.Address] {
+			return fmt.Errorf("baseline: missing or repeated logging server address")
+		}
+		seen[server.Address] = true
+	}
+	return nil
+}
+
+func (p *Profile) validate() error {
+	if err := p.Default.validate(); err != nil {
+		return fmt.Errorf("default: %w", err)
+	}
+	for _, name := range slices.Sorted(maps.Keys(p.Roles)) {
+		role, err := fabric.ParseRole(name)
+		if err != nil || role.String() != name {
+			return fmt.Errorf("baseline: invalid role %q", name)
+		}
+		if err := p.Default.overlay(p.Roles[name]).validate(); err != nil {
+			return fmt.Errorf("roles.%s: %w", name, err)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(p.Regions)) {
+		r := p.Regions[name]
+		for _, key := range slices.Sorted(maps.Keys(r.Roles)) {
+			role, err := fabric.ParseRole(key)
+			if err != nil || role.String() != key {
+				return fmt.Errorf("baseline: invalid role %q in region %s", key, name)
+			}
+		}
+		if err := r.validate(); err != nil {
+			return fmt.Errorf("regions.%s: %w", name, err)
+		}
+		for _, role := range fabric.Roles() {
+			if err := p.Resolve(name, role).validate(); err != nil {
+				return fmt.Errorf("regions.%s.roles.%s: %w", name, role, err)
 			}
 		}
 	}

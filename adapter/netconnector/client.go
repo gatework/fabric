@@ -6,13 +6,15 @@ import (
 	"fmt"
 
 	"github.com/gatework/net-connector/connector"
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/change"
-	ndevice "github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/change"
+	ndevice "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/vendors/nxos"
@@ -55,17 +57,18 @@ func (c *Client) Collect(ctx context.Context) (map[string]string, error) {
 func (c *Client) CollectCapture(ctx context.Context) (capture.Capture, error) {
 	var out capture.Capture
 	err := c.with(ctx, func(ctx context.Context, s *connector.Session) error {
-		text, config, err := s.ConfigCapture(ctx)
+		reader := &configReader{session: s}
+		config, err := ops.RunProbes(ctx, reader, c.dev, []ops.ProbeStage{{Commands: []string{nxos.RunningConfig}}})
 		out = config
 		if err != nil {
 			return err
 		}
 		// A command rejection leaves the session synchronized. Collect later
 		// tables and supplementary receipts until the transport itself fails.
-		runtime, err := collectRuntime(ctx, s, text)
+		runtime, err := collectRuntime(ctx, s, c.dev, reader.text)
 		out.Outputs = append(out.Outputs, runtime.Outputs...)
 		if canContinue(ctx, s, err) {
-			raw, rawErr := s.Collect(ctx, nxos.RawCaptures())
+			raw, rawErr := supplemental(ctx, s, nxos.RawCaptures())
 			out.Outputs = append(out.Outputs, raw.Outputs...)
 			err = errors.Join(err, rawErr)
 		}
@@ -74,12 +77,43 @@ func (c *Client) CollectCapture(ctx context.Context) (capture.Capture, error) {
 	return out, err
 }
 
+// supplemental witnesses optional VRF probes without making a rejection
+// invalidate the required tables. A transport or budget failure still stops.
+func supplemental(ctx context.Context, s *connector.Session, commands []string) (capture.Capture, error) {
+	c, err := ops.RunProbes(ctx, s, s.Device(), []ops.ProbeStage{{Commands: commands}})
+	if err != nil && canContinue(ctx, s, err) {
+		err = nil
+	}
+	return c, err
+}
+
+// configReader keeps the verified driver path inside the shared probe runner.
+type configReader struct {
+	session *connector.Session
+	text    string
+}
+
+func (r *configReader) Identity() cache.IdentityStatus { return r.session.Identity() }
+func (r *configReader) Collect(ctx context.Context, commands []string, b *budget.Budget) (capture.Capture, error) {
+	if len(commands) != 1 || commands[0] != nxos.RunningConfig {
+		return capture.Capture{}, apply.ErrProtocol
+	}
+	text, out, err := r.session.ConfigCapture(budget.WithContext(ctx, b))
+	r.text = text
+	return out, err
+}
+
 // CheckpointFor preflights every write and checks the reviewed baseline on
 // the same connection immediately before creating the checkpoint.
-func (c *Client) CheckpointFor(ctx context.Context, name string, baseline evidence.Digest, commands []change.Command, save bool) (*device.Config, error) {
+func (c *Client) CheckpointFor(ctx context.Context, name string, baseline evidence.Digest, commands []change.Command, procedure evidence.Digest) (*device.Config, error) {
 	var cfg *device.Config
 	err := c.with(ctx, func(ctx context.Context, s *connector.Session) error {
-		if err := s.Preflight(ctx, commands, name, save); err != nil {
+		if procedure != "" {
+			if err := s.CheckSave(ctx, procedure); err != nil {
+				return err
+			}
+		}
+		if err := s.Preflight(ctx, commands, name, procedure != ""); err != nil {
 			return err
 		}
 		var err error
@@ -92,13 +126,17 @@ func (c *Client) CheckpointFor(ctx context.Context, name string, baseline eviden
 }
 
 // Save copies only the previously verified running configuration to startup.
-func (c *Client) Save(ctx context.Context, verified evidence.Digest) error {
-	return c.with(ctx, func(ctx context.Context, s *connector.Session) error {
+func (c *Client) Save(ctx context.Context, verified, procedure evidence.Digest) (ops.SaveReceipt, error) {
+	var receipt ops.SaveReceipt
+	err := c.with(ctx, func(ctx context.Context, s *connector.Session) error {
 		if _, err := readExpected(ctx, s, verified); err != nil {
 			return err
 		}
-		return s.Save(ctx)
+		var saveErr error
+		receipt, saveErr = ops.ConfirmSave(ctx, s, procedure)
+		return saveErr
 	})
+	return receipt, err
 }
 
 func readExpected(ctx context.Context, s *connector.Session, expected evidence.Digest) (*device.Config, error) {
@@ -155,7 +193,7 @@ func collect(ctx context.Context, s *connector.Session, commands []string) (map[
 }
 
 func readCommands(ctx context.Context, s ops.Session, commands []string) (capture.Capture, error) {
-	c, err := s.Collect(ctx, commands)
+	c, err := s.Collect(ctx, commands, budget.FromContext(ctx))
 	for _, o := range c.Failures() {
 		err = errors.Join(err, failure.New(o.Failure, "netconnector: "+o.Command))
 	}

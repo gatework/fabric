@@ -13,7 +13,7 @@ import (
 )
 
 // IntentSchema is the version of the intent document this package reads.
-const IntentSchema = 1
+const IntentSchema = 2
 
 // Intent is the desired state of every managed fabric.
 type Intent struct {
@@ -81,10 +81,27 @@ func (s *Switch) MatchesHostname(name string) bool {
 	return name != "" && (strings.EqualFold(s.Name, name) || slices.ContainsFunc(s.Aliases, func(alias string) bool { return strings.EqualFold(alias, name) }))
 }
 
+// Placement is explicit so that removing the last selected member can
+// never expand a service to the whole region.
+type Placement string
+
+// Placement modes cover all, selected or no VTEPs in a region.
+const (
+	PlaceAll      Placement = "all"
+	PlaceSelected Placement = "selected"
+	PlaceNone     Placement = "none"
+)
+
+func (p Placement) includes(names []string, s *Switch) bool {
+	return s != nil && s.Role.VTEP() && (p == PlaceAll && len(names) == 0 || p == PlaceSelected && slices.Contains(names, s.Name))
+}
+
 // Tenant is a routed VRF stretched over the VTEPs of a region.
 type Tenant struct {
-	Name  string `yaml:"name" json:"name"`
-	L3VNI VNI    `yaml:"l3vni" json:"l3vni"`
+	Placement Placement `yaml:"placement" json:"placement"`
+	Switches  []string  `yaml:"switches,omitempty" json:"switches,omitempty"`
+	Name      string    `yaml:"name" json:"name"`
+	L3VNI     VNI       `yaml:"l3vni" json:"l3vni"`
 	// VLAN is the core VLAN that carries the L3VNI.
 	VLAN VLAN `yaml:"vlan" json:"vlan"`
 }
@@ -98,16 +115,26 @@ type Network struct {
 	Tenant string `yaml:"tenant,omitempty" json:"tenant,omitempty"`
 	// Gateway is the anycast gateway address and prefix; unset means an
 	// L2-only network.
-	Gateway Prefix `yaml:"gateway,omitempty" json:"gateway,omitzero"`
-	ACLIn   string `yaml:"acl_in,omitempty" json:"acl_in,omitempty"`
-	// Switches restricts the network to these switches; empty means every
-	// VTEP of the region.
-	Switches []string `yaml:"switches,omitempty" json:"switches,omitempty"`
+	Gateway   Prefix    `yaml:"gateway,omitempty" json:"gateway,omitzero"`
+	ACLIn     string    `yaml:"acl_in,omitempty" json:"acl_in,omitempty"`
+	Placement Placement `yaml:"placement" json:"placement"`
+	Switches  []string  `yaml:"switches,omitempty" json:"switches,omitempty"`
 }
 
 // DecodeIntent strictly decodes a YAML intent document and validates it.
 // Unknown fields are rejected.
 func DecodeIntent(body []byte) (*Intent, error) {
+	in, err := decodeDocument(body)
+	if err != nil {
+		return nil, err
+	}
+	if err := in.Validate(); err != nil {
+		return nil, err
+	}
+	return in, nil
+}
+
+func decodeDocument(body []byte) (*Intent, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(body))
 	dec.KnownFields(true)
 	var in Intent
@@ -116,9 +143,6 @@ func DecodeIntent(body []byte) (*Intent, error) {
 	}
 	if err := dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("%w: expected exactly one YAML document", ErrInvalid)
-	}
-	if err := in.Validate(); err != nil {
-		return nil, err
 	}
 	return &in, nil
 }
@@ -279,29 +303,22 @@ func (r *Region) VNIOf(n *Network) (VNI, bool) {
 
 // Carries reports whether the network is present on the switch.
 func (r *Region) Carries(n *Network, s *Switch) bool {
-	if !s.Role.VTEP() {
-		return false
-	}
-	return len(n.Switches) == 0 || slices.Contains(n.Switches, s.Name)
+	return n.Placement.includes(n.Switches, s)
 }
 
-// Hosts reports whether the tenant is present on the switch: every VTEP that
-// carries one of its routed networks, or every VTEP when it has none.
+// Hosts reports whether the tenant is explicitly placed on the switch.
 func (r *Region) Hosts(t *Tenant, s *Switch) bool {
-	if !s.Role.VTEP() {
+	return t.Placement.includes(t.Switches, s)
+}
+
+// IsolatedVRFs requires two independently declared routing domains.
+func (r *Region) IsolatedVRFs(a, b string) bool {
+	if a == "" || b == "" || strings.EqualFold(a, b) {
 		return false
 	}
-	routed := false
-	for _, n := range r.Networks {
-		if n.Tenant != t.Name {
-			continue
-		}
-		routed = true
-		if r.Carries(n, s) {
-			return true
-		}
-	}
-	return !routed || s.Role == RoleBorder
+	x, xok := r.Tenant(a)
+	y, yok := r.Tenant(b)
+	return xok && yok && x.L3VNI.Valid() && y.L3VNI.Valid() && x.L3VNI != y.L3VNI
 }
 
 // CoreVLAN reports whether this switch uses id for a tenant's L3VNI.

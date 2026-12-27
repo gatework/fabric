@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -14,17 +15,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/apply"
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/change"
-	ndevice "github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/lease"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/journal"
-	filelease "github.com/gatework/netops/store/lease"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/apply"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/change"
+	ndevice "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/lease"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/journal"
+	filelease "github.com/gatework/netops/v2/store/lease"
+	"github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -38,6 +40,15 @@ import (
 	"github.com/gatework/fabric/internal/rollout"
 	"github.com/gatework/fabric/vendors/nxos"
 )
+
+func reviewedSave(t *testing.T) evidence.Digest {
+	t.Helper()
+	digest, err := bootstrap.SaveProcedure(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return digest
+}
 
 func read(tb testing.TB, path string) string {
 	tb.Helper()
@@ -60,6 +71,8 @@ func accessEvidence(tb testing.TB) map[string]string {
 	}
 }
 
+func leafNames() []string { return []string{"DC1-LEF01", "DC1-LEF02"} }
+
 // fleet builds both vPC leaves of the synthetic intent from one fixture.
 func fleet(tb testing.TB) *inventory.Fleet {
 	tb.Helper()
@@ -68,7 +81,7 @@ func fleet(tb testing.TB) *inventory.Fleet {
 		tb.Fatal(err)
 	}
 	cfgText := read(tb, "../../vendors/nxos/testdata/leaf.cfg")
-	f := &inventory.Fleet{Intent: in}
+	f := &inventory.Fleet{Intent: in, SourceEnvironment: "fixture", Generation: evidence.DigestString("generation"), Owners: map[string]string{}}
 	r := in.Regions[0]
 	for _, name := range []string{"DC1-LEF01", "DC1-LEF02"} {
 		s, _ := r.Switch(name)
@@ -85,6 +98,7 @@ func fleet(tb testing.TB) *inventory.Fleet {
 		out["show running-config"] = cfg
 		sw := nxos.Assemble(tb.Context(), device.Identity{Name: s.Name, Mgmt: s.Mgmt.Addr, Region: r.Name, Role: s.Role}, out)
 		f.Switches = append(f.Switches, sw)
+		f.Owners[sw.Mgmt.String()] = "cli"
 	}
 	return f
 }
@@ -100,7 +114,7 @@ func singleTargetFleet(tb testing.TB) *inventory.Fleet {
 
 func bundle(tb testing.TB) *review.Bundle {
 	tb.Helper()
-	b, err := review.Plan(review.PlanRequest{Fleet: fleet(tb), Strategy: rollout.Strategy{NoCanary: true}, Now: time.Unix(0, 0)})
+	b, err := review.Plan(review.PlanRequest{Fleet: fleet(tb), Switches: leafNames(), Strategy: rollout.Strategy{NoCanary: true}, Now: time.Unix(0, 0)})
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -113,12 +127,14 @@ func bundle(tb testing.TB) *review.Bundle {
 // fakeSwitch simulates a device: writes are recorded and, once "end" is
 // sent, the planned operations take effect on its configuration.
 type fakeSwitch struct {
+	activated         []rollout.Service
 	mu                sync.Mutex
 	cfg               *device.Config
 	ops               []plan.Op
 	written           []string
 	queries           []string
 	failAt            int
+	panicAt           int
 	drift             bool
 	losePeer          bool
 	changed           bool
@@ -139,6 +155,13 @@ func (f *fakeSwitch) Run(_ context.Context, cmds []string) (map[string]string, e
 		if body, ok := f.health[c]; ok {
 			out[c] = body
 		}
+		if c == "show nve vni" && f.cfg.NVE != nil {
+			for _, service := range f.activated {
+				if _, active := f.cfg.NVE.Members[service.VNI]; active {
+					out[c] += fmt.Sprintf("\nnve1 %s UnicastBGP Up CP %s [%s]\n", service.VNI, service.Layer, service.Domain)
+				}
+			}
+		}
 		if c == "show nve peers" {
 			out[c] = f.state()
 		}
@@ -146,7 +169,7 @@ func (f *fakeSwitch) Run(_ context.Context, cmds []string) (map[string]string, e
 	return out, nil
 }
 
-func (f *fakeSwitch) CheckpointFor(_ context.Context, name string, baseline evidence.Digest, _ []change.Command, _ bool) (*device.Config, error) {
+func (f *fakeSwitch) CheckpointFor(_ context.Context, name string, baseline evidence.Digest, _ []change.Command, _ evidence.Digest) (*device.Config, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if plan.Fingerprint(f.current()) != baseline {
@@ -171,14 +194,14 @@ func (f *fakeSwitch) Rollback(_ context.Context, name string) error {
 	f.cfg = original.Clone()
 	return nil
 }
-func (f *fakeSwitch) Save(_ context.Context, verified evidence.Digest) error {
+func (f *fakeSwitch) Save(_ context.Context, verified, procedure evidence.Digest) (ops.SaveReceipt, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if plan.Fingerprint(f.current()) != verified {
-		return change.ErrDrifted
+	if !procedure.Valid() || plan.Fingerprint(f.current()) != verified {
+		return ops.SaveReceipt{}, change.ErrDrifted
 	}
 	f.saves++
-	return f.saveErr
+	return ops.SaveReceipt{Attempted: true, Sent: true, Confirmed: f.saveErr == nil, Uncertain: f.saveErr != nil}, f.saveErr
 }
 
 func (f *fakeSwitch) Apply(ctx context.Context, run func(context.Context, apply.Session[*device.Config]) error) (error, error) {
@@ -198,6 +221,9 @@ func (f *fakeSwitch) Write(_ context.Context, c change.Command) error {
 	defer f.mu.Unlock()
 	cmd := c.Text
 	f.written = append(f.written, cmd)
+	if len(f.written) == f.panicAt {
+		panic("private command")
+	}
 	if f.failAt > 0 && len(f.written) == f.failAt {
 		return errLink
 	}
@@ -240,7 +266,7 @@ func switches(tb testing.TB, b *review.Bundle) map[netip.Addr]*fakeSwitch {
 		health["show nve vni"] = read(tb, "../../vendors/nxos/testdata/nve_vni.txt")
 		health["show bgp l2vpn evpn summary"] = read(tb, "../../vendors/nxos/testdata/bgp.txt")
 		health["show ip ospf neighbors"] = read(tb, "../../vendors/nxos/testdata/ospf.txt")
-		out[sw.Mgmt] = &fakeSwitch{cfg: sw.Config, ops: it.Ops, health: health}
+		out[sw.Mgmt] = &fakeSwitch{cfg: sw.Config, ops: it.Ops, health: health, activated: slices.Clone(it.Services.Added.VNIs)}
 	}
 	return out
 }
@@ -472,7 +498,7 @@ func TestReviewedCheckpointAndExecution(t *testing.T) {
 		t.Run(fault, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
-			b, err := review.Plan(review.PlanRequest{Fleet: fleet(t), Strategy: rollout.Strategy{NoCanary: true}, Save: true, Now: time.Unix(0, 0)})
+			b, err := review.Plan(review.PlanRequest{Fleet: fleet(t), Switches: leafNames(), Strategy: rollout.Strategy{NoCanary: true}, SaveProcedure: reviewedSave(t), Now: time.Unix(0, 0)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -552,6 +578,14 @@ func TestReviewedCheckpointAndExecution(t *testing.T) {
 			if err != nil || !partial.Interrupted || partial.Results[0].Record == nil {
 				t.Fatal(partial, err)
 			}
+			if fault == "save" || fault == "none" {
+				want := ops.SaveReceipt{Attempted: true, Sent: true, Confirmed: fault == "none", Uncertain: fault == "save"}
+				for _, receipt := range []*ops.SaveReceipt{r.SaveReceipt, rec.SaveReceipt, partial.Results[0].SaveReceipt} {
+					if receipt == nil || *receipt != want {
+						t.Fatalf("save receipt %+v, want %+v", receipt, want)
+					}
+				}
+			}
 			if partial.Results[0].Saved != (fault == "none") {
 				t.Fatalf("journaled save not recovered accurately: %+v", partial.Results[0])
 			}
@@ -589,9 +623,22 @@ func TestReviewedCheckpointAndExecution(t *testing.T) {
 			if fault != "none" {
 				return
 			}
-			rollback, err := deploy.PlanRestore(ctx, root, at, b, addr, sw, false, governance.Record{Requester: "author"}, time.Now())
+			if len(sw.activated) == 0 {
+				t.Fatal("test requires a newly activated VNI")
+			}
+			active := sw.activated
+			sw.activated = nil
+			if _, ok := deploy.Verify(ctx, root, b, got, at, dial); ok {
+				t.Fatal("verified missing new VNI")
+			}
+			sw.activated = active
+			rollback, err := deploy.PlanRestore(ctx, root, at, b, addr, sw, "", governance.Record{Requester: "author"}, time.Now())
 			if err != nil {
 				t.Fatal(err)
+			}
+			if rollback.Environment != b.Environment || rollback.Generation != b.Generation || rollback.ExecutionOwner != b.ExecutionOwner || rollback.Snapshot != b.Snapshot ||
+				!slices.Equal(rollback.Items[0].Services.Removed.VNIs, first.Services.Added.VNIs) {
+				t.Fatal("restore lost source bindings or retirement targets")
 			}
 			if rollback.ID == b.ID || len(sw.restores) != 0 || !strings.Contains(rollback.Items[0].Review, r.Checkpoint) {
 				t.Fatal("restore plan binding")
@@ -612,6 +659,11 @@ func TestReviewedCheckpointAndExecution(t *testing.T) {
 			}
 			if err := deploy.CheckRestore(ctx, root, at, b, rollback.Items[0], nil); !errors.Is(err, review.ErrTampered) {
 				t.Fatalf("removed checkpoint health: %v", err)
+			}
+			altered := *rollback.Items[0]
+			altered.Services = rollout.Transition{}
+			if err := deploy.CheckRestore(ctx, root, at, b, &altered, rollback.RestoreHealth); !errors.Is(err, review.ErrTampered) {
+				t.Fatalf("removed restore targets: %v", err)
 			}
 			reviewer = "author"
 			denied, _ := run(rollback)
@@ -693,7 +745,14 @@ func TestPlanCountsUniqueDisruptedEndpoints(t *testing.T) {
 	vlan := sw.Config.VLANs[100]
 	vlan.Name = "old-web"
 	sw.Config.VLANs[100] = vlan
-	req := review.PlanRequest{Fleet: f, Switches: []string{sw.Name}, Reset: map[string][]string{sw.Name: {"Ethernet1/2"}}}
+	before, err := f.Intent.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldNetwork, _ := before.Regions[0].Network(100)
+	oldNetwork.Name = vlan.Name
+	before.Regions[0].Attachments = []*fabric.Attachment{{Switch: sw.Name, Interface: "Ethernet1/2", Mode: new(fabric.PortAccess), Networks: []fabric.VLAN{200}}}
+	req := review.PlanRequest{Fleet: f, Before: before, Switches: []string{sw.Name}, Reset: map[string][]string{sw.Name: {"Ethernet1/2"}}}
 	sw.State.MACs = []device.MACEntry{
 		{VLAN: 100, Port: "Ethernet1/2", MAC: "5254.0000.abcd"},
 		{VLAN: 100, Port: "Ethernet1/9", MAC: "5254.0000.abcd"},
@@ -753,7 +812,7 @@ func TestProvisionDistinguishesMissingAndIncompleteTargets(t *testing.T) {
 		t.Fatalf("provision: %v, %v", out, err)
 	}
 	b := out.Bundle
-	if len(b.Items) != 1 || len(b.Items[0].Impact.Disruptive) != 0 || len(b.Refused) != 1 || b.Refused[0].Switch != f.Switches[1].Name || !slices.Equal(out.Unobserved, []string{"DC1-BDR01"}) {
+	if len(b.Items) != 1 || len(b.Items[0].Impact.Disruptive) != 0 || len(b.Refused) != 2 || b.Refused[0].Switch != f.Switches[1].Name || b.Refused[1].Switch != "DC1-BDR01" || !slices.Equal(out.Unobserved, []string{"DC1-BDR01"}) {
 		t.Fatalf("incorrect partial creation plan: %+v, unobserved: %v", b, out.Unobserved)
 	}
 	st, err := store.Open(t.TempDir())
@@ -827,7 +886,7 @@ func TestReviewedSnapshotRejectsInventoryViewDrift(t *testing.T) {
 	for _, d := range byAddr {
 		devices = append(devices, d)
 		c := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "show running-config", Raw: "hostname " + d.Name, RecordedAt: time.Now()}}}
-		if err := snapshot.WriteDir(t.Context(), filepath.Join(src, d.Mgmt.String()), c); err != nil {
+		if err := snapshot.WriteExport(t.Context(), filepath.Join(src, d.Mgmt.String()), "lab", d, c); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -837,6 +896,7 @@ func TestReviewedSnapshotRejectsInventoryViewDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	b.Environment = profile.Name
 	b.Snapshot = evidence.Digest(set.ID)
 	if ds, err := bootstrap.ReviewedDevices(t.Context(), profile, inv, b); err != nil || len(ds) != len(devices) {
 		t.Fatalf("reviewed devices %d: %v", len(ds), err)
@@ -845,5 +905,112 @@ func TestReviewedSnapshotRejectsInventoryViewDrift(t *testing.T) {
 	other, _ := ndevice.New(devices)
 	if _, err := bootstrap.ReviewedDevices(t.Context(), profile, other, b); err == nil {
 		t.Fatal("a replacement view inherited the reviewed plan")
+	}
+}
+
+func TestSaveProcedureIsBoundToBundle(t *testing.T) {
+	t.Parallel()
+	b, err := review.Plan(review.PlanRequest{Fleet: fleet(t), Switches: leafNames(), SaveProcedure: reviewedSave(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range b.Items {
+		if item.SaveProcedure != reviewedSave(t) {
+			t.Fatal("missing approved procedure")
+		}
+	}
+	b.Items[0].SaveProcedure = evidence.DigestString("another procedure")
+	if err := b.Validate(); !errors.Is(err, review.ErrTampered) {
+		t.Fatalf("changed digest accepted: %v", err)
+	}
+	b.Items[0].SaveProcedure = ""
+	b.ID, err = review.BundleID(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Validate(); !errors.Is(err, review.ErrTampered) {
+		t.Fatalf("missing procedure accepted: %v", err)
+	}
+}
+
+func TestPlanRefusesMissingDeclaredTargets(t *testing.T) {
+	t.Parallel()
+	for _, region := range []string{"", "dc1"} {
+		f := fleet(t)
+		req := review.PlanRequest{Fleet: f, Region: region}
+		b, err := review.PlanContext(t.Context(), req)
+		if err != nil || len(b.Items) != 2 || len(b.Refused) != 2 || b.RefusalError() == nil || b.Refused[0].Switch != "DC1-BDR01" || b.Refused[1].Switch != "DC1-SPN01" {
+			t.Fatalf("incomplete selection %q: %+v, %v", region, b, err)
+		}
+		f.Switches = nil
+		b, err = review.PlanContext(t.Context(), req)
+		if err != nil || len(b.Refused) != 4 || len(b.Items) != 0 {
+			t.Fatalf("empty observation %q: %+v, %v", region, b, err)
+		}
+	}
+}
+
+func TestBundleBindsExecutionContext(t *testing.T) {
+	t.Parallel()
+	b := bundle(t)
+	if b.Environment == "" || !b.Generation.Valid() || b.ExecutionOwner != "cli" {
+		t.Fatalf("unbound review: %+v", b)
+	}
+	for _, change := range []func(*review.Bundle){
+		func(b *review.Bundle) { b.Environment = "elsewhere" },
+		func(b *review.Bundle) { b.Generation = evidence.DigestString("replacement") },
+		func(b *review.Bundle) { b.ExecutionOwner = "motor" },
+	} {
+		other := *b
+		change(&other)
+		if err := other.Validate(); !errors.Is(err, review.ErrTampered) {
+			t.Fatalf("unbound execution metadata: %v", err)
+		}
+	}
+	for _, owner := range []string{"motor", ""} {
+		f := fleet(t)
+		for key := range f.Owners {
+			f.Owners[key] = owner
+		}
+		other, err := review.Plan(review.PlanRequest{Fleet: f, Switches: leafNames()})
+		if err != nil || other.ExecutionOwner != owner {
+			t.Fatalf("unexpected ownership: %+v, %v", other, err)
+		}
+		if rep := executeBundle(t, other, nil); rep.OK() || len(rep.Denied) == 0 {
+			t.Fatalf("executed as %q: %+v", owner, rep)
+		}
+	}
+}
+
+func TestWaveAuthorizationPrecedesDial(t *testing.T) {
+	t.Parallel()
+	b := bundle(t)
+	rep := deploy.Deploy(t.Context(), deploy.Request{
+		Bundle: b, Journal: &memJournal{}, Gate: governance.GateOptions{AckRisk: true},
+		Reauthorize: func(ndevice.Device) error { return review.ErrTampered },
+		Dial:        func(netip.Addr) deploy.Switch { t.Error("dial after authorization failed"); return nil },
+	})
+	if rep.OK() || rep.StoppedAt != 1 || !slices.Equal(outcomes(rep), []deploy.Outcome{deploy.OutcomeSkipped, deploy.OutcomeSkipped}) {
+		t.Fatalf("wave authorization: %+v", rep)
+	}
+}
+
+func TestWritePanicStopsAtUncertainRecord(t *testing.T) {
+	t.Parallel()
+	b := bundle(t)
+	devices := switches(t, b)
+	for _, sw := range devices {
+		sw.panicAt = 1
+	}
+	report := executeBundle(t, b, devices)
+	if report.StoppedAt != 1 || !slices.Equal(outcomes(report), []deploy.Outcome{deploy.OutcomeUncertain, deploy.OutcomeSkipped}) {
+		t.Fatalf("wave not stopped: %+v", report)
+	}
+	got := report.Results[0]
+	if got.Outcome != deploy.OutcomeUncertain || got.Record == nil || !got.Record.Sent() || strings.Contains(got.Detail, "private") {
+		t.Fatalf("panic not safely recorded: %+v", got)
 	}
 }

@@ -8,10 +8,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/term"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/fabric/internal/assure"
+	"github.com/gatework/fabric/internal/endpoint"
 	inventory "github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/internal/reach"
 	"github.com/gatework/fabric/internal/topology"
@@ -19,6 +20,7 @@ import (
 
 func newPath(e env) *cobra.Command {
 	var ff fleetReadFlags
+	var src, dst endpoint.Scope
 	var asJSON bool
 	c := &cobra.Command{
 		Use:   "path 源 目的",
@@ -29,7 +31,7 @@ func newPath(e env) *cobra.Command {
 		Example: "  fabric path 10.150.93.71 10.150.99.193\n  fabric path e43d.1a1b.d556 10.248.8.10",
 		Args:    cobra.ExactArgs(2),
 		RunE: ff.query(e, nil, func(cmd *cobra.Command, args []string, fleet *inventory.Fleet) error {
-			t, err := assure.Trace(fleet, args[0], args[1])
+			t, err := assure.PathFabric(fleet).TraceIn(args[0], args[1], src, dst)
 			switch {
 			case errors.Is(err, reach.ErrIncomplete), errors.Is(err, reach.ErrAmbiguous), errors.Is(err, reach.ErrNotFound):
 				reason, code := "endpoint_incomplete", ExitIncomplete
@@ -66,6 +68,11 @@ func newPath(e env) *cobra.Command {
 		}),
 	}
 	ff.bindRead(c, false)
+	ncli.SetResultSchema(c, "fabric.path.v2")
+	c.Flags().StringVar(&src.Region, "src-region", "", "源区域")
+	c.Flags().StringVar(&dst.Region, "dst-region", "", "目的区域")
+	c.Flags().StringVar(&src.VRF, "src-vrf", "", "源 VRF")
+	c.Flags().StringVar(&dst.VRF, "dst-vrf", "", "目的 VRF")
 	c.Flags().BoolVar(&asJSON, "json", false, "输出 JSON")
 	return c
 }

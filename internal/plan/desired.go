@@ -1,11 +1,10 @@
 package plan
 
 import (
-	"maps"
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/set"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -105,45 +104,6 @@ func NewDesired() *Desired {
 		NTPServers:   map[string]device.NTPServer{},
 		LogServers:   map[string]device.LogServer{},
 	}
-}
-
-// Merge adds other's objects; other wins on conflicts.
-func (d *Desired) Merge(other *Desired) {
-	maps.Copy(d.Features, other.Features)
-	maps.Copy(d.Settings, other.Settings)
-	maps.Copy(d.VRFs, other.VRFs)
-	maps.Copy(d.VLANs, other.VLANs)
-	maps.Copy(d.SVIs, other.SVIs)
-	maps.Copy(d.Members, other.Members)
-	maps.Copy(d.EVPN, other.EVPN)
-	maps.Copy(d.BGPVRFs, other.BGPVRFs)
-	maps.Copy(d.Ports, other.Ports)
-	maps.Copy(d.NTPServers, other.NTPServers)
-	maps.Copy(d.LogServers, other.LogServers)
-	maps.Copy(d.Interfaces, other.Interfaces)
-	maps.Copy(d.OSPF, other.OSPF)
-	maps.Copy(d.BGPTemplates, other.BGPTemplates)
-	maps.Copy(d.BGPNeighbors, other.BGPNeighbors)
-	if other.BGP != nil {
-		d.BGP = other.BGP
-	}
-	if other.NVE != nil {
-		d.NVE = other.NVE
-	}
-	if other.VPC != nil {
-		d.VPC = other.VPC
-	}
-	d.multicast = append(d.multicast, other.multicast...)
-	d.Reset = append(d.Reset, other.Reset...)
-	if d.Remove.Networks == nil {
-		d.Remove.Networks = map[fabric.VLAN]fabric.VNI{}
-	}
-	maps.Copy(d.Remove.Networks, other.Remove.Networks)
-	d.Remove.Neighbors = append(d.Remove.Neighbors, other.Remove.Neighbors...)
-	if other.BGPASN != 0 {
-		d.BGPASN = other.BGPASN
-	}
-	d.ExclusiveServers = d.ExclusiveServers || other.ExclusiveServers
 }
 
 // mergeVRF returns have changed to satisfy want's managed fields.

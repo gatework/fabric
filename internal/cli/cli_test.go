@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/store/journal"
+	"github.com/gatework/netops/v2/store/journal"
 )
 
 func testEnv(stdout, stderr *bytes.Buffer) env {
@@ -89,7 +89,8 @@ func TestParseCommand(t *testing.T) {
 	t.Parallel()
 	var out, errb bytes.Buffer
 	code := runFixture(t, []string{"parse", "--file", "../../vendors/nxos/testdata/leaf.cfg"}, testEnv(&out, &errb))
-	if code != ExitOK || !strings.Contains(out.String(), `"hostname": "DC1-LEF01"`) {
+	var parsed struct{ Result struct{ Hostname string } }
+	if code != ExitOK || json.Unmarshal(out.Bytes(), &parsed) != nil || parsed.Result.Hostname != "DC1-LEF01" {
 		t.Fatalf("code %d out %.200s err %s", code, out.String(), errb.String())
 	}
 }
@@ -163,11 +164,11 @@ func TestPlanAndDryRunDeploy(t *testing.T) {
 	snap := snapshotWithMACs(t)
 	plans := t.TempDir()
 	var out, errb bytes.Buffer
-	code := runFixture(t, []string{"change", "--plan", "<capture>", snap, "--intent", "../../testdata/intent.yaml", "--plans", plans}, testEnv(&out, &errb))
+	code := runFixture(t, []string{"change", "--plan", "<capture>", snap, "--intent", "../../testdata/intent.yaml", "--switch", "DC1-LEF01,DC1-LEF02", "--plans", plans}, testEnv(&out, &errb))
 	if code != ExitOK || !strings.Contains(out.String(), "2 台需要变更") {
 		t.Fatalf("plan code %d\n%s\n%s", code, out.String(), errb.String())
 	}
-	dirs, _ := filepath.Glob(filepath.Join(plans, "v1", "*"))
+	dirs, _ := filepath.Glob(filepath.Join(plans, "v2", "*"))
 	if len(dirs) != 1 {
 		t.Fatalf("plan dirs = %v", dirs)
 	}
@@ -176,7 +177,7 @@ func TestPlanAndDryRunDeploy(t *testing.T) {
 		t.Fatalf("dry run code %d\n%s", code, out.String())
 	}
 	// Showing a saved plan neither resolves an unrelated configured snapshot
-	// nor changes the action-specific JSON schema used by scripts.
+	// nor changes the operation reported in the shared JSON envelope.
 	settings := filepath.Join(t.TempDir(), "fabric.yml")
 	if err := os.WriteFile(settings, []byte("snapshot: invalid-snapshot\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -184,13 +185,13 @@ func TestPlanAndDryRunDeploy(t *testing.T) {
 	out.Reset()
 	errb.Reset()
 	code = run(t.Context(), []string{"change", "--show", filepath.Base(dirs[0]), "--plans", plans, "--settings", settings, "--json"}, testEnv(&out, &errb))
-	var receipt struct{ Schema string }
-	if code != ExitOK || json.Unmarshal(out.Bytes(), &receipt) != nil || receipt.Schema != "fabric.change.show.v1" {
+	var receipt struct{ Schema, Operation string }
+	if code != ExitOK || json.Unmarshal(out.Bytes(), &receipt) != nil || receipt.Schema != "gatework.operation.v2" || receipt.Operation != "fabric.change.show" {
 		t.Fatalf("show saved plan: exit %d, schema %q, stderr %q", code, receipt.Schema, errb.String())
 	}
 	// The old deployment report is available through the reviewed execution.
 	ledger := t.TempDir()
-	attempt, err := journal.StartAttempt(t.Context(), filepath.Join(ledger, "v1"), filepath.Base(dirs[0]))
+	attempt, err := journal.StartAttempt(t.Context(), filepath.Join(ledger, "v2"), filepath.Base(dirs[0]))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +214,7 @@ func TestImportAndCheckExitCodes(t *testing.T) {
 	if code := runFixture(t, []string{"adopt", "<capture>", snap}, testEnv(&out, &errb)); code != ExitOK {
 		t.Fatalf("import code %d %s", code, errb.String())
 	}
-	if !strings.Contains(out.String(), "schema: 1") {
+	if !strings.Contains(out.String(), "schema: 2") {
 		t.Errorf("import output %.200s", out.String())
 	}
 	out.Reset()

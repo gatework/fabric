@@ -14,8 +14,8 @@ import (
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/observation"
 	"github.com/gatework/fabric/vendors/nxos"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/evidence"
 	wire "github.com/gatework/netparse/observation"
 )
 
@@ -148,5 +148,17 @@ func TestInvalidNVEClaimsDoNotBecomeOverlayFacts(t *testing.T) {
 		}) {
 			t.Fatal("unconfirmed peer became overlay evidence")
 		}
+	}
+}
+
+func TestIdentityConflictCannotProduceOverlayFacts(t *testing.T) {
+	t.Parallel()
+	c := overlayCapture(t, map[evidence.Dimension]string{device.DimConfig: "leaf.cfg"})
+	c.Outputs[0].Identity = evidence.IdentityMismatch
+	got, err := observation.ProjectOverlay(t.Context(), c)
+	if err != nil || got.VTEP != nil || !slices.ContainsFunc(got.Evidence, func(e observation.Evidence) bool {
+		return e.Dimension == device.DimConfig && e.Status == evidence.StatusFailed
+	}) {
+		t.Fatalf("mismatched configuration reached projection: %+v %v", got, err)
 	}
 }

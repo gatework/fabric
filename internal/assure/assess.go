@@ -9,7 +9,7 @@ import (
 
 	inventory "github.com/gatework/fabric/internal/fleet"
 
-	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/v2/assess"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -45,9 +45,21 @@ func Check(ctx context.Context, req CheckRequest) (check.Report, error) {
 	}
 	var fabrics []*check.Fabric
 	regions := regionalSwitches(req.Fleet)
+	if in := req.Fleet.Intent; in != nil {
+		for _, r := range in.Regions {
+			for _, s := range r.Switches {
+				if req.Fleet.Selected(s.Mgmt.Addr) {
+					if _, ok := regions[r.Name]; !ok {
+						regions[r.Name] = nil
+					}
+					break
+				}
+			}
+		}
+	}
 	var prev map[string]*device.Switch
 	if req.Previous != nil {
-		prev = req.Previous.ByKey()
+		prev = previousSwitches(req.Previous, req.Fleet)
 	}
 	for _, name := range slices.Sorted(maps.Keys(regions)) {
 		if req.Region != "" && name != req.Region {

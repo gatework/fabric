@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/change"
+	"github.com/gatework/netops/v2/change"
 
 	"github.com/gatework/fabric/device"
 )

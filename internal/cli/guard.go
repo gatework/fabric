@@ -5,10 +5,10 @@ import (
 	"net/netip"
 	"reflect"
 
-	"github.com/gatework/netops/authz"
-	ndevice "github.com/gatework/netops/device"
-	"github.com/gatework/netops/lease"
-	"github.com/gatework/netops/operator"
+	"github.com/gatework/netops/v2/authz"
+	ndevice "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/lease"
+	"github.com/gatework/netops/v2/operator"
 
 	"github.com/gatework/fabric/internal/bootstrap"
 	"github.com/gatework/fabric/internal/review"
@@ -24,8 +24,8 @@ type guard struct {
 	leases  *lease.Manager
 }
 
-func newGuard(e env, authzPath string) (*guard, error) {
-	policy, err := bootstrap.ReadAuthz(authzPath)
+func newGuard(ctx context.Context, e env, authzPath string) (*guard, error) {
+	policy, err := bootstrap.ReadAuthz(ctx, authzPath)
 	if err != nil {
 		return nil, err
 	}
@@ -38,12 +38,9 @@ func newGuard(e env, authzPath string) (*guard, error) {
 }
 
 // Bind the exact inventory used to build the dialer, including view and
-// policy labels. Standalone execution uses the plan's own device identity.
+// policy labels. Without an inventory no device can be authorized.
 func (g *guard) bind(ctx context.Context, devices []ndevice.Device) {
 	g.allow = operator.DeviceAuthorization(ctx)
-	if devices == nil {
-		return
-	}
 	g.devices = make(map[netip.Addr]ndevice.Device, len(devices))
 	for _, d := range devices {
 		g.devices[d.Mgmt] = d.Clone()
@@ -52,13 +49,11 @@ func (g *guard) bind(ctx context.Context, devices []ndevice.Device) {
 
 func (g *guard) authorize(perm authz.Permission) func(ndevice.Device) error {
 	return func(d ndevice.Device) error {
-		if g.devices != nil {
-			original, ok := g.devices[d.Mgmt]
-			if !ok || d.Platform != original.Platform {
-				return review.ErrTampered
-			}
-			d = original
+		original, ok := g.devices[d.Mgmt]
+		if !ok || d.Platform != original.Platform {
+			return review.ErrTampered
 		}
+		d = original
 		if g.allow != nil && !g.allow("fabric", d.Clone()) {
 			return review.ErrTampered
 		}
@@ -72,22 +67,29 @@ func (g *guard) authorize(perm authz.Permission) func(ndevice.Device) error {
 // All workers read an immutable binding. A revoked policy or a replaced
 // inventory member between the checkpoint and a command stops delivery.
 func (g *guard) recheck(ctx context.Context, e env, b *review.Bundle, policyPath string, perm authz.Permission) func(ndevice.Device) error {
+	peers := make(map[netip.Addr]ndevice.Device)
+	for _, it := range b.Items {
+		if it.Peer != nil {
+			peers[it.Plan.Target().Mgmt] = it.Peer.Device.Clone()
+		}
+	}
 	return func(d ndevice.Device) error {
-		if g.devices != nil {
-			ds, err := e.reviewedDevices(ctx, b)
-			if err != nil {
-				return err
-			}
-			if len(ds) != len(g.devices) {
+		if b.ExecutionOwner != "cli" {
+			return errExecutionOwner
+		}
+		ds, err := e.reviewedDevices(ctx, b)
+		if err != nil {
+			return err
+		}
+		if len(ds) != len(g.devices) {
+			return review.ErrTampered
+		}
+		for _, current := range ds {
+			if !reflect.DeepEqual(g.devices[current.Mgmt], current) {
 				return review.ErrTampered
 			}
-			for _, current := range ds {
-				if !reflect.DeepEqual(g.devices[current.Mgmt], current) {
-					return review.ErrTampered
-				}
-			}
 		}
-		policy, err := bootstrap.ReadAuthz(policyPath)
+		policy, err := bootstrap.ReadAuthz(ctx, policyPath)
 		if err != nil {
 			return err
 		}
@@ -95,6 +97,13 @@ func (g *guard) recheck(ctx context.Context, e env, b *review.Bundle, policyPath
 		now.policy = policy
 		if err := now.authorize(perm)(d); err != nil {
 			return err
+		}
+		// Access repairs use the unchanged peer as a live prerequisite.
+		// Its permission can be withdrawn independently of the writer.
+		if peer, ok := peers[d.Mgmt]; ok {
+			if err := now.authorize(authz.PermView)(peer); err != nil {
+				return err
+			}
 		}
 		if b.RestoreHealth != nil {
 			return now.authorize(authz.PermApprove)(d)

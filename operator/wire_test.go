@@ -3,7 +3,7 @@ package operator
 import (
 	"testing"
 
-	op "github.com/gatework/netops/operator"
+	op "github.com/gatework/netops/v2/operator"
 )
 
 func TestResultSchemaIsPrivateToEachDeclaration(t *testing.T) {
@@ -28,5 +28,33 @@ func TestResultSchemaIsPrivateToEachDeclaration(t *testing.T) {
 	first["unexpected"] = true
 	if _, ok := shape()["unexpected"]; ok {
 		t.Fatal("a caller changed the shared result contract")
+	}
+}
+
+func TestLinkedApplyExposesOnlyHumanHandoff(t *testing.T) {
+	t.Parallel()
+	for _, catalog := range [][]op.Operation{Operations(), OperationsForEnvironment("lab", t.TempDir())} {
+		found := false
+		for _, route := range catalog {
+			if route.ID == "fabric.intent.migrate" {
+				t.Fatal("local migration exposed in linked catalog")
+			}
+			if route.ID != "fabric.change.apply" {
+				continue
+			}
+			found = true
+			if route.Effect != "operator_cli" {
+				t.Fatalf("unexpected write effect %s", route.Effect)
+			}
+			if review, execute := route.ManagedChange(); review != nil || execute != nil {
+				t.Fatal("bound write callbacks")
+			}
+			if review, execute := route.ManagedChangeForEnvironment("lab", t.TempDir()); review != nil || execute != nil {
+				t.Fatal("late-bound write callbacks")
+			}
+		}
+		if !found {
+			t.Fatal("missing human handoff")
+		}
 	}
 }

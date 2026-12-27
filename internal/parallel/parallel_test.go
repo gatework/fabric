@@ -60,3 +60,16 @@ func TestMapCancellationWhileWorkerBusy(t *testing.T) {
 		}
 	})
 }
+
+func TestPanicIsIsolatedToOneInput(t *testing.T) {
+	t.Parallel()
+	out, errs := parallel.Map(t.Context(), 1, []int{0, 1}, func(_ context.Context, i int) (int, error) {
+		if i == 0 {
+			panic("private device response")
+		}
+		return i, nil
+	})
+	if errs[0] == nil || errs[0].Error() != "fabric: internal worker failure" || errs[1] != nil || out[1] != 1 {
+		t.Fatalf("unexpected worker report %v %v", out, errs)
+	}
+}
