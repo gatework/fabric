@@ -10,12 +10,13 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/assess"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/assess"
+	ncli "github.com/gatework/netops/v2/cli"
 
-	"github.com/gatework/fabric/device"
+	"github.com/gatework/netops/v2/term"
+
+	"github.com/gatework/fabric/internal/app"
+
 	"github.com/gatework/fabric/internal/assure"
 	"github.com/gatework/fabric/internal/bootstrap"
 	"github.com/gatework/fabric/internal/capacity"
@@ -36,7 +37,7 @@ func newStatus(e env) *cobra.Command {
 		Short: "全网健康总览：控制面指标、合规偏差与健康评分（证据不完整显示未知）",
 		RunE: ff.query(e, nil, func(cmd *cobra.Command, _ []string, fleet *inventory.Fleet) error {
 
-			base, err := bootstrap.ReadBaseline(basePath)
+			base, err := bootstrap.ReadBaseline(cmd.Context(), basePath)
 			if err != nil {
 				return err
 			}
@@ -50,6 +51,11 @@ func newStatus(e env) *cobra.Command {
 				}
 			} else {
 				printStatus(e, rep, topIssues(findings), verbose)
+			}
+			// A region entirely absent from the capture has no rule
+			// assessments. Its expected members must still count as missing.
+			if (asJSON || threshold.Valid()) && rep.Incomplete() {
+				return exit(ExitIncomplete, "")
 			}
 			if threshold.Valid() {
 				return checkExit(findings, threshold)
@@ -143,20 +149,38 @@ func printStatus(e env, rep status.Report, issues map[string]string, verbose boo
 }
 
 func newLocate(e env) *cobra.Command {
+	var scope endpoint.Scope
+	var vlan, vni string
 	var ff fleetReadFlags
 	var asJSON bool
 	c := &cobra.Command{
 		Use:   "locate MAC|IP",
 		Short: "终端定位：MAC 或 IP 接在哪台交换机哪个端口，被哪些 VTEP 学到",
-		Args:  cobra.ExactArgs(1),
-		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimMACs, device.DimL2Routes, device.DimMACIPs}, func(cmd *cobra.Command, args []string, fleet *inventory.Fleet) error {
-			res := assure.Endpoints(fleet).Lookup(args[0])
+		Args: func(cmd *cobra.Command, args []string) error {
+			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
+				return err
+			}
+			var err error
+			scope, err = app.LocationScope(args[0], scope.Region, scope.VRF, vlan, vni)
+			if err != nil {
+				return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
+			}
+			return nil
+		},
+		RunE: ff.query(e, app.LocateDimensions(), func(cmd *cobra.Command, args []string, fleet *inventory.Fleet) error {
+			res := assure.Endpoints(fleet).LookupScoped(args[0], scope)
 			if asJSON {
 				if err := ncli.WriteCommandResult(cmd, res, fleet.Freshness); err != nil {
 					return err
 				}
 			} else {
 				printLocate(e, res)
+			}
+			if res.Status == "ambiguous" {
+				return term.WithIssue(exit(ExitIncomplete, "定位结果有歧义，请指定 --region、--vrf、--vlan 或 --vni"), term.Issue{Code: "scope_ambiguous"})
+			}
+			if res.Status == "conflict" {
+				return exit(ExitFindings, "观测存在冲突")
 			}
 			if len(res.Attached)+len(res.Remote) == 0 {
 				if len(res.Missing) > 0 {
@@ -169,6 +193,11 @@ func newLocate(e env) *cobra.Command {
 	}
 	ff.bindRead(c, false)
 	c.Flags().BoolVar(&asJSON, "json", false, "输出 JSON")
+	ncli.SetResultSchema(c, "fabric.locate.v2")
+	c.Flags().StringVar(&scope.Region, "region", "", "限制区域")
+	c.Flags().StringVar(&scope.VRF, "vrf", "", "限制 VRF")
+	c.Flags().StringVar(&vlan, "vlan", "", "限制 VLAN")
+	c.Flags().StringVar(&vni, "vni", "", "限制 VNI")
 	return c
 }
 
@@ -214,7 +243,7 @@ func newCapacity(e env) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "capacity",
 		Short: "容量：区域资源池与单机规模（VLAN、端口、MAC 表、NVE 对端、聚合）",
-		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs, device.DimNVEPeers}, func(cmd *cobra.Command, _ []string, fleet *inventory.Fleet) error {
+		RunE: ff.query(e, app.CapacityDimensions(), func(cmd *cobra.Command, _ []string, fleet *inventory.Fleet) error {
 			regions := assure.Capacity(fleet, region, lim)
 			if asJSON {
 				return ncli.WriteCommandResult(cmd, regions, fleet.Freshness)

@@ -67,7 +67,7 @@ func day0(c *invocation) (any, error) {
 		}
 		path = settings.Intent
 	}
-	in, err := bootstrap.ReadIntent(path)
+	in, err := bootstrap.ReadIntent(c.ctx, path)
 	if err != nil {
 		return nil, err
 	}

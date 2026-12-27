@@ -9,7 +9,7 @@ import (
 
 	inventory "github.com/gatework/fabric/internal/fleet"
 
-	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/v2/assess"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -20,6 +20,7 @@ import (
 	"github.com/gatework/fabric/internal/reach"
 	"github.com/gatework/fabric/internal/status"
 	"github.com/gatework/fabric/internal/topology"
+	"github.com/gatework/fabric/observation"
 )
 
 // Status runs the assessment and summarizes health per switch and region.
@@ -94,7 +95,11 @@ func Endpoints(f *inventory.Fleet) *endpoint.Index {
 	}
 	var regions []endpoint.Region
 	for _, name := range slices.Sorted(maps.Keys(groups)) {
-		regions = append(regions, endpoint.Region{Name: name, Switches: groups[name], Peers: declaredPeers(f, name)})
+		domains := make(map[*device.Switch]map[fabric.VLAN]device.BridgeDomain, len(groups[name]))
+		for _, sw := range groups[name] {
+			domains[sw] = observation.BridgeDomains(sw)
+		}
+		regions = append(regions, endpoint.Region{Name: name, Switches: groups[name], Domains: domains, Peers: declaredPeers(f, name)})
 	}
 	return endpoint.Build(regions)
 }

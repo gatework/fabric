@@ -6,8 +6,8 @@ import (
 	"net/netip"
 	"slices"
 
-	"github.com/gatework/netops/set"
-	"github.com/gatework/netops/set/ipset"
+	"github.com/gatework/netops/v2/set"
+	"github.com/gatework/netops/v2/set/ipset"
 )
 
 // ErrExhausted reports a pool without a free value.

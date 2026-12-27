@@ -69,19 +69,25 @@
 - `result.observations` 逐条标记来源和实际观测时刻。单命令维度的来源与时间必须和对应命令回执一致。
 - `evidence` 保留批次与所选命令的原始观测 ID，不包含命令、配置、提示符或正文。`partial` 时检查 `issues` 再下结论。回执缺失、冲突、时间不明、表格仅部分解析和过滤异常行都影响证据完整性。缺证时不推断设备未配置该功能。
 - 本入口只处理 NX-OS 的五张表。暂不包含 OSPF、vPC 会话、CDP 邻接、EVPN 路由明细或跨设备推断。MAC 表中可能有多条同一地址的观测，位置判断需结合 VLAN、对端和路径。
-- 观测结果不能批准写入。`change.apply` 在通用注册表中仅提供人工交接。托管执行另需计划复核、摘要确认与写入授权。本轮只用合成证据验证读取和权限声明，未下发配置，也未连接设备。
+- 观测结果不能批准写入。`change.apply` 在通用注册表中仅提供人工交接。服务端绑定环境也不提供托管执行回调。独立环境的设备变更需要操作员在本地 CLI 审阅并确认完整摘要。Motor 托管目标只可走其自身审批链。未绑定、归属不明或混合批次必须停止交接，详见[迁移说明](migration-v2.md)。本轮只用合成证据验证读取和权限声明，未下发配置，也未连接设备。
+
+## 地址复用与查询边界
+
+`fabric.locate` 支持 `region`、`vrf`、`vlan`、`vni` 共同限定。路径的源和目的可分别提供 `src-region`、`src-vrf`、`dst-region`、`dst-vrf`。两者的结果版本均为 2。先检查操作状态、证据和问题，再看业务结果。出现 `ambiguous` 时请用户选择区域和路由域，不能用第一条结果继续规划。服务端只发布显式声明过的工具，本地 `intent migrate` 不进入目录。
+
+区分资源操作的 `.save` 与 `change.plan` 的 `save` 参数。前者保存正式意图，要求预览返回的 revision 和 plan、save 权限。后者在计划中记录人工执行成功后是否保存启动配置，不触发设备操作。
 
 ## 操作与权限全表
 
-该版本 Fabric 的两个注册入口各有 51 项声明。下表省略每个操作的 `fabric.` 前缀。实际可调用范围由服务目录和授权决定，`operator_cli` 项只给出人工操作路径。
+该版本 Fabric 的两个注册入口各有 52 项声明。下表省略每个操作的 `fabric.` 前缀。实际可调用范围由服务目录和授权决定，`operator_cli` 项只给出人工操作路径。
 
 资源类操作预览与 `.save` 分开授权。检查和容量查询面向已有观测。配置备份、工件解析和变更回执详情需要敏感读取权限。恢复计划同时需要核实与规划权限。
 
-### 24 项 · 权限 `read` · 效果 `read` · 范围 `environment`
+### 25 项 · 权限 `read` · 效果 `read` · 范围 `environment`
 
 - `assign`、`cache.status`、`capacity`、`check`、`collect.preview`、`collections`、`diff`
 - `impact`、`locate`、`members`、`model`、`network.add`、`network.remove`、`path`
-- `port.free`、`port.release`、`snapshot.list`、`status`、`switch.add`、`switch.remove`、`switch.show`
+- `port.free`、`port.release`、`reproject`、`snapshot.list`、`status`、`switch.add`、`switch.remove`、`switch.show`
 - `template.list`、`tenant.add`、`topology`
 
 ### 8 项 · 权限 `sensitive_read` · 效果 `read` · 范围 `environment`

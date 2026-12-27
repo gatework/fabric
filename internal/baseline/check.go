@@ -5,8 +5,8 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/drift"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/drift"
 
 	"github.com/gatework/fabric/device"
 )

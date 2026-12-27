@@ -4,11 +4,12 @@ import (
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/internal/endpoint"
 	"github.com/gatework/fabric/internal/reach"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // PathCandidates retains both local and remote sightings for a queried endpoint.
 type PathCandidates struct {
+	Status    string         `json:"status"`
 	Query     string         `json:"query"`
 	MACs      []fabric.MAC   `json:"macs"`
 	Attached  []PathLocation `json:"attached"`
@@ -19,6 +20,10 @@ type PathCandidates struct {
 
 // PathLocation identifies the reporting switch, the original table and any port evidence.
 type PathLocation struct {
+	VRF         string             `json:"vrf,omitempty"`
+	Conflict    bool               `json:"conflict,omitempty"`
+	Bundle      string             `json:"bundle,omitempty"`
+	Members     []string           `json:"members,omitempty"`
 	Source      evidence.Dimension `json:"source"`
 	PortSource  evidence.Dimension `json:"port_source,omitempty"`
 	Region      string             `json:"region"`
@@ -39,6 +44,7 @@ type PathLocation struct {
 
 // PathEnd is an endpoint resolved to one attachment.
 type PathEnd struct {
+	Region string      `json:"region"`
 	Query  string      `json:"query"`
 	Switch string      `json:"switch"`
 	Port   string      `json:"port,omitempty"`
@@ -81,7 +87,7 @@ type PathTrace struct {
 }
 
 func pathCandidates(r endpoint.Result) PathCandidates {
-	p := PathCandidates{Query: r.Query, MACs: r.MACs, Missing: r.Missing, Anomalies: r.Anomalies}
+	p := PathCandidates{Status: r.Status, Query: r.Query, MACs: r.MACs, Missing: r.Missing, Anomalies: r.Anomalies}
 	for _, l := range r.Attached {
 		p.Attached = append(p.Attached, PathLocation(l))
 	}

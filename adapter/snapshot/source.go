@@ -8,10 +8,10 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store/backup"
-	shared "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store/backup"
+	shared "github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/fabric/vendors/nxos"
 )

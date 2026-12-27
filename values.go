@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/gatework/netops/iface"
+	"github.com/gatework/netops/v2/iface"
 )
 
 // ErrInvalid reports a value outside its domain.

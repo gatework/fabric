@@ -309,16 +309,42 @@ func (v *validator) links(path string, r *Region) {
 	}
 }
 
+func (v *validator) placement(path string, r *Region, p Placement, names []string) {
+	switch p {
+	case PlaceAll, PlaceNone:
+		if len(names) != 0 {
+			v.add(path, "placement %s cannot list switches", p)
+		}
+	case PlaceSelected:
+		if len(names) == 0 {
+			v.add(path, "selected placement needs at least one switch")
+		}
+	default:
+		v.add(path, "placement must be all, selected or none")
+	}
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		if s, ok := r.Switch(name); !ok || !s.Role.VTEP() {
+			v.add(path, "switch %s is not a VTEP of this region", name)
+		}
+		if seen[name] {
+			v.add(path, "duplicate placement member %s", name)
+		}
+		seen[name] = true
+	}
+}
+
 func (v *validator) tenants(path string, r *Region) map[VNI]bool {
 	l3 := map[VNI]bool{}
 	vlans := map[VLAN]bool{}
 	seen := map[string]bool{}
 	for _, t := range r.Tenants {
 		tp := path + ".tenants[" + t.Name + "]"
-		if t.Name == "" || seen[t.Name] {
+		v.placement(tp, r, t.Placement, t.Switches)
+		if strings.TrimSpace(t.Name) == "" || strings.TrimSpace(t.Name) != t.Name || seen[strings.ToLower(t.Name)] {
 			v.add(tp, "tenant name is empty or duplicated")
 		}
-		seen[t.Name] = true
+		seen[strings.ToLower(t.Name)] = true
 		if !t.L3VNI.Valid() {
 			v.add(tp, "l3vni is required")
 		} else if l3[t.L3VNI] {
@@ -341,7 +367,8 @@ func (v *validator) networks(path string, r *Region, l3 map[VNI]bool) {
 		vlans[t.VLAN] = true
 	}
 	vnis := map[VNI]VLAN{}
-	var gateways []netip.Prefix
+	var gateways []*Network
+	underlay := r.Addresses()
 	for _, n := range r.Networks {
 		np := path + ".networks[" + n.VLAN.String() + "]"
 		if !n.VLAN.Valid() {
@@ -363,23 +390,25 @@ func (v *validator) networks(path string, r *Region, l3 map[VNI]bool) {
 		default:
 			vnis[vni] = n.VLAN
 		}
-		gateways = v.routing(np, r, n, gateways)
+		gateways = v.routing(np, r, n, gateways, underlay)
 	}
 }
 
 // routing checks a network's tenant, gateway and placement, and returns
 // the gateways seen so far.
-func (v *validator) routing(np string, r *Region, n *Network, gateways []netip.Prefix) []netip.Prefix {
+func (v *validator) routing(np string, r *Region, n *Network, gateways []*Network, underlay []netip.Addr) []*Network {
 	if n.Tenant != "" {
-		if _, ok := r.Tenant(n.Tenant); !ok {
+		if t, ok := r.Tenant(n.Tenant); !ok {
 			v.add(np, "unknown tenant %s", n.Tenant)
+		} else {
+			for _, s := range r.Switches {
+				if r.Carries(n, s) && !r.Hosts(t, s) {
+					v.add(np, "tenant %s not placed on %s", t.Name, s.Name)
+				}
+			}
 		}
 	}
-	for _, name := range n.Switches {
-		if s, ok := r.Switch(name); !ok || !s.Role.VTEP() {
-			v.add(np, "switch %s is not a VTEP of this region", name)
-		}
-	}
+	v.placement(np, r, n.Placement, n.Switches)
 	if !n.Gateway.IsValid() {
 		return gateways
 	}
@@ -387,8 +416,8 @@ func (v *validator) routing(np string, r *Region, n *Network, gateways []netip.P
 		v.add(np, "a gateway needs a tenant")
 	}
 	for _, g := range gateways {
-		if g.Overlaps(n.Gateway.Prefix) {
-			v.add(np, "gateway %s overlaps %s", n.Gateway, g)
+		if g.Gateway.Overlaps(n.Gateway.Prefix) && !r.IsolatedVRFs(n.Tenant, g.Tenant) {
+			v.add(np, "gateway %s overlaps %s", n.Gateway, g.Gateway)
 		}
 	}
 	for _, l := range r.Links {
@@ -396,7 +425,17 @@ func (v *validator) routing(np string, r *Region, n *Network, gateways []netip.P
 			v.add(np, "gateway %s overlaps fabric link %s", n.Gateway, l.A.Address.Masked())
 		}
 	}
-	return append(gateways, n.Gateway.Prefix)
+	for _, addr := range underlay {
+		if n.Gateway.Contains(addr) {
+			v.add(np, "gateway %s overlaps underlay address %s", n.Gateway, addr)
+		}
+	}
+	for _, s := range r.Switches {
+		if n.Gateway.Contains(s.Mgmt.Addr) {
+			v.add(np, "gateway %s overlaps management address %s", n.Gateway, s.Mgmt)
+		}
+	}
+	return append(gateways, n)
 }
 
 func (v *validator) profiles(path string, r *Region) {
@@ -522,7 +561,10 @@ func (v *validator) attachmentNetworks(ap string, r *Region, a *Attachment) {
 	if a.Access != nil {
 		for _, name := range a.Switches() {
 			sw, _ := r.Switch(name)
-			for _, id := range append(slices.Clone(a.Networks), a.Access.NativeVLAN) {
+			for _, id := range append(slices.Clone(spec.Networks), a.Access.NativeVLAN) {
+				if n, ok := r.Network(id); ok && sw != nil && sw.Role.VTEP() && !r.Carries(n, sw) {
+					v.add(ap, "network %s is not deployed on %s", id, name)
+				}
 				if id != 0 && r.CoreVLAN(sw, id) {
 					v.add(ap, "VLAN %s is reserved for tenant routing on %s", id, name)
 				}

@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/change"
-	ndevice "github.com/gatework/netops/device"
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/change"
+	ndevice "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/set"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"

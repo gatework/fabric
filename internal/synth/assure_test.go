@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/v2/assess"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"

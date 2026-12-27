@@ -7,7 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/internal/bootstrap"
@@ -30,7 +30,7 @@ func newTemplate(e env) *cobra.Command {
 			var in *fabric.Intent
 			var err error
 			if intent != "" {
-				in, err = bootstrap.ReadIntent(intent)
+				in, err = bootstrap.ReadIntent(cmd.Context(), intent)
 				if err != nil {
 					return exit(ExitError, "意图文件：%s", err)
 				}

@@ -8,10 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/lease"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/lease"
+	"github.com/gatework/netops/v2/ops"
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/deploy"
@@ -25,7 +26,7 @@ type changingSwitch struct {
 	stage string
 }
 
-func (s *changingSwitch) CheckpointFor(ctx context.Context, name string, baseline evidence.Digest, cmds []change.Command, save bool) (*device.Config, error) {
+func (s *changingSwitch) CheckpointFor(ctx context.Context, name string, baseline evidence.Digest, cmds []change.Command, save evidence.Digest) (*device.Config, error) {
 	if s.stage == "before checkpoint" {
 		s.drift = true
 	}
@@ -45,6 +46,10 @@ func (s *changingSwitch) Apply(ctx context.Context, run func(context.Context, ap
 	switch s.stage {
 	case "before health":
 		s.drift = true
+	case "new VNI missing":
+		s.activated = nil
+	case "new VNI wrong domain":
+		s.activated[0].Domain = "4092"
 	case "VNI down":
 		s.health["show nve vni"] = strings.ReplaceAll(s.health["show nve vni"], "Up    CP", "Down  CP")
 	case "member lost":
@@ -53,16 +58,16 @@ func (s *changingSwitch) Apply(ctx context.Context, run func(context.Context, ap
 	return opErr, closeErr
 }
 
-func (s *changingSwitch) Save(ctx context.Context, expected evidence.Digest) error {
+func (s *changingSwitch) Save(ctx context.Context, expected, procedure evidence.Digest) (ops.SaveReceipt, error) {
 	if s.stage == "before save" {
 		s.drift = true
 	}
-	return s.fakeSwitch.Save(ctx, expected)
+	return s.fakeSwitch.Save(ctx, expected, procedure)
 }
 
 func TestDeployChecksEverySessionAndLiveService(t *testing.T) {
 	t.Parallel()
-	b, err := review.Plan(review.PlanRequest{Fleet: fleet(t), Save: true})
+	b, err := review.Plan(review.PlanRequest{Fleet: fleet(t), Switches: leafNames(), SaveProcedure: reviewedSave(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,6 +79,8 @@ func TestDeployChecksEverySessionAndLiveService(t *testing.T) {
 		{"already satisfied after checkpoint", deploy.OutcomeDrifted},
 		{"before health", deploy.OutcomeUncertain},
 		{"VNI down", deploy.OutcomeDegraded},
+		{"new VNI missing", deploy.OutcomeDegraded},
+		{"new VNI wrong domain", deploy.OutcomeDegraded},
 		{"member lost", deploy.OutcomeDegraded},
 		{"before save", deploy.OutcomeSaveFailed},
 	} {
@@ -105,7 +112,7 @@ func TestDeployChecksEverySessionAndLiveService(t *testing.T) {
 func TestDeployChecksPeerAndExpiryBetweenWaves(t *testing.T) {
 	t.Parallel()
 	start := time.Unix(0, 0)
-	b, err := review.Plan(review.PlanRequest{Fleet: fleet(t), Now: start, Change: governance.Record{ExpiresAt: start.Add(time.Hour)}})
+	b, err := review.Plan(review.PlanRequest{Fleet: fleet(t), Switches: leafNames(), Now: start, Change: governance.Record{ExpiresAt: start.Add(time.Hour)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +199,7 @@ func TestNewPeerLinkRequiresBothSidesAfterSecondWave(t *testing.T) {
 		po.VPC = 0
 		sw.Config.Interfaces["port-channel10"] = po
 	}
-	b, err := review.Plan(review.PlanRequest{Fleet: f})
+	b, err := review.Plan(review.PlanRequest{Fleet: f, Switches: leafNames()})
 	if err != nil || len(b.Items) != 2 {
 		t.Fatalf("review peer-link creation: %v %v", err, b)
 	}

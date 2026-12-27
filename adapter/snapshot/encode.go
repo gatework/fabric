@@ -7,7 +7,7 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9_-]+`)

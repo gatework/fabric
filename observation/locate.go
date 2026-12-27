@@ -11,7 +11,7 @@ import (
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/endpoint"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // EndpointQuery selects either a MAC or an address prefix. Optional scoping
@@ -43,11 +43,7 @@ type Location struct {
 
 // BridgeDomain is a local forwarding domain. A conflict leaves the VNI
 // and VRF unset, preserving neither conflicting claim as authoritative.
-type BridgeDomain struct {
-	VNI      fabric.VNI
-	VRF      string
-	Conflict bool
-}
+type BridgeDomain = device.BridgeDomain
 
 // BridgeDomains reconciles configured VLANs and the live NVE table.
 func BridgeDomains(sw *device.Switch) map[fabric.VLAN]BridgeDomain {
@@ -225,38 +221,12 @@ func locationOf(sw *device.Switch, raw endpoint.Location, domain BridgeDomain) L
 		l.Status = evidence.StatusPartial
 	}
 	l.VNI, l.VRF, l.Conflict = domain.VNI, domain.VRF, domain.Conflict
-	l.Conflict = l.Conflict || strings.Contains(raw.Flags, "Dup") || strings.Contains(raw.Flags, "PF")
+	l.Conflict = l.Conflict || raw.Conflict || strings.Contains(raw.Flags, "Dup") || strings.Contains(raw.Flags, "PF")
 	if l.Conflict {
 		l.Status = evidence.StatusPartial
 	}
-	if l.Local && l.Port != "" && sw.Has(device.DimPortChannels) {
-		l.resolveBundle(sw.State.PortChannels)
-	}
+	l.Bundle, l.Members = raw.Bundle, slices.Clone(raw.Members)
 	return l
-}
-
-func (l *Location) resolveBundle(bundles []device.PortChannel) {
-	for _, b := range bundles {
-		if !b.Up {
-			continue
-		}
-		bundle, _ := device.CanonicalInterface(b.Name)
-		var members []string
-		for _, m := range b.Members {
-			if m.Bundled {
-				port, _ := device.CanonicalInterface(m.Port)
-				members = append(members, port)
-			}
-		}
-		if l.Port == bundle || slices.Contains(members, l.Port) {
-			if l.Bundle != "" {
-				l.Bundle, l.Members, l.Conflict, l.Status = "", nil, true, evidence.StatusPartial
-				return
-			}
-			l.Bundle, l.Members = bundle, members
-			slices.SortFunc(l.Members, device.ComparePorts)
-		}
-	}
 }
 
 // A domain number can be reused by multiple vPC pairs. Associate only a

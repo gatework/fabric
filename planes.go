@@ -6,7 +6,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/set"
 )
 
 // PlaneVLANs validates a connection's plane label or its explicit plane-to-VLAN

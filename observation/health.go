@@ -10,7 +10,7 @@ import (
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/rollout"
 	"github.com/gatework/fabric/vendors/nxos"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // HealthDimensions returns the runtime tables required for a leaf repair.

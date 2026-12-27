@@ -23,7 +23,7 @@ func newSwitches(t *testing.T) *fabric.Region {
 		A: fabric.LinkEnd{Switch: "DC1-LEF03", Interface: "Ethernet1/49", Address: fabric.MustParsePrefix("10.1.0.9/30")},
 		B: fabric.LinkEnd{Switch: "DC1-SPN02", Interface: "Ethernet1/3", Address: fabric.MustParsePrefix("10.1.0.10/30")},
 	})
-	in := &fabric.Intent{Schema: 1, Regions: []*fabric.Region{r}}
+	in := &fabric.Intent{Schema: fabric.IntentSchema, Regions: []*fabric.Region{r}}
 	if err := in.Validate(); err != nil {
 		t.Fatal(err)
 	}

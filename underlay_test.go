@@ -8,7 +8,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/set"
 
 	"github.com/gatework/fabric"
 )

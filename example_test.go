@@ -7,7 +7,7 @@ import (
 )
 
 func ExampleDecodeIntent() {
-	in, err := fabric.DecodeIntent([]byte(`schema: 1
+	in, err := fabric.DecodeIntent([]byte(`schema: 2
 regions:
   - name: dc1
     fabric: {asn: 65001, anycast_gateway_mac: 0000.2222.3333}
@@ -15,9 +15,9 @@ regions:
     switches:
       - {name: LEF01, mgmt: 198.51.100.11, role: leaf}
     tenants:
-      - {name: PROD, l3vni: 50000, vlan: 999}
+      - {placement: all, name: PROD, l3vni: 50000, vlan: 999}
     networks:
-      - {name: web, vlan: 100, tenant: PROD, gateway: 10.0.100.1/24}
+      - {placement: all, name: web, vlan: 100, tenant: PROD, gateway: 10.0.100.1/24}
 `))
 	if err != nil {
 		fmt.Println(err)

@@ -18,7 +18,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -61,6 +61,24 @@ func (m Mode) String() string {
 	}
 }
 
+// Code returns the stable identifier used in machine-readable results.
+func (m Mode) Code() string {
+	switch m {
+	case ModeLocal:
+		return "local"
+	case ModeBridged:
+		return "bridged"
+	case ModeRouted:
+		return "routed"
+	case ModeSeparated:
+		return "separated"
+	case ModeUnknown:
+		return "unknown"
+	default:
+		return "unknown"
+	}
+}
+
 // MarshalText encodes the label.
 func (m Mode) MarshalText() ([]byte, error) { return []byte(m.String()), nil }
 
@@ -75,6 +93,7 @@ type Hop struct {
 
 // End is one endpoint as the fabric places it.
 type End struct {
+	Region string      `json:"region"`
 	Query  string      `json:"query"`
 	Switch string      `json:"switch"`
 	Port   string      `json:"port,omitempty"`
@@ -87,10 +106,12 @@ type End struct {
 
 // Trace is the verified path between two endpoints.
 type Trace struct {
-	From  End        `json:"from"`
-	To    End        `json:"to"`
-	Mode  Mode       `json:"mode"`
-	L3VNI fabric.VNI `json:"l3vni,omitempty"`
+	From        End        `json:"from"`
+	To          End        `json:"to"`
+	Mode        Mode       `json:"mode"`
+	ModeCode    string     `json:"mode_code"`
+	VerdictCode string     `json:"verdict_code"`
+	L3VNI       fabric.VNI `json:"l3vni,omitempty"`
 	// Spines are the spines both VTEPs reach over healthy uplinks: the
 	// underlay ECMP set.
 	Spines  []string         `json:"spines,omitempty"`
@@ -116,11 +137,16 @@ func (f Fabric) Trace(from, to string) (Trace, error) {
 
 // TraceScoped resolves each endpoint inside its requested VRF before selecting an attachment.
 func (f Fabric) TraceScoped(from, to, srcVRF, dstVRF string) (Trace, error) {
-	a, err := f.end(from, srcVRF)
+	return f.TraceIn(from, to, endpoint.Scope{VRF: srcVRF}, endpoint.Scope{VRF: dstVRF})
+}
+
+// TraceIn applies independent scopes before resolving either attachment.
+func (f Fabric) TraceIn(from, to string, src, dst endpoint.Scope) (Trace, error) {
+	a, err := f.end(from, src)
 	if err != nil {
 		return Trace{}, err
 	}
-	b, err := f.end(to, dstVRF)
+	b, err := f.end(to, dst)
 	if err != nil {
 		return Trace{}, err
 	}
@@ -158,16 +184,18 @@ func (f Fabric) TraceScoped(from, to, srcVRF, dstVRF string) (Trace, error) {
 	h.access("目的", sb, b)
 	t.Hops = h.list
 	t.Verdict = topology.VerdictOK
+hopsCheck:
 	for i, x := range t.Hops {
 		switch x.Verdict {
 		case topology.VerdictFail:
 			t.Verdict, t.Break = topology.VerdictFail, &t.Hops[i]
-			return t, nil
+			break hopsCheck
 		case topology.VerdictUnknown:
 			t.Verdict = topology.VerdictUnknown
 		case topology.VerdictOK:
 		}
 	}
+	t.ModeCode, t.VerdictCode = t.Mode.Code(), t.Verdict.Code()
 	return t, nil
 }
 
@@ -183,18 +211,17 @@ var ErrAmbiguous = fmt.Errorf("reach: ambiguous endpoint")
 // Candidates lists the observed endpoint claims used to resolve a scoped trace.
 // Remote sightings retain their producer; a remote sighting alone cannot establish an attachment.
 func (f Fabric) Candidates(query, vrf string) endpoint.Result {
-	res := f.Index.Lookup(query)
-	if vrf != "" && len(res.Attached) > 0 {
-		res.Attached = slices.DeleteFunc(slices.Clone(res.Attached), func(l endpoint.Location) bool { return !f.inVRF(l, vrf) })
-		if len(res.Attached) == 0 {
-			res.Missing = append(res.Missing, "no proven attachment in VRF "+vrf)
-		}
-	}
-	return res
+	return f.Index.LookupScoped(query, endpoint.Scope{VRF: vrf})
 }
 
-func (f Fabric) end(query, vrf string) (End, error) {
-	res := f.Candidates(query, vrf)
+func (f Fabric) end(query string, scope endpoint.Scope) (End, error) {
+	res := f.Index.LookupScoped(query, scope)
+	if res.Status == "ambiguous" || res.Status == "conflict" {
+		return End{}, fmt.Errorf("%w: %s, specify region and VRF", ErrAmbiguous, query)
+	}
+	if len(res.Attached) == 0 && scope.VRF != "" && len(f.Index.Lookup(query).Attached) > 0 {
+		return End{}, fmt.Errorf("%w: %s in %s", ErrIncomplete, query, scope.VRF)
+	}
 	if len(res.Attached) == 0 {
 		if len(res.Remote) > 0 {
 			return End{}, fmt.Errorf("%w: %s observed remotely, attachment unknown", ErrIncomplete, query)
@@ -206,9 +233,8 @@ func (f Fabric) end(query, vrf string) (End, error) {
 	}
 	l := res.Attached[0]
 	for _, other := range res.Attached[1:] {
-		sameSegment := l.Region == other.Region && (l.VNI != 0 && l.VNI == other.VNI || l.VNI == 0 && other.VNI == 0 && l.VLAN == other.VLAN)
 		sameSite := other.Switch == l.Switch && other.Port == l.Port || other.Switch != l.Switch && peerOwns(f, []string{other.Switch}, l.Switch)
-		if other.MAC != l.MAC || !sameSegment || !sameSite {
+		if other.MAC != l.MAC || !sameSegment(l, other) || !sameSite {
 			return End{}, fmt.Errorf("%w: %s (%s/%s, %s/%s)", ErrAmbiguous, query, l.Switch, l.Port, other.Switch, other.Port)
 		}
 	}
@@ -217,11 +243,10 @@ func (f Fabric) end(query, vrf string) (End, error) {
 		return End{}, fmt.Errorf("%w: %s attachment table", ErrIncomplete, query)
 	}
 	l = res.Attached[i]
-	e := End{Query: query, Switch: l.Switch, Port: l.Port, VLAN: l.VLAN, VNI: l.VNI, MAC: l.MAC, IP: l.IP}
+	e := End{Region: l.Region, Query: query, Switch: l.Switch, Port: l.Port, VLAN: l.VLAN, VNI: l.VNI, MAC: l.MAC, IP: l.IP}
 	if e.IP == "" {
 		for _, x := range append(slices.Clone(res.Attached), res.Remote...) {
-			sameSegment := x.Region == l.Region && (l.VNI != 0 && x.VNI == l.VNI || l.VNI == 0 && x.VNI == 0 && x.VLAN == l.VLAN)
-			if x.MAC == l.MAC && x.IP != "" && sameSegment && f.complete(x) {
+			if x.MAC == l.MAC && x.IP != "" && sameSegment(l, x) && f.complete(x) {
 				e.IP = x.IP
 				break
 			}
@@ -233,18 +258,15 @@ func (f Fabric) end(query, vrf string) (End, error) {
 	return e, nil
 }
 
+// sameSegment falls back to the local VLAN only when neither observation
+// has a VNI. A known VNI can bridge different VLANs within the region.
+func sameSegment(a, b endpoint.Location) bool {
+	return a.Region == b.Region && a.VNI == b.VNI && (a.VNI != 0 || a.VLAN == b.VLAN)
+}
+
 func (f Fabric) complete(l endpoint.Location) bool {
 	sw := f.switchOf(l.Switch)
 	return sw != nil && sw.Has(l.Source) && (l.PortSource == "" || sw.Has(l.PortSource))
-}
-
-func (f Fabric) inVRF(l endpoint.Location, vrf string) bool {
-	sw := f.switchOf(l.Switch)
-	if sw == nil || sw.Config == nil {
-		return false
-	}
-	intf, ok := sw.Config.Interfaces[fmt.Sprintf("Vlan%d", l.VLAN)]
-	return ok && (intf.VRF == vrf || vrf == "default" && intf.VRF == "")
 }
 
 func (f Fabric) switchOf(name string) *device.Switch {

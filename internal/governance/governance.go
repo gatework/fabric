@@ -48,6 +48,20 @@ func (c Class) String() string {
 	}
 }
 
+// Code returns the stable identifier used in machine-readable results.
+func (c Class) Code() string {
+	switch c {
+	case ClassStandard:
+		return "standard"
+	case ClassNormal:
+		return "normal"
+	case ClassMajor:
+		return "major"
+	default:
+		return "unknown"
+	}
+}
+
 // MarshalText encodes the label.
 func (c Class) MarshalText() ([]byte, error) { return []byte(c.String()), nil }
 
@@ -221,7 +235,7 @@ type Decision struct {
 func Gate(rec Record, risk Risk, opt GateOptions) (Decision, error) {
 	d := Decision{Emergency: opt.Emergency, Reason: opt.Reason}
 	var errs []error
-	if !rec.ExpiresAt.IsZero() && opt.Now.After(rec.ExpiresAt) {
+	if !rec.ExpiresAt.IsZero() && !opt.Now.Before(rec.ExpiresAt) {
 		errs = append(errs, fmt.Errorf("%w at %s", ErrExpired, rec.ExpiresAt.Format(time.RFC3339)))
 	}
 	if opt.RequireTicket && rec.Ticket == "" {

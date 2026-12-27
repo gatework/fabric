@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/store/backup"
-	shared "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/store/backup"
+	shared "github.com/gatework/netops/v2/store/snapshot"
 )
 
 // ImportBackups publishes one new snapshot containing only configuration receipts.

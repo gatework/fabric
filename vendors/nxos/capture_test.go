@@ -6,7 +6,7 @@ import (
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/vendors/nxos"
-	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/v2/capture"
 )
 
 func TestPromptCannotRemovePeerEvidence(t *testing.T) {

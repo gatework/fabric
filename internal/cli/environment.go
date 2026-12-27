@@ -3,27 +3,29 @@ package cli
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/fabric/internal/app"
+
+	"github.com/gatework/netops/v2/store/environment"
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/batch"
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/cli/cachecmd"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	ndinventory "github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/store/snapshot"
-	"github.com/gatework/netops/term"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/cli/cachecmd"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	ndinventory "github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/store/snapshot"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/fabric/internal/bootstrap"
 	inventory "github.com/gatework/fabric/internal/fleet"
@@ -73,44 +75,20 @@ func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOp
 	if err != nil {
 		return nil, err
 	}
-	intent, err := bootstrap.ReadIntent(ff.intent)
+	intent, err := bootstrap.ReadIntent(cmd.Context(), ff.intent)
 	if err != nil {
 		return nil, err
 	}
-	inv, err := ndinventory.ReadFile(ctx, profile.Inventory)
-	if err != nil {
-		return nil, err
+	q := app.ReadRequest{Intent: intent, Mode: read.Mode(), Selector: sel, Dimensions: dims, Bits: ff.bits, Compare: cmd.Name() == "diff"}
+	if cmd.Name() == "status" || cmd.Name() == "check" || cmd.Name() == "locate" || cmd.Name() == "capacity" {
+		q.Region, _ = cmd.Flags().GetString("region")
+		q.Switch, _ = cmd.Flags().GetString("switch")
 	}
-	var targets []device.Device
-	if read.Mode() == cache.ModeLive && (cmd.Name() == "check" || cmd.Name() == "status") {
-		region, _ := cmd.Flags().GetString("region")
-		name, _ := cmd.Flags().GetString("switch")
-		targets = inventory.ScopeInspection(inv.All(), intent, sel, region, name, ff.bits)
-	} else {
-		targets = nxosTargets(inv, sel)
+	f, err := app.ReadEnvironment(ctx, layout, profile, q)
+	if errors.Is(err, app.ErrPartial) {
+		return f, exit(ExitIncomplete, "部分设备缺少所需证据")
 	}
-	if len(targets) == 0 {
-		return nil, fmt.Errorf("所选环境没有匹配的 NX-OS 设备")
-	}
-	readDevice := bootstrap.EnvironmentReader(ctx, layout, *profile, inv, read.Mode(), dims)
-	if read.Mode() == cache.ModeOffline {
-		readDevice, err = storedFleetReader(ctx, layout, *profile, targets, dims, readDevice)
-		if err != nil {
-			return nil, err
-		}
-	}
-	report, err := batch.Run(ctx, targets, batch.Options[inventory.Observation]{Task: readDevice})
-	if err != nil {
-		return nil, err
-	}
-	f := inventory.LiveFleet(ctx, intent, ff.bits, report.Results, cmd.Name() == "diff")
-	f.SourceEnvironment = profile.Name
-	for _, row := range report.Results {
-		if row.State != batch.StateSucceeded {
-			return f, exit(ExitIncomplete, "部分设备缺少所需证据")
-		}
-	}
-	return f, nil
+	return f, err
 }
 
 // reportFreshness shows the age of the actual fallback command, even if
@@ -143,8 +121,10 @@ func reportFreshness(w io.Writer, rows []cache.Freshness) {
 }
 
 func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Environment, intent string, sel, hosts device.Selector, output string, workers int) error {
-	if override, _ := cmd.Flags().GetString("env-file"); override != "" {
-		p.EnvFile = override
+	for _, flag := range []string{"port", "known-hosts", "host-key-policy", "login-timeout", "command-timeout", "env-file"} {
+		if cmd.Flags().Changed(flag) {
+			return fmt.Errorf("%w: --%s 与环境清单冲突", ncli.ErrUsage, flag)
+		}
 	}
 	inv, err := ndinventory.ReadFile(cmd.Context(), p.Inventory)
 	if err != nil {
@@ -153,7 +133,7 @@ func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Enviro
 	targets := nxosTargets(inv, sel)
 	targets = slices.DeleteFunc(targets, func(d device.Device) bool { return !hosts.Match(d) })
 	if intent != "" {
-		members, err := collectTargets(intent, nil)
+		members, err := collectTargets(cmd.Context(), intent, nil)
 		if err != nil {
 			return err
 		}
@@ -174,10 +154,7 @@ func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Enviro
 	// Strict live returns this attempt's original receipts, including failed commands.
 	read := bootstrap.EnvironmentReader(cmd.Context(), env, p, inv, cache.ModeLive, nil, nxos.RawCaptures()...)
 	e.environmentName = p.Name
-	return collectBatch(cmd, e, targets, output, workers, func(ctx context.Context, d device.Device) (capture.Capture, error) {
-		o, err := read(ctx, d)
-		return o.Capture, err
-	})
+	return collectBatch(cmd, e, targets, output, workers, read)
 }
 
 func nxosTargets(inv *device.Inventory, sel device.Selector) []device.Device {

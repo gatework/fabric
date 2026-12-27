@@ -11,12 +11,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/change"
-	ndevice "github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/journal"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/change"
+	ndevice "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/journal"
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/governance"
@@ -89,6 +89,7 @@ func ReadReport(ctx context.Context, root string, a *journal.Attempt, b *review.
 					return rep, review.ErrTampered
 				}
 				r.Record = &rec
+				r.SaveReceipt = rec.Clone().SaveReceipt
 				r.Saved = b.Save && !rec.Unconfirmed && saved(rec) && checkpointAcked(rec, r.Checkpoint)
 			} else if !errors.Is(err, journal.ErrNotFound) {
 				return rep, err
@@ -159,7 +160,8 @@ func matchesPlan(attempt string, it *review.Item, rec apply.Record) bool {
 }
 
 func saved(rec apply.Record) bool {
-	return slices.Contains(rec.Steps, apply.Step{Stage: apply.StageSave, Acked: true})
+	r := rec.SaveReceipt
+	return r != nil && r.Attempted && r.Sent && r.Confirmed && !r.Uncertain && slices.Contains(rec.Steps, apply.Step{Stage: apply.StageSave, Acked: true})
 }
 
 func checkpointAcked(rec apply.Record, checkpoint string) bool {
@@ -174,6 +176,7 @@ func matchesReceipt(attempt string, it *review.Item, r SwitchResult, rec apply.R
 		reported.Started.Equal(rec.Started) &&
 		reported.Identity.Attempt == rec.Identity.Attempt && reported.Status == rec.Status && reported.Observed == rec.Observed &&
 		reported.Acked == rec.Acked && reflect.DeepEqual(reported.Pending, rec.Pending) && slices.Equal(reported.Commands, rec.Commands) &&
+		reflect.DeepEqual(reported.SaveReceipt, rec.SaveReceipt) && reflect.DeepEqual(r.SaveReceipt, rec.SaveReceipt) &&
 		r.Saved == saved(rec) && slices.Equal(reported.Steps, rec.Steps)
 }
 
@@ -186,6 +189,9 @@ type Verification struct {
 
 // Verify uses read sessions only and never changes the original execution record.
 func Verify(ctx context.Context, root string, b *review.Bundle, rep Report, a *journal.Attempt, dial Dialer) ([]Verification, bool) {
+	if a == nil || b.Validate() != nil {
+		return nil, false
+	}
 	members := make(map[string]SwitchResult, len(rep.Results))
 	for _, r := range rep.Results {
 		members[r.Switch] = r
@@ -255,7 +261,7 @@ func verifySwitch(ctx context.Context, root string, b *review.Bundle, it *review
 }
 
 func verifyHealth(b *review.Bundle, it *review.Item, before, after rollout.Health) error {
-	if lost := healthLoss(it, before, after); len(lost) > 0 {
+	if lost := it.Services.Check(before, after); len(lost) > 0 {
 		return fmt.Errorf("health loss: %v", lost)
 	}
 	if !after.VPCPeerOK && createsPeerLink(it) {
@@ -346,15 +352,16 @@ func CheckRestore(ctx context.Context, root string, source *journal.Attempt, b *
 	if err != nil {
 		return err
 	}
-	if it.Plan.Baseline() != observed || cp.Checkpoint != restore.Name || cp.CheckpointFingerprint != string(restore.Fingerprint) || !reflect.DeepEqual(health, cp.Before) {
+	inverse := rollout.Transition{Added: original.Services.Removed, Removed: original.Services.Added}
+	if !reflect.DeepEqual(it.Services, inverse) || it.Plan.Baseline() != observed || cp.Checkpoint != restore.Name || cp.CheckpointFingerprint != string(restore.Fingerprint) || !reflect.DeepEqual(health, cp.Before) {
 		return review.ErrTampered
 	}
 	return nil
 }
 
 // PlanRestore reviews one durable native checkpoint against the configuration currently on the switch.
-func PlanRestore(ctx context.Context, root string, source *journal.Attempt, b *review.Bundle, addr netip.Addr, sw Switch, save bool, record governance.Record, now time.Time) (*review.Bundle, error) {
-	if source.Plan != b.ID || record.Requester == "" || strings.TrimSpace(record.Requester) != record.Requester {
+func PlanRestore(ctx context.Context, root string, source *journal.Attempt, b *review.Bundle, addr netip.Addr, sw Switch, procedure evidence.Digest, record governance.Record, now time.Time) (*review.Bundle, error) {
+	if procedure != "" && !procedure.Valid() || source.Plan != b.ID || record.Requester == "" || strings.TrimSpace(record.Requester) != record.Requester {
 		return nil, review.ErrTampered
 	}
 	st, err := store.OpenExisting(root)
@@ -398,8 +405,12 @@ func PlanRestore(ctx context.Context, root string, source *journal.Attempt, b *r
 	if err != nil {
 		return nil, err
 	}
-	item := &review.Item{Member: it.Member, Mgmt: it.Mgmt, PeerMgmt: it.PeerMgmt, Hostname: it.Hostname, Plan: p, Review: p.Commands()[0].Display(), Summary: map[string]int{"restore checkpoint": 1}}
-	out := &review.Bundle{Format: review.BundleFormat, Snapshot: b.Snapshot, Intent: b.Intent, Baseline: b.Baseline, RestoreHealth: cp.Before, CreatedAt: now.UTC(), Save: save, Items: []*review.Item{item}, Change: record, Risk: b.Risk, Strategy: rollout.Strategy{WaveSize: 1}}
+	services, err := rollout.Between(cfg, cp.Config)
+	if err != nil {
+		return nil, err
+	}
+	item := &review.Item{Services: services, SaveProcedure: procedure, Member: it.Member, Mgmt: it.Mgmt, PeerMgmt: it.PeerMgmt, Hostname: it.Hostname, Plan: p, Review: p.Commands()[0].Display(), Summary: map[string]int{"restore checkpoint": 1}}
+	out := &review.Bundle{Format: review.BundleFormat, Environment: b.Environment, Generation: b.Generation, ExecutionOwner: b.ExecutionOwner, Snapshot: b.Snapshot, Intent: b.Intent, Baseline: b.Baseline, RestoreHealth: cp.Before, CreatedAt: now.UTC(), Save: procedure != "", Items: []*review.Item{item}, Change: record, Risk: b.Risk, Strategy: rollout.Strategy{WaveSize: 1}}
 	out.Waves = rollout.Schedule([]rollout.Member{item.Member}, out.Strategy)
 	out.ID, err = review.BundleID(out)
 	return out, err

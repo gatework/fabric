@@ -35,7 +35,7 @@ func completionIntent(ctx context.Context, e env, cmd *cobra.Command) *fabric.In
 	if path == "" {
 		return nil
 	}
-	in, err := bootstrap.ReadIntent(path)
+	in, err := bootstrap.ReadIntent(ctx, path)
 	if err != nil {
 		return nil
 	}

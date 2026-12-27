@@ -5,7 +5,7 @@ import (
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/topology"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 func TestIncompleteNVEPeerCoverageCannotEstablishFailure(t *testing.T) {

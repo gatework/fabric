@@ -32,6 +32,7 @@ declared:
   - ./internal/assure
   - ./internal/review
   - ./internal/deploy
+  - ./internal/app
   - ./internal/cli
   - ./internal/corpus
   - ./internal/parallel
@@ -89,8 +90,12 @@ rules:
     only_local: [., ./internal/plan, ./device]
 
   - name: views of the observed fabric depend on the models only
-    packages: [./internal/status, ./internal/endpoint, ./internal/topology, ./internal/capacity]
+    packages: [./internal/status, ./internal/endpoint, ./internal/topology]
     only_local: [., ./device]
+
+  - name: capacity shares allocation reservations with provisioning
+    packages: [./internal/capacity]
+    only_local: [., ./device, ./internal/provision]
 
   - name: maintenance impact reads the topology audit and the observed switches
     packages: [./internal/maintenance]
@@ -131,6 +136,10 @@ rules:
   - name: the worker pool is generic
     packages: [./internal/parallel]
     deny: [./...]
+
+  - name: application reads use typed requests and never execute changes
+    packages: [./internal/app]
+    deny: [./internal/deploy, ./internal/cli, ./operator, ./cmd/..., github.com/spf13/...]
 
   - name: workflows do not reach the command line
     packages: [./internal/deploy, ./internal/review, ./internal/fleet, ./internal/assure, ./internal/bootstrap]

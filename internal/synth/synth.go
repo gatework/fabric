@@ -103,7 +103,7 @@ func (g *gen) build() {
 			Pools: fabric.Pools{RouterID: fabric.MustParsePrefix(fmt.Sprintf("10.%d.0.0/24", g.r)),
 				VTEP: fabric.MustParsePrefix(fmt.Sprintf("10.%d.1.0/24", g.r)), AnycastVTEP: fabric.MustParsePrefix(fmt.Sprintf("10.%d.2.0/24", g.r)),
 				Links: fabric.MustParsePrefix(fmt.Sprintf("10.%d.0.0/16", 100+g.r))}},
-		Tenants: []*fabric.Tenant{{Name: "PROD", L3VNI: 50000, VLAN: 999}},
+		Tenants: []*fabric.Tenant{{Placement: fabric.PlaceAll, Name: "PROD", L3VNI: 50000, VLAN: 999}},
 	}
 
 	for i := range s.Spines {
@@ -125,7 +125,7 @@ func (g *gen) build() {
 		}
 	}
 	for k := range s.Networks {
-		r.Networks = append(r.Networks, &fabric.Network{Name: fmt.Sprintf("net%d", k), VLAN: fabric.VLAN(100 + k), Tenant: "PROD",
+		r.Networks = append(r.Networks, &fabric.Network{Placement: fabric.PlaceAll, Name: fmt.Sprintf("net%d", k), VLAN: fabric.VLAN(100 + k), Tenant: "PROD",
 			Gateway: fabric.MustParsePrefix(fmt.Sprintf("10.%d.%d.1/24", g.r, 10+k))})
 	}
 	g.fleet.Intent.Regions = append(g.fleet.Intent.Regions, r)

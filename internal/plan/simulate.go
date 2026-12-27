@@ -97,7 +97,9 @@ func mask(cfg *device.Config, ops []Op) *device.Config {
 			if m.BGP != nil {
 				delete(m.BGP.VRFs, ref.Key)
 			}
-		case KindPort, KindPortChannel, KindInterface, KindInterfaceRst:
+		case KindPort, KindPortChannel, KindInterface:
+			maskInterface(m, op)
+		case KindInterfaceRst:
 			delete(m.Interfaces, ref.Key)
 		case KindOSPF:
 			delete(m.OSPF, ref.Key)
@@ -117,6 +119,41 @@ func mask(cfg *device.Config, ops []Op) *device.Config {
 		maskProcess(m, op)
 	}
 	return m
+}
+
+// Mask exactly the projection checked by Holds. A port operation must
+// preserve its L3 attributes and a routed update must preserve unrelated
+// settings (including VRF, descriptions, ACLs and additional addresses).
+func maskInterface(m *device.Config, op Op) {
+	name := op.Ref().Key
+	i, ok := m.Interfaces[name]
+	if !ok {
+		return
+	}
+	i.Admin, i.MTU, i.Layer2, i.Routed = device.AdminDefault, 0, false, false
+	if op.Ref().Kind == KindInterface {
+		i.OSPF = nil
+		if len(i.Addresses) <= 1 {
+			i.Addresses = nil
+		} else {
+			i.Addresses = i.Addresses[1:]
+		}
+		if len(i.Secondary) <= 1 {
+			i.Secondary = nil
+		} else {
+			i.Secondary = i.Secondary[1:]
+		}
+	} else {
+		i.Description, i.STPPortType, i.ChannelMode = "", "", ""
+		i.Mode, i.ModeSet, i.AllowedSet, i.PeerLink = 0, false, false, false
+		i.AccessVLAN, i.NativeVLAN, i.TrunkAllowed = 0, 0, nil
+		i.ChannelGroup, i.VPC = 0, 0
+	}
+	if reflect.DeepEqual(i, device.Interface{Name: i.Name, Kind: i.Kind}) {
+		delete(m.Interfaces, name)
+	} else {
+		m.Interfaces[name] = i
+	}
 }
 
 func maskSVI(m *device.Config, op Op) {

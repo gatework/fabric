@@ -60,8 +60,16 @@ func (b assignmentBatch) placeNetworks(r *fabric.Region, a *fabric.Attachment, r
 		return fmt.Errorf("%w: network extension requires a finite VLAN list", ErrConflict)
 	}
 	for _, name := range a.Switches() {
-		sw, _ := r.Switch(name)
-		cfg := b.obs.byName[name].Config
+		sw, found := r.Switch(name)
+		cfg, observed := b.obs.config(name)
+		if !found || !observed {
+			return fmt.Errorf("%w: %s needs inventory and configuration evidence", ErrNotFound, name)
+		}
+		if a.Access.AllVLANs && sw.Role.VTEP() {
+			if err := checkOpenTrunk(r, sw, cfg); err != nil {
+				return err
+			}
+		}
 		for _, vlan := range append(slices.Clone(a.Networks), a.Access.NativeVLAN) {
 			if vlan == 0 {
 				continue
@@ -70,6 +78,32 @@ func (b assignmentBatch) placeNetworks(r *fabric.Region, a *fabric.Attachment, r
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// An open trunk also carries existing VLANs outside its named planes.
+func checkOpenTrunk(r *fabric.Region, sw *fabric.Switch, cfg *device.Config) error {
+	for _, n := range r.Networks {
+		if cfg.HostVLAN(n.VLAN) {
+			if err := checkBinding(r, n, sw, cfg); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkBinding(r *fabric.Region, n *fabric.Network, sw *fabric.Switch, cfg *device.Config) error {
+	if !r.Carries(n, sw) {
+		return fmt.Errorf("%w: VLAN %s on %s is outside its declared placement", ErrConflict, n.VLAN, sw.Name)
+	}
+	vni, ok := r.VNIOf(n)
+	if !ok || cfg.VLANs[n.VLAN].VNI == 0 {
+		return fmt.Errorf("%w: VLAN %s on %s lacks a VNI binding", ErrNotFound, n.VLAN, sw.Name)
+	}
+	if cfg.VLANs[n.VLAN].VNI != vni {
+		return fmt.Errorf("%w: VLAN %s on %s has a different VNI", ErrConflict, n.VLAN, sw.Name)
 	}
 	return nil
 }
@@ -103,12 +137,13 @@ func placeNetwork(res *Result, r *fabric.Region, sw *fabric.Switch, cfg *device.
 	name := sw.Name
 	n, declared := r.Network(vlan)
 	if cfg.HostVLAN(vlan) && !r.CoreVLAN(sw, vlan) {
-		if declared && sw.Role.VTEP() {
-			if v, ok := r.VNIOf(n); ok && cfg.VLANs[vlan].VNI != 0 && cfg.VLANs[vlan].VNI != v {
-				return fmt.Errorf("%w: VLAN %s on %s has a different VNI", ErrConflict, vlan, name)
-			}
+		// A local VLAN is sufficient only outside the managed overlay.
+		// Existing claims cannot authorize placement or an implicit adoption,
+		// even when the operator permits creating missing network objects.
+		if !declared || !sw.Role.VTEP() {
+			return nil
 		}
-		return nil
+		return checkBinding(r, n, sw, cfg)
 	}
 	if !extend || !declared || !sw.Role.VTEP() || r.CoreVLAN(sw, vlan) {
 		return fmt.Errorf("%w: VLAN %s on %s is unavailable or reserved", ErrNotFound, vlan, name)
@@ -118,7 +153,7 @@ func placeNetwork(res *Result, r *fabric.Region, sw *fabric.Switch, cfg *device.
 	if slices.Contains(res.Extensions, placement) {
 		return nil
 	}
-	if !ok || r.Carries(n, sw) || !unclaimed(cfg, vlan, vni) {
+	if !ok || n.Placement != fabric.PlaceSelected || r.Carries(n, sw) || !unclaimed(cfg, vlan, vni) {
 		return fmt.Errorf("%w: cannot extend VLAN %s on %s over existing claims or drift", ErrConflict, vlan, name)
 	}
 	n.Switches = append(n.Switches, name)

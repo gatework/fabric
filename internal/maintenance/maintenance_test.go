@@ -7,7 +7,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -55,9 +55,16 @@ func pair(keepalive bool) (*fabric.Region, topology.Audit, []*device.Switch) {
 	l1.State.MACIPs = []device.MACIPRoute{{Topology: "200", MAC: "5254.0000.0003", IP: "10.2.0.3", NextHops: []string{"Local"}}, {Topology: "300", MAC: "5254.0000.0003", IP: "10.3.0.3", NextHops: []string{"Local"}}}
 	full(l1, device.DimConfig, device.DimMACs, device.DimPortChannels)
 	l2 := &device.Switch{Name: "L2", Role: fabric.RoleLeaf}
-	l2.State.VPC = &device.VPCStatus{PeerOK: true, KeepaliveOK: keepalive, KeepaliveStatus: "peer is not reachable", ConsistencyOK: true,
-		PerVLANConsistent: true, Type2Consistent: true, Members: []device.VPCMember{{ID: 10, Up: true}}}
-	full(l2, device.DimConfig, device.DimVPC)
+	l2.State.VPC = &device.VPCStatus{DomainID: 1, PeerOK: true, KeepaliveOK: keepalive, KeepaliveStatus: "peer is not reachable", ConsistencyOK: true,
+		PerVLANConsistent: true, Type2Consistent: true, Members: []device.VPCMember{{ID: 10, Port: "Po10", Consistent: true, Up: true}}}
+	l1.Config.VPC = &device.VPCDomain{ID: 1}
+	l2.Config = l1.Config
+	l2.State.PortChannels = slices.Clone(l1.State.PortChannels)
+	v := *l2.State.VPC
+	v.KeepaliveOK = true
+	l1.State.VPC = &v
+	full(l1, device.DimVPC)
+	full(l2, device.DimConfig, device.DimVPC, device.DimPortChannels)
 	return r, a, []*device.Switch{l1, l2}
 }
 
@@ -221,5 +228,21 @@ func TestExternalNeighborInUnrelatedVRFDoesNotProtectExit(t *testing.T) {
 	rep, err := maintenance.Assess(r, a, sws, "B1")
 	if err != nil || rep.Verdict != maintenance.VerdictBlocked || len(rep.Exits) != 1 || len(rep.Exits[0].Also) != 0 {
 		t.Fatalf("wrong VRF accepted as backup: %+v, %v", rep, err)
+	}
+}
+
+func TestFailClosedOnUnprovedPeer(t *testing.T) {
+	t.Parallel()
+	for _, damage := range []func(*device.Switch){
+		func(sw *device.Switch) { sw.State.VPC.DomainID = 2 },
+		func(sw *device.Switch) { sw.State.VPC.Members[0].Consistent = false },
+		func(sw *device.Switch) { sw.State.PortChannels[0].Members[0].Bundled = false },
+	} {
+		r, a, sws := pair(true)
+		damage(sws[1])
+		rep, err := maintenance.Assess(r, a, sws, "L1")
+		if err != nil || rep.Verdict != maintenance.VerdictBlocked || len(rep.DualHomed) != 0 {
+			t.Fatalf("unproved takeover %+v %v", rep, err)
+		}
 	}
 }

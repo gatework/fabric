@@ -2,13 +2,13 @@
 
 多区域 Cisco Nexus VXLAN EVPN Fabric 控制器。支持采集、巡检、意图与基线规划、逐波下发，以及经独立审阅的单机 checkpoint 恢复。取代 go-vxlan（见 [ADR 0001](docs/adr/0001-replace-go-vxlan.md)）。
 
-[MCP 操作、权限与固定批次示例](docs/mcp-readiness.md)
+[本轮工程审查与验收](docs/vxlan-engineering.md) · [迁移到 NetOps v2](docs/migration-v2.md) · [MCP 操作、权限与固定批次示例](docs/mcp-readiness.md)
 
 ## 能做什么
 
 | 能力 | 命令 | 说明 |
 |---|---|---|
-| 采集 | `fabric collect` | 每台交换机一个目录：running-config 与 11 个 show 命令的原始回显（与现有快照格式兼容） |
+| 采集 | `fabric collect` | 逐台保存验证过的配置和按需读取的运行态回显，分别报告快照合并和批次发布结果 |
 | 交换机详情 | `fabric switch show <名称>` | 健康评分、上行/下联与互联明细、OSPF 与 BGP EVPN 会话（按对端名称）、NVE、vPC、聚合、本机发现；长表只列异常，`-v` 显示全部 |
 | 变更对比 | `fabric diff --from <旧快照>` | 两次采集之间变了什么：逐台配置变更（按配置块，敏感值遮蔽）与运行状态变化（端口、OSPF、BGP EVPN、NVE、终端迁移） |
 | 路径追踪 | `fabric path <源> <目的>` | 两个终端（MAC/IP）间的转发路径：二层桥接 / 三层路由 / 跨 VRF；双向逐跳验证端口、VNI、网关、EVPN 路由与下一跳、NVE 对端、ECMP，指出断点 |
@@ -23,6 +23,10 @@
 | 互斥与授权 | `--authz`、`--lease-ttl` | 下发与回滚前取跨工具设备租约（与 wireless、firemon 共享）；可选按角色和站点授权，见 `examples/authz.yml` |
 
 所有视图先给结论再给明细，末尾给出下一步命令。`check` 支持 `--switch`、`--severity` 过滤；`status` 列出每台交换机的主要问题。交换机名、区域名与级别支持 Tab 补全（`fabric completion zsh|bash|fish`），补全读取 `--intent` 或 `fabric.yml` 中的意图。
+
+## 变更边界
+
+新意图使用 schema 2。租户和网络必须声明 `placement`。历史文件先运行 `fabric intent migrate --file intent.v1.yml --no-settings > intent.v2.yml`，人工核对范围后再使用。独立 CLI 执行要求设备属于当前环境清单，执行方为 `cli`，计划绑定同环境的固定快照。Motor 托管设备在 Motor 内重新规划审批。未绑定、归属冲突和混合批次只能分析或预览。详情见[迁移步骤](docs/migration-v2.md)。
 
 ## 日常变更
 
@@ -55,11 +59,16 @@ fabric change --show EXECUTION_ID --format markdown  # 变更复盘
 
 计划自动标注影响（VLAN、租户、端口、vPC、underlay、受影响在线终端）与变更等级（标准/常规/重大）；重大变更逐台下发并需 `--ack-risk`；过期、窗口外、缺工单的计划在连接设备前即被拒绝。
 
+## 自动化调用
+
+常用命令支持 `--json`。标准输出为 `gatework.operation.v2`，按 `operation` 和 `result_version` 选择业务结果。状态未知或缺少应采成员时，`fabric status --json` 返回 1。MCP 的设备下发仅提供人工交接。格式 4 计划绑定环境、清单版本、执行方、固定证据、业务变化和保存规程，执行回执区分设备肯定应答与启动配置核验。旧计划需要重新生成并审批。
+
 ## 快速开始
 
 ```sh
 export NC_DEVICE_USERNAME=... NC_DEVICE_PASSWORD=...
 export GATEWORK_ENVIRONMENT=lab
+# 先配置 lab 环境及清单。导入的回显可用于分析，执行前还需核对清单和身份
 # 导入已有采集目录，在回执中取得 SNAPSHOT_ID
 fabric cache import ./captures --environment lab
 fabric adopt  --snapshot SNAPSHOT_ID -o intent.yaml        # 审阅冲突，改区域名
@@ -68,9 +77,11 @@ fabric check   --snapshot SNAPSHOT_ID --intent intent.yaml --baseline baseline.y
 # 在 intent.yaml 中新增网络后：
 fabric change --plan --snapshot SNAPSHOT_ID --intent intent.yaml --save
 fabric change --show PLAN_ID
+# 以下执行示例仅适用于已绑定固定证据、归属 cli 且通过人工审阅的设备
 fabric change --apply PLAN_ID --confirm PLAN_ID
 fabric change --verify EXECUTION_ID
 fabric change --plan --rollback-from EXECUTION_ID --switch 198.51.100.11
+# 独立审阅恢复计划和原始 checkpoint 后，再决定是否恢复
 fabric change --apply ROLLBACK_PLAN_ID --confirm ROLLBACK_PLAN_ID
 ```
 
@@ -82,7 +93,7 @@ fabric change --apply ROLLBACK_PLAN_ID --confirm ROLLBACK_PLAN_ID
 
 恢复原生 checkpoint 时，先用 `fabric change --plan --rollback-from EXECUTION_ID --switch IP` 生成恢复计划。请保留原计划、执行记录和 checkpoint 回执，复核会比对交换机身份、配置指纹和变更前的邻接状态。仅在设备上手工创建的 checkpoint 缺少这些证据，需按现场恢复流程处理。
 
-常用文件写进 `~/.gatework/fabric.yml` 后可省略对应参数：`intent`、`baseline`、`policy`、`snapshot`、`known_hosts` 是同名参数的默认值，在 `lab` 环境中，采集批次、计划与执行记录默认写到 `~/.local/share/gatework/v1/environments/lab/tools/fabric/{snapshots,plans,executions}`；凭据放在同目录的 `.env`（0600）。用 `--settings FILE` 指定工具运行设置。省略时按 `$FABRIC_CONFIG` → `./fabric.yml` → `~/.gatework/fabric.yml` 查找，示例见 [examples/fabric.yml](examples/fabric.yml)。
+常用文件写进 `~/.gatework/fabric.yml` 后可省略对应参数：`intent`、`baseline`、`policy`、`snapshot`、`known_hosts` 是同名参数的默认值，在 `lab` 环境中，采集批次、计划与执行记录默认写到 `~/.local/share/gatework/v2/environments/lab/tools/fabric/{snapshots,plans,executions}`；凭据放在同目录的 `.env`（0600）。用 `--settings FILE` 指定工具运行设置。省略时按 `$FABRIC_CONFIG` → `./fabric.yml` → `~/.gatework/fabric.yml` 查找，示例见 [examples/fabric.yml](examples/fabric.yml)。
 
 在设置中同时填写 `environment` 和 `snapshot`，日常查询和 `--offline` 就使用该环境里的固定快照。用 `--live` 临时改为实时查询。备份核查单独读取 `backup_snapshot`。
 
@@ -158,7 +169,7 @@ FABRIC_CORPUS=/path/to/snapshots make corpus # 在私有快照语料上跑闭环
 
 ## 工具运行设置
 
-设备选择、缓存与快照、输出格式和退出码遵循[网络运维 CLI 契约](https://github.com/gatework/netops/blob/v0.18.0/docs/cli-contract.md)。
+设备选择、缓存与快照、输出格式和退出码遵循[网络运维 CLI 契约](https://github.com/gatework/netops/blob/v2.3.0/docs/cli-contract.md)。
 
 `fabric settings show --json` 显示配置路径及来源。`fabric settings validate FILE` 校验设置文件的字段与类型。
 

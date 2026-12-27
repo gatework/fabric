@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -13,14 +14,16 @@ import (
 
 	"github.com/gatework/fabric/internal/bootstrap"
 	"github.com/gatework/fabric/internal/deploy"
+	"github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/internal/review"
 	"github.com/gatework/fabric/vendors/nxos"
-	nboot "github.com/gatework/netops/bootstrap"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/cli/settings"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/store/snapshot"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/cli/settings"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/store/snapshot"
+	"github.com/gatework/netops/v2/term"
 )
 
 // OperatorCommands returns a fresh command tree for operation discovery.
@@ -38,23 +41,61 @@ func RunOperation(ctx context.Context, args []string, out, errOut io.Writer) int
 // RunOperatorEnvironment executes one operation with server-selected settings.
 func RunOperatorEnvironment(ctx context.Context, network string, args []string, out, errOut io.Writer) int {
 	home, _ := os.UserHomeDir()
-	return run(ctx, args, env{operatorNetwork: network, stdin: strings.NewReader(""), stdout: out, stderr: errOut, lookup: os.LookupEnv, environ: nboot.Environ(os.Environ()), home: home})
+	return run(ctx, args, env{linked: true, operatorNetwork: network, stdin: strings.NewReader(""), stdout: out, stderr: errOut, lookup: os.LookupEnv, environ: nboot.Environ(os.Environ()), home: home})
 }
 
-// changeDialer preserves standalone CLI credentials. A linked change
-// resolves its original plan targets against the currently bound inventory.
-func (f *changeOptions) changeDialer(ctx context.Context, e env, b *review.Bundle) (deploy.Dialer, []device.Device, error) {
-	if e.operatorNetwork == "" {
-		creds, err := e.credentials(ctx)
-		if err != nil {
-			return nil, nil, err
+// bindFleet adds write eligibility to an offline review. Missing ownership
+// never prevents inspection or upgrades an unbound preview into a write.
+func bindFleet(ctx context.Context, e env, f *fleet.Fleet, set *snapshot.Set) error {
+	if f == nil || set == nil || f.SourceEnvironment == "" || set.Manifest.Environment != f.SourceEnvironment {
+		return nil
+	}
+	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
+	profile, err := layout.ReadEnvironment(ctx, f.SourceEnvironment, "")
+	if errors.Is(err, fs.ErrNotExist) || err == nil && (profile == nil || profile.Inventory == "") {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	inv, err := inventory.ReadFile(ctx, profile.Inventory)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	f.Generation, err = bootstrap.InventoryGeneration(*profile, inv)
+	if err != nil {
+		return err
+	}
+	f.Owners = make(map[string]string, len(set.Manifest.Members))
+	for _, m := range set.Manifest.Members {
+		if d, ok := inv.ByAddr(m.Device.Mgmt); ok && bootstrap.SnapshotTarget(m, d) {
+			f.Owners[d.Mgmt.String()] = profile.OwnerFor(d.ExecutionOwner)
 		}
-		dial, err := f.ssh.Dialer(creds, b)
-		return dial, nil, err
+	}
+	return nil
+}
+
+// Only a named, reviewed environment may supply a change session. The
+// invocation origin (linked or local) does not select a credential source.
+func (f *changeOptions) changeDialer(ctx context.Context, e env, b *review.Bundle) (deploy.Dialer, []device.Device, error) {
+	if f.applyID != "" && b.ExecutionOwner != "cli" {
+		return nil, nil, errExecutionOwner
 	}
 	profile, ds, err := e.changeInventory(ctx, b)
 	if err != nil {
 		return nil, nil, err
+	}
+	set, err := snapshot.OpenSet(ctx, profile.CacheDir, string(b.Snapshot))
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, d := range ds {
+		if err := set.VerifyMember(ctx, d.Mgmt); err != nil {
+			return nil, nil, err
+		}
 	}
 	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
 	dial, err := bootstrap.EnvironmentChangeDialer(ctx, layout, *profile, ds)
@@ -66,21 +107,48 @@ func (e env) reviewedDevices(ctx context.Context, b *review.Bundle) ([]device.De
 	return ds, err
 }
 
+var errExecutionOwner = term.WithIssue(
+	errors.New("设备执行方未绑定、冲突或不属于本地 CLI，请核对环境和设备清单并重新规划"),
+	term.Issue{Code: "permission_denied", Reason: "execution_owner"},
+)
+
 func (e env) changeInventory(ctx context.Context, b *review.Bundle) (*nboot.Environment, []device.Device, error) {
 	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
-	profile, err := layout.ReadEnvironment(ctx, e.operatorNetwork, "")
+	name := cmp.Or(e.operatorNetwork, e.environmentName)
+	if b.Environment == "" || name != "" && name != b.Environment || !b.Generation.Valid() || !b.Snapshot.Valid() || (b.ExecutionOwner != "cli" && b.ExecutionOwner != "motor") {
+		return nil, nil, errExecutionOwner
+	}
+	profile, err := layout.ReadEnvironment(ctx, name, "")
 	if err != nil {
 		return nil, nil, err
 	}
-	if profile == nil {
-		return nil, nil, errors.New("设备复核需要当前环境的设备清单")
+	if profile == nil || profile.Name != b.Environment || profile.Inventory == "" {
+		return nil, nil, errExecutionOwner
 	}
 	inv, err := inventory.ReadFile(ctx, profile.Inventory)
 	if err != nil {
 		return nil, nil, err
 	}
+	generation, err := bootstrap.InventoryGeneration(*profile, inv)
+	if err != nil {
+		return nil, nil, err
+	}
+	if generation != b.Generation {
+		return nil, nil, term.WithIssue(errors.New("设备环境或清单已经改变，请重新规划"), term.Issue{Code: "permission_denied", Reason: "inventory_changed"})
+	}
 	ds, err := bootstrap.ReviewedDevices(ctx, *profile, inv, b)
-	return profile, ds, err
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(ds) == 0 {
+		return nil, nil, errExecutionOwner
+	}
+	for _, d := range ds {
+		if profile.OwnerFor(d.ExecutionOwner) != b.ExecutionOwner {
+			return nil, nil, errExecutionOwner
+		}
+	}
+	return profile, ds, nil
 }
 
 func (e env) showOperatorSettings(cmd *cobra.Command, _ []string) error {

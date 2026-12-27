@@ -3,7 +3,7 @@ package review
 import (
 	"strings"
 
-	netdevice "github.com/gatework/netops/device"
+	netdevice "github.com/gatework/netops/v2/device"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"

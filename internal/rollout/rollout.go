@@ -142,16 +142,18 @@ func Validate(waves []Wave) error {
 
 // Health is the operational summary a gate compares.
 type Health struct {
-	Links       []string `json:"links,omitempty"`
-	Bundles     []string `json:"bundles,omitempty"`
-	Bundled     []string `json:"bundled,omitempty"`
-	NVEPeers    []string `json:"nve_peers"`
-	VNIs        []string `json:"vnis,omitempty"`
-	VPCChecks   []string `json:"vpc_checks,omitempty"`
-	BGPSessions []string `json:"bgp_sessions"`
-	OSPF        []string `json:"ospf"`
-	VPCPeerOK   bool     `json:"vpc_peer_ok"`
-	HasVPC      bool     `json:"has_vpc"`
+	Links         []string  `json:"links,omitempty"`
+	Bundles       []string  `json:"bundles,omitempty"`
+	Bundled       []string  `json:"bundled,omitempty"`
+	NVEPeers      []string  `json:"nve_peers"`
+	VNIs          []Service `json:"vnis,omitempty"`
+	InactiveVNIs  []Service `json:"inactive_vnis,omitempty"`
+	InactivePeers []string  `json:"inactive_peers,omitempty"`
+	VPCChecks     []string  `json:"vpc_checks,omitempty"`
+	BGPSessions   []string  `json:"bgp_sessions"`
+	OSPF          []string  `json:"ospf"`
+	VPCPeerOK     bool      `json:"vpc_peer_ok"`
+	HasVPC        bool      `json:"has_vpc"`
 }
 
 // HealthOf summarizes a switch's operational state.
@@ -181,13 +183,18 @@ func HealthOf(st device.State) Health {
 		}
 	}
 	for _, v := range st.NVEVNIs {
+		s := Service{VNI: v.VNI, Layer: v.Layer, Domain: v.Domain}
 		if v.Up {
-			h.VNIs = append(h.VNIs, v.VNI.String())
+			h.VNIs = append(h.VNIs, s)
+		} else {
+			h.InactiveVNIs = append(h.InactiveVNIs, s)
 		}
 	}
 	for _, n := range st.BGP.Neighbors {
 		if n.Established {
 			h.BGPSessions = append(h.BGPSessions, n.Address)
+		} else {
+			h.InactivePeers = append(h.InactivePeers, n.Address)
 		}
 	}
 	for _, n := range st.OSPF {
@@ -199,7 +206,9 @@ func HealthOf(st device.State) Health {
 		h.HasVPC, h.VPCPeerOK = true, st.VPC.PeerOK && st.VPC.KeepaliveOK
 		h.VPCChecks = healthyVPCChecks(st.VPC)
 	}
-	slices.Sort(h.VNIs)
+	slices.SortFunc(h.VNIs, compareServices)
+	slices.SortFunc(h.InactiveVNIs, compareServices)
+	slices.Sort(h.InactivePeers)
 	slices.Sort(h.NVEPeers)
 	slices.Sort(h.BGPSessions)
 	slices.Sort(h.OSPF)
@@ -236,6 +245,14 @@ func healthyVPCChecks(v *device.VPCStatus) []string {
 	return checks
 }
 
+func serviceNames(services []Service) []string {
+	out := make([]string, len(services))
+	for i, s := range services {
+		out[i] = s.String()
+	}
+	return out
+}
+
 // Gate returns what the switch lost between before and after. An empty
 // result means the rollout may continue.
 func Gate(before, after Health) []string {
@@ -248,7 +265,7 @@ func Gate(before, after Health) []string {
 		{"bundle", before.Bundles, after.Bundles},
 		{"bundle member", before.Bundled, after.Bundled},
 		{"nve peer", before.NVEPeers, after.NVEPeers},
-		{"vni", before.VNIs, after.VNIs},
+		{"vni", serviceNames(before.VNIs), serviceNames(after.VNIs)},
 		{"evpn session", before.BGPSessions, after.BGPSessions},
 		{"ospf neighbor", before.OSPF, after.OSPF},
 		{"vpc", before.VPCChecks, after.VPCChecks},

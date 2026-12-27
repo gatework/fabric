@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -63,6 +63,20 @@ func (v Verdict) String() string {
 		return "未知"
 	default:
 		return "未知"
+	}
+}
+
+// Code returns the stable identifier used in machine-readable results.
+func (v Verdict) Code() string {
+	switch v {
+	case VerdictOK:
+		return "ok"
+	case VerdictFail:
+		return "fail"
+	case VerdictUnknown:
+		return "unknown"
+	default:
+		return "unknown"
 	}
 }
 

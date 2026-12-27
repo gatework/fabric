@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -20,6 +20,7 @@ func TestRoutingScopeChoosesHistoricalAttachment(t *testing.T) {
 	var switches []*device.Switch
 	for _, vrf := range []string{"blue", "red"} {
 		sw := &device.Switch{Name: "leaf-" + vrf, Config: &device.Config{Interfaces: map[string]device.Interface{"Vlan10": {VRF: vrf}}}}
+		sw.Coverage = sw.Coverage.With(device.DimConfig, evidence.StatusComplete)
 		sw.State.MACs = []device.MACEntry{{VLAN: 10, MAC: mac, Type: "dynamic", Port: "Ethernet1/12"}}
 		switches = append(switches, sw)
 	}

@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -16,8 +16,11 @@ import (
 
 // Location is one place a host is seen.
 type Location struct {
-	// Source identifies the original table. A forwarding entry by itself
-	// cannot establish that an EVPN control-plane route was received.
+	VRF      string   `json:"vrf,omitempty"`
+	Conflict bool     `json:"conflict,omitempty"`
+	Bundle   string   `json:"bundle,omitempty"`
+	Members  []string `json:"members,omitempty"`
+	// Source identifies the original table. An FDB row alone cannot establish an EVPN route.
 	Source     evidence.Dimension `json:"source"`
 	PortSource evidence.Dimension `json:"port_source,omitempty"`
 	Region     string             `json:"region"`
@@ -41,6 +44,8 @@ type Location struct {
 
 // Region is the evidence of one region.
 type Region struct {
+	// Domains supplies reconciled VLAN, VNI and VRF evidence by switch.
+	Domains  map[*device.Switch]map[fabric.VLAN]device.BridgeDomain
 	Name     string
 	Switches []*device.Switch
 	// Peers maps each vPC member to its peer.
@@ -58,8 +63,8 @@ type Index struct {
 	byIP       map[string][]fabric.MAC
 	owners     map[regionVTEP][]string
 	peers      map[regionSwitch]string
-	missingMAC []string
-	missingIP  []string
+	missingMAC []regionSwitch
+	missingIP  []regionSwitch
 	claims     ipClaims
 }
 
@@ -75,12 +80,13 @@ func build(regions []Region, preserve bool) *Index {
 	}
 	for _, r := range regions {
 		for _, sw := range r.Switches {
-			x.add(r.Name, sw)
+			x.add(r.Name, sw, r.Domains[sw])
+			key := regionSwitch{r.Name, sw.Name}
 			if !sw.Has(device.DimMACs) || !sw.Has(device.DimL2Routes) || !sw.Has(device.DimMACIPs) {
-				x.missingMAC = append(x.missingMAC, sw.Name)
+				x.missingMAC = append(x.missingMAC, key)
 			}
 			if !sw.Has(device.DimMACIPs) {
-				x.missingIP = append(x.missingIP, sw.Name)
+				x.missingIP = append(x.missingIP, key)
 			}
 		}
 	}
@@ -163,6 +169,7 @@ func localPorts(sw *device.Switch) map[vlanMAC]observedPort {
 
 // Result answers one query.
 type Result struct {
+	Status    string       `json:"status"`
 	Query     string       `json:"query"`
 	MACs      []fabric.MAC `json:"macs"`
 	Attached  []Location   `json:"attached"`
@@ -173,31 +180,52 @@ type Result struct {
 
 // Lookup finds a MAC (any common notation) or an IP address.
 func (x *Index) Lookup(query string) Result {
+	return x.LookupScoped(query, Scope{})
+}
+
+// Scope narrows both the address binding and the forwarding records used for it.
+type Scope struct {
+	Region, VRF string
+	VLAN        fabric.VLAN
+	VNI         fabric.VNI
+}
+
+func (s Scope) matches(l Location) bool {
+	return (s.Region == "" || s.Region == l.Region) && (s.VRF == "" || s.VRF == l.VRF) && (s.VLAN == 0 || s.VLAN == l.VLAN) && (s.VNI == 0 || s.VNI == l.VNI)
+}
+
+// LookupScoped never combines MACs or next hops from distinct routing domains.
+func (x *Index) LookupScoped(query string, scope Scope) Result {
 	res := Result{Query: query}
+	var missing []regionSwitch
 	ip := ""
 	if mac, err := fabric.ParseMAC(query); err == nil {
 		res.MACs = []fabric.MAC{mac}
-		res.Missing = slices.Clone(x.missingMAC)
+		missing = x.missingMAC
 	} else if a, err := netip.ParseAddr(query); err == nil {
 		ip = a.Unmap().String()
 		res.MACs = slices.Clone(x.byIP[ip])
-		res.Missing = slices.Clone(x.missingIP)
+		missing = x.missingIP
 	}
-	for _, m := range res.MACs {
-		locs := x.byMAC[m]
-		var domains map[segment]bool
-		if ip != "" {
-			domains = map[segment]bool{}
-			for _, l := range locs {
-				if l.IP == ip {
-					domains[l.segment()] = true
-				}
-			}
+	for _, key := range missing {
+		if scope.Region == "" || key.region == scope.Region {
+			res.Missing = append(res.Missing, key.name)
 		}
+	}
+	macs := res.MACs
+	res.MACs = nil
+	for _, m := range macs {
+		locs := x.byMAC[m]
+		domains := ipSegments(locs, ip, scope)
 		for _, l := range locs {
-			if ip != "" && (l.IP != "" && l.IP != ip || !domains[l.segment()]) {
+			if !scope.matches(l) || ip != "" && l.IP != ip && (l.IP != "" || !domains[l.segment()]) {
 				continue
 			}
+			if len(res.MACs) == 0 || res.MACs[len(res.MACs)-1] != m {
+				res.MACs = append(res.MACs, m)
+			}
+			l.Members = slices.Clone(l.Members)
+			l.Owners = slices.Clone(l.Owners)
 			if l.Local {
 				res.Attached = append(res.Attached, l)
 			} else {
@@ -208,10 +236,25 @@ func (x *Index) Lookup(query string) Result {
 	sortLocations(res.Attached)
 	sortLocations(res.Remote)
 	res.Anomalies = x.anomalies(res, ip)
+	res.Status = x.classify(res)
 	return res
 }
 
+func ipSegments(locs []Location, ip string, scope Scope) map[segment]bool {
+	if ip == "" {
+		return nil
+	}
+	domains := map[segment]bool{}
+	for _, l := range locs {
+		if l.IP == ip && scope.matches(l) && !l.Conflict {
+			domains[l.segment()] = true
+		}
+	}
+	return domains
+}
+
 type segment struct {
+	vrf    string
 	region string
 	vni    fabric.VNI
 	vlan   fabric.VLAN
@@ -219,9 +262,9 @@ type segment struct {
 
 func (l Location) segment() segment {
 	if l.VNI != 0 {
-		return segment{region: l.Region, vni: l.VNI}
+		return segment{vrf: l.VRF, region: l.Region, vni: l.VNI}
 	}
-	return segment{region: l.Region, vlan: l.VLAN}
+	return segment{vrf: l.VRF, region: l.Region, vlan: l.VLAN}
 }
 
 func sortLocations(ls []Location) {
@@ -259,6 +302,47 @@ func (x *Index) AttachedOn(sw string, vlan fabric.VLAN, port string) int {
 	return len(seen)
 }
 
+func (x *Index) classify(res Result) string {
+	domains := map[segment]bool{}
+	switches := map[string]string{}
+	for _, rows := range [][]Location{res.Attached, res.Remote} {
+		for _, l := range rows {
+			if l.Conflict {
+				return "conflict"
+			}
+			domains[l.segment()] = true
+			if l.Local {
+				port := cmp.Or(l.Bundle, l.Port)
+				if was := switches[l.Switch]; was != "" && port != "" && was != port {
+					return "conflict"
+				}
+				switches[l.Switch] = cmp.Or(port, switches[l.Switch])
+			}
+		}
+	}
+	switch {
+	case len(domains) > 1:
+		return "ambiguous"
+	case len(res.MACs) > 1 || len(res.Anomalies) > 0:
+		return "conflict"
+	case len(switches) > 1:
+		for name := range switches {
+			if _, ok := switches[x.peers[regionSwitch{res.Attached[0].Region, name}]]; !ok || len(switches) != 2 {
+				return "conflict"
+			}
+		}
+		return "dual_homed"
+	case len(switches) == 1:
+		return "local"
+	case len(res.Remote) > 0:
+		return "remote_only"
+	case len(res.Missing) > 0:
+		return "incomplete"
+	default:
+		return "not_found"
+	}
+}
+
 func (x *Index) indexOwners(r Region) {
 
 	for sw, peer := range r.Peers {
@@ -277,24 +361,8 @@ func (x *Index) indexOwners(r Region) {
 	}
 }
 
-func (x *Index) add(region string, sw *device.Switch) {
-	type placement struct {
-		vlanMAC
-		local      bool
-		port, vtep string
-	}
-	seen := map[placement]bool{}
-	record := func(loc Location, retain bool) {
-		k := placement{vlanMAC{loc.VLAN, loc.MAC}, loc.Local, loc.Port, loc.VTEP}
-		// A partial table must not hide a corroborating complete local FDB.
-		complete := sw.Has(loc.Source) && (loc.PortSource == "" || sw.Has(loc.PortSource))
-		prev, ok := seen[k]
-		if !x.preserve && !retain && ok && (prev || !complete) {
-			return
-		}
-		x.byMAC[loc.MAC] = append(x.byMAC[loc.MAC], loc)
-		seen[k] = prev || complete
-	}
+func (x *Index) add(region string, sw *device.Switch, domains map[fabric.VLAN]device.BridgeDomain) {
+	record := x.recorder(sw, domains)
 	ports := localPorts(sw)
 	peers := map[vlanMAC]bool{}
 	for _, e := range sw.State.MACs {
@@ -338,6 +406,49 @@ func (x *Index) add(region string, sw *device.Switch) {
 		if loc, ok := x.fdbLocation(region, sw, e); ok {
 			record(loc, false)
 		}
+	}
+}
+
+func (x *Index) recorder(sw *device.Switch, domains map[fabric.VLAN]device.BridgeDomain) func(Location, bool) {
+	type placement struct {
+		vlanMAC
+		local      bool
+		port, vtep string
+	}
+	seen := map[placement]bool{}
+	// A large FDB often repeats a handful of physical ports. Resolve their
+	// bundle evidence once per switch and keep the shared slices immutable.
+	type membership struct {
+		bundle   string
+		members  []string
+		conflict bool
+	}
+	memberships := map[string]membership{}
+	return func(loc Location, retain bool) {
+		if d, ok := domains[loc.VLAN]; ok {
+			loc.VNI, loc.VRF, loc.Conflict = d.VNI, d.VRF, d.Conflict
+		} else if sw.Config != nil && sw.Configured() {
+			if svi, ok := sw.Config.Interfaces[loc.VLAN.SVI()]; ok {
+				loc.VRF = cmp.Or(svi.VRF, "default")
+			}
+		}
+		if loc.Local && loc.Port != "" && sw.Has(device.DimPortChannels) {
+			m, known := memberships[loc.Port]
+			if !known {
+				m.bundle, m.members, m.conflict = device.ActiveBundle(loc.Port, sw.State.PortChannels)
+				memberships[loc.Port] = m
+			}
+			loc.Bundle, loc.Members, loc.Conflict = m.bundle, m.members, loc.Conflict || m.conflict
+		}
+		k := placement{vlanMAC{loc.VLAN, loc.MAC}, loc.Local, loc.Port, loc.VTEP}
+		// A partial table must not hide a corroborating complete local FDB.
+		complete := sw.Has(loc.Source) && (loc.PortSource == "" || sw.Has(loc.PortSource))
+		prev, ok := seen[k]
+		if !x.preserve && !retain && ok && (prev || !complete) {
+			return
+		}
+		x.byMAC[loc.MAC] = append(x.byMAC[loc.MAC], loc)
+		seen[k] = prev || complete
 	}
 }
 

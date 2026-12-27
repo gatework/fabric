@@ -21,7 +21,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -64,6 +64,22 @@ func (v Verdict) String() string {
 	}
 }
 
+// Code returns the stable identifier used in machine-readable results.
+func (v Verdict) Code() string {
+	switch v {
+	case VerdictReady:
+		return "ready"
+	case VerdictRisky:
+		return "risky"
+	case VerdictBlocked:
+		return "blocked"
+	case VerdictUnknown:
+		return "unknown"
+	default:
+		return "unknown"
+	}
+}
+
 // MarshalText encodes the label.
 func (v Verdict) MarshalText() ([]byte, error) { return []byte(v.String()), nil }
 
@@ -79,10 +95,11 @@ type Port struct {
 
 // Report is the impact of taking one switch out of service.
 type Report struct {
-	Switch  string      `json:"switch"`
-	Role    fabric.Role `json:"role"`
-	Region  string      `json:"region"`
-	Verdict Verdict     `json:"verdict"`
+	Switch      string      `json:"switch"`
+	Role        fabric.Role `json:"role"`
+	Region      string      `json:"region"`
+	Verdict     Verdict     `json:"verdict"`
+	VerdictCode string      `json:"verdict_code"`
 	// Blockers and Risks explain the verdict; Before lists what to do
 	// before the window.
 	Blockers []string `json:"blockers,omitempty"`
@@ -166,6 +183,7 @@ func Assess(r *fabric.Region, a topology.Audit, switches []*device.Switch, name 
 		northSouth(&rep, r, byName)
 	}
 	rep.Verdict = verdict(rep)
+	rep.VerdictCode = rep.Verdict.Code()
 	return rep, nil
 }
 
@@ -233,17 +251,8 @@ func leaf(rep *Report, a topology.Audit, byName map[string]*device.Switch) {
 		peer = byName[rep.Peer]
 		rep.PeerIssues = peerIssues(a, peer, rep.Peer)
 	}
-	ports := hostPorts(sw, a)
-	for _, p := range ports {
-		if p.VPC != 0 && (peer == nil || !peer.Has(device.DimVPC) || peer.State.VPC == nil) {
-			rep.Missing = append(rep.Missing, fmt.Sprintf("%s 的 vPC %d 对端状态", p.Name, p.VPC))
-			continue
-		}
-		if p.VPC != 0 && vpcUp(peer, p.VPC) {
-			rep.DualHomed = append(rep.DualHomed, p)
-		} else {
-			rep.SingleHomed = append(rep.SingleHomed, p)
-		}
+	for _, p := range hostPorts(sw, a) {
+		classifyHostPort(rep, sw, peer, pair.Domain, p)
 	}
 	for _, n := range a.Neighbors {
 		if n.Switch == rep.Switch && n.Kind == topology.NeighborExternal {
@@ -275,6 +284,24 @@ func leaf(rep *Report, a topology.Audit, byName map[string]*device.Switch) {
 	}
 }
 
+// classifyHostPort counts a failed vPC as single-homed. Missing evidence
+// leaves the port unclassified until both peers have been observed.
+func classifyHostPort(rep *Report, sw, peer *device.Switch, domain int, p Port) {
+	switch {
+	case p.VPC == 0:
+		rep.SingleHomed = append(rep.SingleHomed, p)
+	case peer == nil || !peer.Has(device.DimVPC) || peer.State.VPC == nil:
+		rep.Missing = append(rep.Missing, fmt.Sprintf("%s 的 vPC %d 对端状态", p.Name, p.VPC))
+	case !peer.Has(device.DimPortChannels) || !sw.Has(device.DimPortChannels) || !sw.Has(device.DimVPC):
+		rep.Missing = append(rep.Missing, fmt.Sprintf("%s 的双端 vPC 和聚合状态", p.Name))
+	case vpcUp(peer, domain, p.VPC) && vpcUp(sw, domain, p.VPC):
+		rep.DualHomed = append(rep.DualHomed, p)
+	default:
+		rep.Blockers = append(rep.Blockers, fmt.Sprintf("%s 的 vPC %d 域、成员一致性或聚合链路未通过复核", p.Name, p.VPC))
+		rep.SingleHomed = append(rep.SingleHomed, p)
+	}
+}
+
 // peerIssues lists what keeps the vPC peer from carrying the pair alone.
 func peerIssues(a topology.Audit, peer *device.Switch, name string) []string {
 	if peer == nil {
@@ -302,16 +329,30 @@ func peerIssues(a topology.Audit, peer *device.Switch, name string) []string {
 	return out
 }
 
-func vpcUp(sw *device.Switch, id int) bool {
-	if sw.State.VPC == nil {
+func vpcUp(sw *device.Switch, domain, id int) bool {
+	if sw.Config == nil || sw.Config.VPC == nil || sw.Config.VPC.ID != domain || !sw.State.VPC.ReadyForAccess(domain) {
 		return false
 	}
+	matches := 0
 	for _, m := range sw.State.VPC.Members {
-		if m.ID == id {
-			return m.Up
+		if m.ID != id {
+			continue
+		}
+		if !m.Up || !m.Consistent {
+			return false
+		}
+		name, _ := device.CanonicalInterface(m.Port)
+		if sw.Config.Interfaces[name].VPC != id {
+			return false
+		}
+		for _, pc := range sw.State.PortChannels {
+			bundle, _ := device.CanonicalInterface(pc.Name)
+			if bundle == name && pc.Up && slices.ContainsFunc(pc.Members, func(mem device.PortChannelMember) bool { return mem.Bundled }) {
+				matches++
+			}
 		}
 	}
-	return false
+	return matches == 1
 }
 
 // hostPorts groups the locally learned MAC addresses by host-facing
@@ -375,8 +416,14 @@ func nonHostPorts(sw *device.Switch, a topology.Audit) map[string]bool {
 func bundleOf(sw *device.Switch) map[string]string {
 	out := map[string]string{}
 	for _, p := range sw.State.PortChannels {
+		if !p.Up {
+			continue
+		}
 		name, _ := device.CanonicalInterface(p.Name)
 		for _, m := range p.Members {
+			if !m.Bundled {
+				continue
+			}
 			port, _ := device.CanonicalInterface(m.Port)
 			out[port] = name
 		}

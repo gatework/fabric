@@ -1,11 +1,12 @@
 package baseline_test
 
 import (
+	"errors"
 	"testing"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/drift"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/drift"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -153,5 +154,56 @@ func TestRejectSecondProfile(t *testing.T) {
 	t.Parallel()
 	if _, err := baseline.Decode([]byte(profileYAML + "\n---\nschema: 1\n")); err == nil {
 		t.Fatal("ignored second profile")
+	}
+}
+
+func TestRejectConflictingProfileLayers(t *testing.T) {
+	t.Parallel()
+	for _, body := range []string{
+		"default: {features: [bgp]}\nroles: {leaf: {forbidden_features: [bgp]}}",
+		"roles: {leaf: {features: [bgp]}}\nregions: {dc1: {forbidden_features: [bgp]}}",
+		"regions: {dc1: {roles: {invalid: {features: [lldp]}}}}",
+		"default: {ntp_servers: [{address: srv}, {address: srv}]}",
+		"default: {logging_servers: [{address: srv}, {address: srv}]}",
+	} {
+		if _, err := baseline.Decode([]byte("schema: 1\n" + body)); err == nil {
+			t.Errorf("accepted conflicting profile %q", body)
+		}
+	}
+}
+
+func TestBaselineCannotOverrideIntent(t *testing.T) {
+	t.Parallel()
+	for _, x := range []baseline.Expectation{
+		{Features: []string{"lacp"}, ForbiddenFeatures: []string{"bgp"}},
+		{Features: []string{"lacp"}, Settings: map[device.Setting]string{device.SettingVPCFastConvergence: ""}},
+	} {
+		d := plan.NewDesired()
+		d.Features["bgp"] = true
+		d.Settings[device.SettingVPCFastConvergence] = device.Enabled
+		if err := x.ApplyTo(d, device.NewConfig()); !errors.Is(err, plan.ErrUnsafe) || !d.Features["bgp"] || d.Features["lacp"] || d.Settings[device.SettingVPCFastConvergence] != device.Enabled {
+			t.Errorf("baseline changed or overrode intent: %+v, %v", d, err)
+		}
+	}
+}
+
+func TestExplicitEmptyListsSurviveEncoding(t *testing.T) {
+	t.Parallel()
+	profile, err := baseline.Decode([]byte("schema: 1\ndefault: {features: [bgp], ntp_servers: [{address: srv}]}\nroles: {leaf: {features: [], ntp_servers: []}}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := baseline.Encode(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := baseline.Decode(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := again.Resolve("dc", fabric.RoleLeaf)
+	spine := again.Resolve("dc", fabric.RoleSpine)
+	if len(leaf.Features)+len(leaf.NTPServers) != 0 || len(spine.Features) != 1 || len(spine.NTPServers) != 1 {
+		t.Fatalf("lost explicit empty lists: %s", body)
 	}
 }

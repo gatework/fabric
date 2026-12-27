@@ -31,9 +31,10 @@ func (f *recordFlags) record(e env, now time.Time) (governance.Record, error) {
 	if rec.Requester == "" {
 		rec.Requester, _ = e.lookup("USER")
 	}
-	if f.ttl > 0 {
-		rec.ExpiresAt = now.Add(f.ttl).UTC()
+	if f.ttl <= 0 {
+		return rec, exit(ExitError, "--ttl 必须大于零")
 	}
+	rec.ExpiresAt = now.Add(f.ttl).UTC()
 	if f.window != "" {
 		w, err := governance.ParseWindow(f.window, f.zone)
 		if err != nil {

@@ -10,8 +10,8 @@ import (
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/observation"
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 func observedLeaf() *device.Switch {
@@ -130,7 +130,7 @@ func TestHealthGateRequiresCoverageAndLiveVNI(t *testing.T) {
 	after.State.NVEVNIs[0].Domain = "101"
 	after.State.PortChannels = nil
 	after.State.Interfaces = nil
-	if lost, err := observation.VerifyHealth(before, after, 10100, 100); err != nil || len(lost) != 5 {
+	if lost, err := observation.VerifyHealth(before, after, 10100, 100); err != nil || len(lost) != 6 {
 		t.Fatalf("lost: %v %v", lost, err)
 	}
 	after.Coverage = after.Coverage.With(device.DimInterfaces, evidence.StatusPartial)

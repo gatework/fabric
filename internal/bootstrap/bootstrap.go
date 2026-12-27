@@ -3,10 +3,11 @@ package bootstrap
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
-	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,20 +16,21 @@ import (
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transport/ssh"
 	"github.com/gatework/net-connector/vendors"
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/authz"
-	nbootstrap "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/credential"
-	ndevice "github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/lease"
-	"github.com/gatework/netops/secret"
-	filelease "github.com/gatework/netops/store/lease"
-	"github.com/gatework/netops/store/recording"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/net-connector/vendors/cisco"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/authz"
+	nbootstrap "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/credential"
+	ndevice "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/lease"
+	"github.com/gatework/netops/v2/secret"
+	"github.com/gatework/netops/v2/store/disk"
+	filelease "github.com/gatework/netops/v2/store/lease"
+	"github.com/gatework/netops/v2/store/recording"
+	"github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/adapter/netconnector"
@@ -46,15 +48,8 @@ var ErrCredentials = errors.New("bootstrap: device credentials missing; set NC_D
 // maxFile bounds every document read from disk.
 const maxFile = 16 << 20
 
-func readFile(path string) ([]byte, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("bootstrap: %w", err)
-	}
-	if info.Size() > maxFile {
-		return nil, fmt.Errorf("bootstrap: %s exceeds %d bytes", path, maxFile)
-	}
-	body, err := os.ReadFile(path)
+func readFile(ctx context.Context, path string) ([]byte, error) {
+	body, _, err := disk.ReadFile(ctx, path, maxFile)
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: %w", err)
 	}
@@ -62,11 +57,11 @@ func readFile(path string) ([]byte, error) {
 }
 
 // ReadIntent reads and validates an intent file; an empty path means none.
-func ReadIntent(path string) (*fabric.Intent, error) {
+func ReadIntent(ctx context.Context, path string) (*fabric.Intent, error) {
 	if path == "" {
 		return nil, nil //nolint:nilnil // no intent is a valid, explicit choice.
 	}
-	body, err := readFile(path)
+	body, err := readFile(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -74,11 +69,11 @@ func ReadIntent(path string) (*fabric.Intent, error) {
 }
 
 // ReadBaseline reads a baseline profile; an empty path means none.
-func ReadBaseline(path string) (*baseline.Profile, error) {
+func ReadBaseline(ctx context.Context, path string) (*baseline.Profile, error) {
 	if path == "" {
 		return nil, nil //nolint:nilnil // no baseline is a valid, explicit choice.
 	}
-	body, err := readFile(path)
+	body, err := readFile(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -86,11 +81,11 @@ func ReadBaseline(path string) (*baseline.Profile, error) {
 }
 
 // ReadPolicy reads a rule policy; an empty path means the defaults.
-func ReadPolicy(path string) (assess.Policy, error) {
+func ReadPolicy(ctx context.Context, path string) (assess.Policy, error) {
 	if path == "" {
 		return assess.Policy{}, nil
 	}
-	body, err := readFile(path)
+	body, err := readFile(ctx, path)
 	if err != nil {
 		return assess.Policy{}, err
 	}
@@ -155,37 +150,29 @@ func Switch(addr netip.Addr) ndevice.Device {
 	return ndevice.Device{ID: addr.String(), Mgmt: addr, Platform: nxos.Platform}
 }
 
-// Dialer returns the deployment dialer.
-func (s SSH) Dialer(c Credentials, b *review.Bundle) (deploy.Dialer, error) {
-	d, err := s.connector(c, connector.IdentityEnforce)
-	if err != nil {
-		return nil, err
-	}
-	// Standalone plans may use a management address as ID. Bind each
-	// new session to the hostname that was reviewed alongside that address.
-	devices := map[netip.Addr]ndevice.Device{}
-	for _, it := range b.Items {
-		target := it.Plan.Target()
-		target.Name = cmp.Or(it.Hostname, it.Member.Name)
-		devices[target.Mgmt] = target
-		if p := it.Peer; p != nil {
-			peer := p.Device.Clone()
-			peer.Name = p.Hostname
-			devices[peer.Mgmt] = peer
-		}
-	}
-	return func(addr netip.Addr) deploy.Switch { return netconnector.New(d, devices[addr]) }, nil
-}
-
 // Collector returns the collection dialer.
 func (s SSH) Collector(c Credentials) (inventory.Collector, error) {
-	d, err := s.connector(c, connector.IdentityOff)
+	d, err := s.connector(c, true)
 	if err != nil {
 		return nil, err
 	}
-	return func(ctx context.Context, target ndevice.Device) (capture.Capture, error) {
-		return netconnector.New(d, target).CollectCapture(ctx)
+	return func(ctx context.Context, target ndevice.Device) (inventory.Observation, error) {
+		c, err := netconnector.New(d, target).CollectCapture(ctx)
+		return inventory.Observation{Capture: c}, err
 	}, nil
+}
+
+type credentialSettingsKey struct{}
+
+// WithCredentialSettings forwards the resolved discovery policy for this
+// invocation. No credential lookup happens until a session is required.
+func WithCredentialSettings(ctx context.Context, path string, disabled bool) context.Context {
+	return context.WithValue(ctx, credentialSettingsKey{}, ncboot.WithCredentialSettings(path, disabled))
+}
+
+func credentialSettings(ctx context.Context) ncboot.EnvironmentOption {
+	opt, _ := ctx.Value(credentialSettingsKey{}).(ncboot.EnvironmentOption)
+	return opt
 }
 
 // EnvironmentReader binds a query's scoped snapshot store and TTLs. Each
@@ -193,7 +180,7 @@ func (s SSH) Collector(c Credentials) (inventory.Collector, error) {
 func EnvironmentReader(ctx context.Context, layout nbootstrap.Env, profile nbootstrap.Environment, inv *ndevice.Inventory, mode cache.Mode, dims []evidence.Dimension, extra ...string) func(context.Context, ndevice.Device) (inventory.Observation, error) {
 	raw := snapshot.NewFleet(profile.CacheDir, inv)
 	open := sync.OnceValues(func() (*connector.Dialer, error) {
-		return ncboot.FromEnvironment(ctx, layout, profile, ncboot.WithIdentity(connector.IdentityEnforce), recordingOption(layout, profile))
+		return ncboot.FromEnvironment(ctx, layout, profile, credentialSettings(ctx), recordingOption(layout, profile))
 	})
 	policy := cache.Policy{Mode: mode, DefaultTTL: profile.RuntimeTTL,
 		TTL: map[evidence.Dimension]time.Duration{device.DimConfig: profile.ConfigTTL}}
@@ -220,14 +207,14 @@ func EnvironmentReader(ctx context.Context, layout nbootstrap.Env, profile nboot
 
 // connector assembles the net-connector dialer: SSH with the host key
 // policy, the built-in NX-OS driver and the environment credentials.
-func (s SSH) connector(c Credentials, identity connector.IdentityPolicy) (*connector.Dialer, error) {
+func (s SSH) connector(c Credentials, quiet bool) (*connector.Dialer, error) {
 	sd, err := ssh.New(ssh.Options{KnownHosts: s.KnownHosts, HostKeys: ssh.Policy(s.HostKeyPolicy), Timeout: s.LoginTimeout})
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: ssh: %w", err)
 	}
 	d, err := connector.NewDialer(connector.Options{
-		Registry: vendors.Builtin(),
-		Identity: identity,
+		Registry:                vendors.Builtin(),
+		SuppressIdentityWarning: quiet,
 		Credentials: credential.Static{
 			IdentityFile: c.IdentityFile, KeyPassphrase: secret.New(c.KeyPassphrase),
 			Username: c.Username, Password: secret.New(c.Password), EnablePassword: secret.New(c.Enable),
@@ -245,11 +232,11 @@ func (s SSH) connector(c Credentials, identity connector.IdentityPolicy) (*conne
 
 // ReadAuthz reads an authorization policy. An empty path means no policy:
 // the operator running fabric is trusted, as before.
-func ReadAuthz(path string) (*authz.CompiledPolicy, error) {
+func ReadAuthz(ctx context.Context, path string) (*authz.CompiledPolicy, error) {
 	if path == "" {
 		return nil, nil //nolint:nilnil // no policy is a valid, explicit choice.
 	}
-	body, err := readFile(path)
+	body, err := readFile(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -274,42 +261,75 @@ func Leases(environ map[string]string, home string) (*lease.Manager, error) {
 	return lease.NewManager(st, nil), nil
 }
 
-// ReviewedDevices binds both delivery and peer-read identities against the
-// inventory recorded in the plan's fixed snapshot and the current environment.
-func ReviewedDevices(ctx context.Context, profile nbootstrap.Environment, inv *ndevice.Inventory, b *review.Bundle) ([]ndevice.Device, error) {
-	recorded := map[netip.Addr]ndevice.Device{}
-	if b.Snapshot != "" {
-		set, err := snapshot.OpenSet(ctx, profile.CacheDir, string(b.Snapshot))
-		if err != nil {
-			return nil, err
-		}
-		if set.Manifest.Environment != profile.Name {
-			return nil, errors.New("fabric: plan snapshot belongs to another environment")
-		}
-		for _, m := range set.Manifest.Members {
-			recorded[m.Device.Mgmt] = m.Device
-		}
+// InventoryGeneration binds the normalized environment, transport settings
+// and complete, ordered inventory. Credentials are never read or serialized.
+func InventoryGeneration(profile nbootstrap.Environment, inv *ndevice.Inventory) (evidence.Digest, error) {
+	body, err := json.Marshal(struct {
+		Environment nbootstrap.Environment
+		Devices     []ndevice.Device
+	}{profile, inv.All()})
+	if err != nil {
+		return "", fmt.Errorf("fabric: inventory generation: %w", err)
 	}
-	var planned []ndevice.Device
+	return evidence.DigestOf(body), nil
+}
+
+// SnapshotTarget checks whether the pinned identity is still the inventory
+// member selected for a change. Descriptive intent fields cannot supply it.
+func SnapshotTarget(m snapshot.Member, d ndevice.Device) bool {
+	old := m.Device
+	return m.Digest.Valid() && (m.Status == "available" || m.Status == "partial") &&
+		d.Platform == nxos.Platform && d.Name != "" && old.ID == d.ID && old.Mgmt == d.Mgmt &&
+		old.Platform == d.Platform && old.Labels["view"] == d.Labels["view"] &&
+		strings.EqualFold(old.Name, d.Name) && old.ExecutionOwner == d.ExecutionOwner
+}
+
+// ReviewedDevices checks the original snapshot against the current inventory.
+// The CLI additionally checks the bound owner and generation before any dial.
+func ReviewedDevices(ctx context.Context, profile nbootstrap.Environment, inv *ndevice.Inventory, b *review.Bundle) ([]ndevice.Device, error) {
+	if b.Environment == "" || b.Environment != profile.Name || !b.Snapshot.Valid() {
+		return nil, errors.New("fabric: missing or foreign snapshot binding")
+	}
+	set, err := snapshot.OpenSet(ctx, profile.CacheDir, string(b.Snapshot))
+	if err != nil {
+		return nil, err
+	}
+	if set.Manifest.Environment != profile.Name {
+		return nil, errors.New("fabric: plan snapshot belongs to another environment")
+	}
+	recorded := make(map[netip.Addr]snapshot.Member, len(set.Manifest.Members))
+	for _, m := range set.Manifest.Members {
+		recorded[m.Device.Mgmt] = m
+	}
+	type target struct {
+		addr     netip.Addr
+		hostname string
+	}
+	var planned []target
 	for _, item := range b.Items {
-		planned = append(planned, item.Plan.Target())
+		planned = append(planned, target{item.Plan.Target().Mgmt, cmp.Or(item.Hostname, item.Member.Name)})
 		if item.Peer != nil {
-			planned = append(planned, item.Peer.Device)
+			planned = append(planned, target{item.Peer.Device.Mgmt, item.Peer.Hostname})
+		} else if item.PeerMgmt != "" {
+			addr, err := netip.ParseAddr(item.PeerMgmt)
+			if err != nil {
+				return nil, review.ErrTampered
+			}
+			// Another changed item may own the peer's reviewed alias.
+			if _, ok := b.Item(item.Member.VPCPeer); !ok {
+				planned = append(planned, target{addr, item.Member.VPCPeer})
+			}
 		}
 	}
 	checked := make(map[netip.Addr]bool, len(planned))
 	var devices []ndevice.Device
 	for _, target := range planned {
-		d, ok := inv.ByAddr(target.Mgmt)
-		if !ok || d.Platform != nxos.Platform {
-			return nil, errors.New("fabric: target outside environment")
+		d, ok := inv.ByAddr(target.addr)
+		if !ok || !strings.EqualFold(d.Name, target.hostname) {
+			return nil, errors.New("fabric: target outside environment or hostname changed")
 		}
-		if b.Snapshot != "" {
-			if old, ok := recorded[d.Mgmt]; !ok || old.ID != d.ID || old.Platform != d.Platform || old.Labels["view"] != d.Labels["view"] {
-				return nil, errors.New("fabric: snapshot target inventory identity changed")
-			}
-		} else if !nativeFabricIdentity(target, d) {
-			return nil, errors.New("fabric: native target inventory identity changed")
+		if !SnapshotTarget(recorded[d.Mgmt], d) {
+			return nil, errors.New("fabric: snapshot target inventory identity changed")
 		}
 		if !checked[d.Mgmt] {
 			devices = append(devices, d)
@@ -319,28 +339,13 @@ func ReviewedDevices(ctx context.Context, profile nbootstrap.Environment, inv *n
 	return devices, nil
 }
 
-// Older Fabric envelopes use the management address as ID and bind the switch
-// name independently. A target with an inventory ID must retain it.
-func nativeFabricIdentity(target, current ndevice.Device) bool {
-	if target.Labels["view"] != current.Labels["view"] || target.Platform != current.Platform {
-		return false
-	}
-	if target.ID != target.Mgmt.String() {
-		return target.ID == current.ID
-	}
-	if target.Name != "" && current.Name != "" {
-		return target.Name == current.Name
-	}
-	return target.ID == current.ID || target.Name != "" && target.Name == current.ID
-}
-
 // EnvironmentChangeDialer dials only inventory members validated for this plan.
 func EnvironmentChangeDialer(ctx context.Context, layout nbootstrap.Env, profile nbootstrap.Environment, ds []ndevice.Device) (deploy.Dialer, error) {
 	devices := make(map[netip.Addr]ndevice.Device, len(ds))
 	for _, d := range ds {
 		devices[d.Mgmt] = d
 	}
-	dial, err := ncboot.FromEnvironment(ctx, layout, profile, ncboot.WithIdentity(connector.IdentityEnforce), recordingOption(layout, profile))
+	dial, err := ncboot.FromEnvironment(ctx, layout, profile, credentialSettings(ctx), recordingOption(layout, profile))
 	if err != nil {
 		return nil, err
 	}
@@ -350,4 +355,13 @@ func EnvironmentChangeDialer(ctx context.Context, layout nbootstrap.Env, profile
 func recordingOption(env nbootstrap.Env, profile nbootstrap.Environment) ncboot.EnvironmentOption {
 	target := recording.Target{Root: env.DataRoot(), Home: env.Home, Module: "fabric", Environment: profile.Name}
 	return ncboot.WithRecorderProvider(target.Recorder)
+}
+
+// SaveProcedure resolves the exact NX-OS dialogue for offline review.
+// Execution only uses the approved digest from the immutable bundle.
+func SaveProcedure(requested bool) (evidence.Digest, error) {
+	if !requested {
+		return "", nil
+	}
+	return connector.SaveDigest(cisco.NewNXOS())
 }

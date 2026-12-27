@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/change"
-	nd "github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/change"
+	nd "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/observation"
@@ -24,6 +24,10 @@ func TestIncrementBindsDeviceAndRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := leaf(t, string(raw), 1)
+	src.Region = ""
+	if _, err := review.NewSource(src, 10100); !errors.Is(err, review.ErrSource) {
+		t.Fatalf("missing region was eligible: %v", err)
+	}
 	src.Region = "west"
 	source, err := review.NewSource(src, 10100)
 	if err != nil {
@@ -49,6 +53,9 @@ func TestIncrementBindsDeviceAndRepair(t *testing.T) {
 	if err := review.CheckSource(t.Context(), decoded, "1", src); err != nil {
 		t.Fatal(err)
 	}
+	if got := decoded.Segment(); got != (review.Segment{Region: "west", VNI: 10100, VLAN: 100, VRF: "PROD"}) {
+		t.Fatalf("unexpected reviewed segment %+v", got)
+	}
 	if err := review.CheckSource(t.Context(), decoded, "2", src); !errors.Is(err, change.ErrDrifted) {
 		t.Fatalf("source id changed: %v", err)
 	}
@@ -70,7 +77,7 @@ func TestIncrementBindsDeviceAndRepair(t *testing.T) {
 		}
 	}
 	for key, replacement := range map[string]string{
-		`"format":2`:               `"format":1`,
+		`"format":3`:               `"format":2`,
 		`"kind":"svi_gateway_add"`: `"kind":"vlan_vni_add"`,
 		`"vlan":"100"`:             `"vlan":"101"`,
 		`"Mgmt":"198.51.100.11"`:   `"Mgmt":"198.51.100.12"`,

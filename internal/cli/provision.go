@@ -11,10 +11,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store/disk"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/disk"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/internal/bootstrap"
@@ -113,6 +113,9 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 		}); err != nil {
 			return err
 		}
+	}
+	if err := bindFleet(cmd.Context(), e, preq.Fleet, e.sets[f.snapshot]); err != nil {
+		return err
 	}
 	out, err := review.ProvisionContext(cmd.Context(), preq)
 	if err != nil {
@@ -388,7 +391,7 @@ func newSwitchDay0(e env) *cobra.Command {
 		Use:   "day0",
 		Short: "导出新交换机的完整 day-0 配置（POAP 或 console 粘贴）",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			in, err := bootstrap.ReadIntent(intentPath)
+			in, err := bootstrap.ReadIntent(cmd.Context(), intentPath)
 			if err != nil {
 				return err
 			}

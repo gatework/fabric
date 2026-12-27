@@ -12,18 +12,20 @@ import (
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/connectortest"
 	"github.com/gatework/net-connector/vendors"
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/budget"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/credential"
-	nd "github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/secret"
-	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/net-connector/vendors/cisco"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/credential"
+	nd "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/secret"
+	"github.com/gatework/netops/v2/store/archive"
+	"github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/fabric/adapter/netconnector"
 	"github.com/gatework/fabric/device"
@@ -41,14 +43,16 @@ func scriptedLeaf(t *testing.T, reads ...connectortest.Step) (*connector.Dialer,
 		connectortest.Send("\r\nleaf# "), reply("terminal length 0", ""), reply("terminal width 511", ""),
 	}
 	steps = append(steps, reads...)
-	steps = append(steps, connectortest.Hangup("exit\n"))
+	if !steps[len(steps)-1].Close {
+		steps = append(steps, connectortest.Hangup("exit\n"))
+	}
 	dialer, err := connector.NewDialer(connector.Options{Registry: vendors.Builtin(),
 		Credentials: credential.Static{Username: "unit", Password: secret.New("unit")},
 		Transport:   connectortest.NewDialer(t, steps), Timeout: 2 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return dialer, nd.Device{ID: "unit", Mgmt: netip.MustParseAddr("127.0.0.1"), Platform: "cisco_nxos"}
+	return dialer, nd.Device{ID: "unit", Name: "leaf", Mgmt: netip.MustParseAddr("127.0.0.1"), Platform: "cisco_nxos"}
 }
 
 func TestCollectPublishesOriginalReceipts(t *testing.T) {
@@ -62,10 +66,10 @@ func TestCollectPublishesOriginalReceipts(t *testing.T) {
 		reply("show ip route summary vrf all", "IP Route Table for VRF default\r\n"))
 	root := t.TempDir()
 	var original capture.Capture
-	rows, err := inventory.Collect(t.Context(), []nd.Device{d}, root, 1, batch.Events[inventory.CollectResult]{}, nil, func(ctx context.Context, member nd.Device) (capture.Capture, error) {
+	rows, err := inventory.Collect(t.Context(), []nd.Device{d}, root, "lab", 1, batch.Events[inventory.CollectResult]{}, nil, func(ctx context.Context, member nd.Device) (inventory.Observation, error) {
 		c, err := netconnector.New(dialer, member).CollectCapture(ctx)
 		original = c
-		return c, err
+		return inventory.Observation{Capture: c}, err
 	})
 	if err != nil || len(rows) != 1 || rows[0].Commands != 7 || rows[0].Rejected != 2 || rows[0].Error != string(failure.CodeRejected) {
 		t.Fatalf("collection rows %v, error %v", rows, err)
@@ -80,7 +84,8 @@ func TestCollectPublishesOriginalReceipts(t *testing.T) {
 	}
 	for i, o := range saved.Outputs {
 		want := original.Outputs[i]
-		if o.Command != want.Command || o.Raw != want.Raw || o.Raw == "" || !o.RecordedAt.Equal(want.RecordedAt) ||
+		if o.Identity != cache.IdentityMatched || o.CollectionID == "" || o.CollectionID != want.CollectionID ||
+			o.Command != want.Command || o.Raw != want.Raw || o.Raw == "" || !o.RecordedAt.Equal(want.RecordedAt) ||
 			o.Failure != want.Failure || o.Prompt == "" || o.Duration.Milliseconds() != want.Duration.Milliseconds() {
 			t.Errorf("stored receipt %d differs from the connector", i)
 		}
@@ -246,9 +251,9 @@ func TestDeviceSessionRejectsDriftBeforeNativeOperations(t *testing.T) {
 			digest := evidence.DigestString("other configuration")
 			var err error
 			if op == "save" {
-				err = client.Save(t.Context(), digest)
+				_, err = client.Save(t.Context(), digest, evidence.DigestString("save"))
 			} else {
-				_, err = client.CheckpointFor(t.Context(), "fabric-unit", digest, nil, false)
+				_, err = client.CheckpointFor(t.Context(), "fabric-unit", digest, nil, "")
 			}
 			if !errors.Is(err, change.ErrDrifted) {
 				t.Fatalf("expected drift refusal, got %v", err)
@@ -270,9 +275,12 @@ func TestBudgetedQueryVerifiesConfigurationBeforeArchiving(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var reads []connectortest.Step
-			if tc.body != "" {
-				reads = append(reads, reply(nxos.RunningConfig, tc.body))
+			last := reply(nxos.RunningConfig, tc.body)
+			if tc.want == failure.CodeLimit {
+				last = reply(nxos.RunningConfig, strings.Repeat("bounded", 20))
+				last.Close = true
 			}
+			reads = append(reads, last)
 			dialer, d := scriptedLeaf(t, reads...)
 			d.Labels = map[string]string{"view": "tenant-a"}
 			root := t.TempDir()
@@ -286,8 +294,10 @@ func TestBudgetedQueryVerifiesConfigurationBeforeArchiving(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx := budget.WithContext(t.Context(), b)
+			// Leave sufficient budget to reach the running-config command.
+			const setup = int64(len("terminal length 0\nleaf# ") + len("terminal width 511\nleaf# "))
 			if tc.want == failure.CodeLimit {
-				if err := b.Charge(ctx, d.Mgmt, b.Remaining(d.Mgmt)); err != nil {
+				if err := b.Charge(ctx, d.Mgmt, b.Remaining(d.Mgmt)-setup-32); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -311,12 +321,107 @@ func TestBudgetedQueryVerifiesConfigurationBeforeArchiving(t *testing.T) {
 				return
 			}
 			answer, ok := o.Capture.Answer(nxos.RunningConfig)
-			if err != nil || !ok || strings.TrimSpace(saved.Text) != "hostname leaf" || !saved.RecordedAt.Equal(answer.RecordedAt) {
+			if err != nil || !ok || answer.Identity != cache.IdentityMatched || answer.CollectionID == "" || strings.TrimSpace(saved.Text) != "hostname leaf" || !saved.RecordedAt.Equal(answer.RecordedAt) {
 				t.Fatalf("missing verified configuration under the selected view: %v", err)
 			}
-			if used := before - b.Remaining(d.Mgmt); used == 0 || used != int64(len(answer.Raw)) {
-				t.Fatalf("charged %d bytes, want %d", used, len(answer.Raw))
+			if used := before - b.Remaining(d.Mgmt); used == 0 || used != setup+int64(len(answer.Raw)) {
+				t.Fatalf("charged %d bytes, want %d", used, setup+int64(len(answer.Raw)))
 			}
 		})
+	}
+}
+
+func TestQuerySessionUsesExplicitBudgetAndExposesIdentity(t *testing.T) {
+	t.Parallel()
+	runtime, extra := "show mac address-table", nxos.RawCaptures()[0]
+	dial, d := scriptedLeaf(t, reply(nxos.RunningConfig, "hostname leaf\r\n"), reply(runtime, "VLAN MAC Address Type age Secure NTFY Ports\r\n"), reply(extra, "BGP summary information for VRF VXLAN\r\n"))
+	q := &netconnector.Query{Dialer: func() (*connector.Dialer, error) { return dial, nil }, CacheDir: t.TempDir(), ConfigTTL: time.Hour}
+	b, err := budget.New(budget.Limits{Device: 2048})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opErr, closeErr := q.Open(t.Context(), d, func(ctx context.Context, s ops.Session) error {
+		id, ok := s.(ops.IdentityReporter)
+		if !ok || id.Identity() != cache.IdentityMatched {
+			t.Error("missing connector identity")
+		}
+		for _, cmd := range []string{nxos.RunningConfig, runtime, extra} {
+			before := b.Remaining(d.Mgmt)
+			var c capture.Capture
+			var err error
+			if cmd == extra {
+				c, err = q.CollectRaw(budget.WithContext(ctx, b), []string{cmd})
+			} else {
+				c, err = s.Collect(ctx, []string{cmd}, b)
+			}
+			if err != nil {
+				return err
+			}
+			if used := before - b.Remaining(d.Mgmt); len(c.Outputs) != 1 || used == 0 || used != int64(len(c.Outputs[0].Raw)) {
+				t.Errorf("explicit budget charged %d bytes for %d replies to %q", used, len(c.Outputs), cmd)
+			}
+		}
+		return nil
+	})
+	if err := errors.Join(opErr, closeErr, q.Close(t.Context())); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProcedureDriftStopsBeforeCheckpoint(t *testing.T) {
+	t.Parallel()
+	// No configuration read or checkpoint is permitted after a procedure change.
+	dial, d := scriptedLeaf(t)
+	_, err := netconnector.New(dial, d).CheckpointFor(t.Context(), "fabric-unit", evidence.DigestString("config"), nil, evidence.DigestString("changed"))
+	if failure.Primary(err) != failure.CodeDrifted {
+		t.Fatalf("changed procedure: %v", err)
+	}
+}
+
+func TestSavePreservesNativeAcknowledgementAndUncertainty(t *testing.T) {
+	t.Parallel()
+	for _, ack := range []bool{true, false} {
+		t.Run(map[bool]string{true: "confirmed", false: "no acknowledgement"}[ack], func(t *testing.T) {
+			t.Parallel()
+			const body = "hostname leaf\r\n"
+			command := cisco.NewNXOS().SaveProcedure().Steps[0].Text
+			var response string
+			if ack {
+				response = "Copy complete.\r\n"
+			}
+			dial, d := scriptedLeaf(t, reply(nxos.RunningConfig, body), reply(command, response))
+			procedure, err := connector.SaveDigest(cisco.NewNXOS())
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := nxos.ParseConfig(t.Context(), body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := netconnector.New(dial, d).Save(t.Context(), evidence.Digest(cfg.Fingerprint), procedure)
+			if (err == nil) != ack || !r.Attempted || !r.Sent || r.StartupVerified || r.Confirmed != ack || r.Uncertain == ack {
+				t.Fatalf("save evidence %+v, err %v", r, err)
+			}
+		})
+	}
+}
+
+type lockedProvider struct{}
+
+func (lockedProvider) Lookup(context.Context, nd.Device) (credential.Credentials, error) {
+	return credential.Credentials{}, failure.New(failure.CodeLocked, "unit")
+}
+
+func TestQueryCredentialChecksPreserveFailure(t *testing.T) {
+	t.Parallel()
+	q := &netconnector.Query{Dialer: func() (*connector.Dialer, error) { return nil, context.Canceled }}
+	if err := q.CheckCredentials(t.Context(), nd.Device{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("dialer error: %v", err)
+	}
+	q.Dialer = func() (*connector.Dialer, error) {
+		return connector.NewDialer(connector.Options{Registry: vendors.Builtin(), Credentials: lockedProvider{}, Transport: connectortest.NewDialer(t, nil)})
+	}
+	if err := q.CheckCredentials(t.Context(), nd.Device{}); failure.Primary(err) != failure.CodeLocked {
+		t.Fatalf("provider failure: %v", err)
 	}
 }

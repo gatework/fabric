@@ -6,8 +6,8 @@ import (
 	"net/netip"
 	"slices"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -40,6 +40,22 @@ func (l Level) String() string {
 	}
 }
 
+// Code returns the stable identifier used in machine-readable results.
+func (l Level) Code() string {
+	switch l {
+	case LevelHealthy:
+		return "healthy"
+	case LevelDegraded:
+		return "degraded"
+	case LevelFailed:
+		return "failed"
+	case LevelUnknown:
+		return "unknown"
+	default:
+		return "unknown"
+	}
+}
+
 // MarshalText encodes the label.
 func (l Level) MarshalText() ([]byte, error) { return []byte(l.String()), nil }
 
@@ -60,21 +76,22 @@ func (r Ratio) value() (float64, bool) {
 
 // Switch is one switch's health.
 type Switch struct {
-	Name     string               `json:"name"`
-	Region   string               `json:"region"`
-	Role     fabric.Role          `json:"role,omitzero"`
-	NVEPeers Ratio                `json:"nve_peers"`
-	Sessions Ratio                `json:"evpn_sessions"`
-	OSPF     Ratio                `json:"ospf"`
-	VNIs     Ratio                `json:"vnis"`
-	VPC      Ratio                `json:"vpc"`
-	Bundles  Ratio                `json:"bundles"`
-	Findings map[string]int       `json:"findings"`
-	Drift    int                  `json:"intent_drift"`
-	Baseline int                  `json:"baseline_drift"`
-	Score    int                  `json:"score"`
-	Level    Level                `json:"level"`
-	Missing  []evidence.Dimension `json:"missing,omitempty"`
+	Name      string               `json:"name"`
+	Region    string               `json:"region"`
+	Role      fabric.Role          `json:"role,omitzero"`
+	NVEPeers  Ratio                `json:"nve_peers"`
+	Sessions  Ratio                `json:"evpn_sessions"`
+	OSPF      Ratio                `json:"ospf"`
+	VNIs      Ratio                `json:"vnis"`
+	VPC       Ratio                `json:"vpc"`
+	Bundles   Ratio                `json:"bundles"`
+	Findings  map[string]int       `json:"findings"`
+	Drift     int                  `json:"intent_drift"`
+	Baseline  int                  `json:"baseline_drift"`
+	Score     int                  `json:"score"`
+	Level     Level                `json:"level"`
+	LevelCode string               `json:"level_code"`
+	Missing   []evidence.Dimension `json:"missing,omitempty"`
 }
 
 // Region aggregates its switches.
@@ -83,14 +100,27 @@ type Region struct {
 	Switches []Switch       `json:"switches"`
 	Levels   map[string]int `json:"levels"`
 	// Worst and Mean are the lowest and the average known switch scores.
-	Worst int   `json:"worst"`
-	Mean  int   `json:"mean"`
-	Level Level `json:"level"`
+	Worst     int    `json:"worst"`
+	Mean      int    `json:"mean"`
+	Level     Level  `json:"level"`
+	LevelCode string `json:"level_code"`
 }
 
 // Report is every region's health.
 type Report struct {
 	Regions []Region `json:"regions"`
+}
+
+// Incomplete checks the selected roster independently of the rule engine.
+func (r Report) Incomplete() bool {
+	for _, region := range r.Regions {
+		for _, sw := range region.Switches {
+			if sw.Level == LevelUnknown || len(sw.Missing) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Input is what one region's health is computed from.
@@ -125,6 +155,7 @@ func region(in Input) Region {
 	for _, sw := range in.Switches {
 		seen[sw.Name] = true
 		s := health(in, sw, p, byName[sw.Name])
+		s.LevelCode = s.Level.Code()
 		r.Switches = append(r.Switches, s)
 		r.Levels[s.Level.String()]++
 		if s.Level != LevelUnknown {
@@ -140,13 +171,14 @@ func region(in Input) Region {
 	}
 	for _, sw := range expected {
 		if !seen[sw.Name] {
-			r.Switches = append(r.Switches, Switch{Name: sw.Name, Region: in.Name, Role: sw.Role, Level: LevelUnknown, Missing: []evidence.Dimension{device.DimConfig}})
+			r.Switches = append(r.Switches, Switch{Name: sw.Name, Region: in.Name, Role: sw.Role, Level: LevelUnknown, LevelCode: LevelUnknown.Code(), Missing: []evidence.Dimension{device.DimConfig}})
 			r.Levels[LevelUnknown.String()]++
 		}
 	}
 	if r.Level == LevelHealthy && r.Levels[LevelUnknown.String()] > 0 {
 		r.Level = LevelUnknown
 	}
+	r.LevelCode = r.Level.Code()
 	slices.SortFunc(r.Switches, func(a, b Switch) int { return cmp.Or(cmp.Compare(a.Score, b.Score), cmp.Compare(a.Name, b.Name)) })
 	if known == 0 {
 		r.Worst = 0
@@ -338,13 +370,13 @@ func nvePeers(sw *device.Switch, vteps map[string]netip.Addr, known bool) Ratio 
 }
 
 func sessionsTo(sw *device.Switch, peers map[string]bool, want int, known bool) Ratio {
-	up := 0
+	up := map[string]bool{}
 	for _, n := range sw.State.BGP.Neighbors {
 		if n.Established && peers[n.Address] {
-			up++
+			up[n.Address] = true
 		}
 	}
-	return Ratio{Up: up, Total: want, Known: known}
+	return Ratio{Up: len(up), Total: want, Known: known}
 }
 
 func vnis(sw *device.Switch, known bool) Ratio {

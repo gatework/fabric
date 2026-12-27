@@ -9,7 +9,7 @@ import (
 
 	inventory "github.com/gatework/fabric/internal/fleet"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"

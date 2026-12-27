@@ -5,6 +5,7 @@ package parallel
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"sync"
 )
@@ -28,7 +29,7 @@ func Map[T, R any](ctx context.Context, workers int, items []T, fn func(context.
 					errs[i] = err
 					continue
 				}
-				out[i], errs[i] = fn(ctx, items[i])
+				out[i], errs[i] = call(ctx, items[i], fn)
 			}
 		})
 	}
@@ -42,4 +43,14 @@ func Map[T, R any](ctx context.Context, workers int, items []T, fn func(context.
 	close(next)
 	wg.Wait()
 	return out, errs
+}
+
+// A worker owns a single result. Never expose panic values from parsers.
+func call[T, R any](ctx context.Context, item T, fn func(context.Context, T) (R, error)) (result R, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("fabric: internal worker failure")
+		}
+	}()
+	return fn(ctx, item)
 }

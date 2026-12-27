@@ -6,12 +6,13 @@ import (
 	"time"
 
 	"github.com/gatework/net-connector/connector"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/archive"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store/archive"
 
 	"github.com/gatework/fabric/vendors/nxos"
 )
@@ -25,10 +26,17 @@ type Query struct {
 	session   *connector.Session
 }
 
-// CanConnect checks credentials only when the shared refresh policy asks.
-func (q *Query) CanConnect(ctx context.Context, d device.Device) bool {
+var _ ops.Dialer = (*Query)(nil)
+var _ ops.Session = querySession{}
+var _ ops.IdentityReporter = querySession{}
+
+// CheckCredentials checks credentials only when the shared refresh policy asks.
+func (q *Query) CheckCredentials(ctx context.Context, d device.Device) error {
 	dialer, err := q.Dialer()
-	return err == nil && dialer.CanConnect(ctx, d)
+	if err != nil {
+		return err
+	}
+	return dialer.CheckCredentials(ctx, d)
 }
 
 // Open lends the same connection across the two sequential Refresh calls.
@@ -73,7 +81,7 @@ func (q *Query) CollectRaw(ctx context.Context, commands []string) (capture.Capt
 	if q.session == nil {
 		return capture.Capture{}, failure.New(failure.CodeClosed, "fabric: collection session unavailable")
 	}
-	return q.session.Collect(ctx, commands)
+	return supplemental(ctx, q.session, commands)
 }
 
 // Close releases the session if this query needed a device read.
@@ -87,18 +95,21 @@ func (q *Query) Close(ctx context.Context) error {
 }
 
 type querySession struct {
-	// Expose only Collect. Promoting the connector's optional methods
+	// Expose only Collect and Identity. Promoting the connector's optional methods
 	// would let budgeted probes bypass verification and archival.
 	session   *connector.Session
 	cacheDir  string
 	configTTL time.Duration
 }
 
+func (s querySession) Identity() cache.IdentityStatus { return s.session.Identity() }
+
 // Collect uses the driver's verified configuration read and publishes it
 // under the same archive identity as Configurations.Collect.
-func (s querySession) Collect(ctx context.Context, commands []string) (capture.Capture, error) {
+func (s querySession) Collect(ctx context.Context, commands []string, b *budget.Budget) (capture.Capture, error) {
+	ctx = budget.WithContext(ctx, b)
 	if len(commands) != 1 || commands[0] != nxos.RunningConfig {
-		return s.session.Collect(ctx, commands)
+		return s.session.Collect(ctx, commands, budget.FromContext(ctx))
 	}
 	a, err := archive.Open(filepath.Join(s.cacheDir, "configurations"))
 	if err != nil {

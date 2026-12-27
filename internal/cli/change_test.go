@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/store/environment"
 )
 
 func TestApplyRequiresExplicitFullDigest(t *testing.T) {
@@ -90,16 +90,16 @@ func TestPlanIndexesSelectedEnvironment(t *testing.T) {
 	ref := importCaptureFixture(t, &e, snapshotWithMACs(t))
 	delete(e.environ, "GATEWORK_ENVIRONMENT")
 	plans := t.TempDir()
-	args := []string{"change", "--environment", "fixture", "--plan", "--snapshot", ref, "--intent", "../../testdata/intent.yaml", "--plans", plans}
+	args := []string{"change", "--environment", "fixture", "--plan", "--snapshot", ref, "--intent", "../../testdata/intent.yaml", "--switch", "DC1-LEF01,DC1-LEF02", "--plans", plans}
 	if code := run(t.Context(), args, e); code != ExitOK {
 		t.Fatalf("plan exit %d: %s", code, diag.String())
 	}
-	entries, err := os.ReadDir(filepath.Join(plans, "v1"))
+	entries, err := os.ReadDir(filepath.Join(plans, "v2"))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("issued plans: %v %v", entries, err)
 	}
 	var module string
-	path, err := environment.Path(filepath.Join(data, "v1"), "fixture")
+	path, err := environment.Path(filepath.Join(data, "v2"), "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestPlanIndexesSelectedEnvironment(t *testing.T) {
 	}); err != nil || module != "fabric" {
 		t.Fatalf("owner index: %s %v", module, err)
 	}
-	if _, err := os.Stat(filepath.Join(data, "v1", "default.sqlite")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(data, "v2", "default.sqlite")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unexpected default environment: %v", err)
 	}
 }

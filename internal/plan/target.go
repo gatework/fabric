@@ -142,6 +142,9 @@ func (d *Desired) retains(vlan fabric.VLAN, vni fabric.VNI) bool {
 // checkRetirements requires the previous intent to own observed targets.
 // Explicit removal must never adopt and then remove a pre-existing object.
 func checkRetirements(before, after *Desired, cfg *device.Config) error {
+	if err := checkResets(before, after, cfg); err != nil {
+		return err
+	}
 	for _, addr := range after.Remove.Neighbors {
 		if cfg.BGP == nil {
 			continue
@@ -186,4 +189,75 @@ func vlanUser(cfg *device.Config, v fabric.VLAN) string {
 		}
 	}
 	return user
+}
+
+// A reset owns the whole interface. Prove that the old attachment or
+// fabric link still owns it before capturing a new preimage for deletion.
+func checkResets(before, after *Desired, cfg *device.Config) error {
+	released := make(map[string]bool, len(after.Reset))
+	for _, name := range after.Reset {
+		released[name] = true
+	}
+	for _, name := range after.Reset {
+		_, retainedPort := after.Ports[name]
+		_, retainedLink := after.Interfaces[name]
+		old, port := before.Ports[name]
+		link, routed := before.Interfaces[name]
+		if retainedPort || retainedLink || port == routed {
+			return fmt.Errorf("%w: reset of retained or unowned interface %s", ErrUnsafe, name)
+		}
+		i, found := cfg.Interfaces[name]
+		if !found {
+			continue
+		}
+		_, kind := device.CanonicalInterface(name)
+		if i.Name != name || i.Kind != kind || kind != device.KindEthernet && kind != device.KindPortChannel {
+			return fmt.Errorf("%w: invalid reset target %s", ErrUnsafe, name)
+		}
+		if i.Kind == device.KindPortChannel {
+			for _, other := range cfg.Interfaces {
+				if other.ChannelGroup > 0 && fabric.PortChannelName(other.ChannelGroup) == name && !released[other.Name] {
+					return fmt.Errorf("%w: %s has a foreign member", ErrUnsafe, name)
+				}
+			}
+		}
+		if (ResetOp{Interface: name, Saved: i}).Holds(cfg) == nil {
+			continue
+		}
+		if !ownsReset(i, old, link, routed) {
+			return fmt.Errorf("%w: %s differs from the previous link or attachment", ErrUnsafe, name)
+		}
+	}
+	return nil
+}
+
+func ownsReset(i device.Interface, old PortIntent, link L3, routed bool) bool {
+	if i.VRF != "" || i.PeerLink || i.ACLIn != "" || i.ACLOut != "" || i.Anycast || i.IPForward || i.NoRedirects ||
+		len(i.DHCPRelays)+len(i.Unsupported)+len(i.Secondary) != 0 {
+		return false
+	}
+	if routed {
+		return i.Kind == device.KindEthernet && !i.Layer2 && i.ChannelGroup == 0 && i.VPC == 0 &&
+			i.Description == "" && i.STPPortType == "" && i.AccessVLAN == 0 && i.NativeVLAN == 0 && i.TrunkAllowed == nil &&
+			len(i.Addresses) == 1 && link.Address == i.Addresses[0] && i.OSPF != nil && *i.OSPF == link.OSPF
+	}
+	if !i.Layer2 || i.Routed || i.OSPF != nil || len(i.Addresses) != 0 || i.STPPortType == "network" ||
+		i.ChannelGroup != old.ChannelGroup || i.ChannelMode != old.ChannelMode || i.VPC != old.VPC ||
+		i.NativeVLAN != old.Native || i.Description != old.Description ||
+		i.Mode == fabric.PortAccess && (i.TrunkAllowed != nil || i.AllowedSet) ||
+		i.Mode == fabric.PortTrunk && i.AccessVLAN != 0 {
+		return false
+	}
+	// An additive trunk declaration can preserve extra VLANs when growing.
+	// It cannot authorize removal of those VLANs on release.
+	want := mergePort(Port{}, old)
+	have := portOf(i)
+	want.Admin = have.Admin
+	if !old.Exact && old.MTU == 0 {
+		want.MTU = have.MTU
+	}
+	if !old.Exact && old.STPPortType == "" {
+		want.STPPortType = have.STPPortType
+	}
+	return portEqual(have, want)
 }

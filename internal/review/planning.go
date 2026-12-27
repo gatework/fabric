@@ -12,9 +12,9 @@ import (
 
 	inventory "github.com/gatework/fabric/internal/fleet"
 
-	"github.com/gatework/netops/change"
-	ndevice "github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/change"
+	ndevice "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -48,12 +48,12 @@ type PlanRequest struct {
 	// Reset, Networks and Removed carry a provisioning result's targeted deletions:
 	// ports to return to factory state and retired networks or BGP
 	// neighbors, per switch.
-	Reset    map[string][]string
-	Networks map[fabric.VLAN]fabric.VNI
-	Removed  map[string][]string
-	Strategy rollout.Strategy
-	Save     bool
-	Now      time.Time
+	Reset         map[string][]string
+	Networks      map[fabric.VLAN]fabric.VNI
+	Removed       map[string][]string
+	Strategy      rollout.Strategy
+	SaveProcedure evidence.Digest
+	Now           time.Time
 	// Before, when set, scopes the plan to the change from Before to the
 	// fleet's intent: drift that both intents would correct is left out.
 	Before *fabric.Intent
@@ -65,10 +65,12 @@ type PlanRequest struct {
 
 // Item is the plan for one switch.
 type Item struct {
-	Member rollout.Member               `json:"member"`
-	Mgmt   string                       `json:"mgmt"`
-	Plan   *change.Plan[*device.Config] `json:"-"`
-	Ops    []plan.Op                    `json:"-"`
+	Services      rollout.Transition           `json:"services"`
+	SaveProcedure evidence.Digest              `json:"save_procedure,omitempty"`
+	Member        rollout.Member               `json:"member"`
+	Mgmt          string                       `json:"mgmt"`
+	Plan          *change.Plan[*device.Config] `json:"-"`
+	Ops           []plan.Op                    `json:"-"`
 	// Review is the indented configuration an operator reads.
 	Review string `json:"-"`
 	// Summary counts operations by "action kind".
@@ -95,21 +97,25 @@ type PeerBaseline struct {
 
 // Refusal is a switch that could not be planned.
 type Refusal struct {
+	Code   string `json:"code"`
 	Switch string `json:"switch"`
 	Reason string `json:"reason"`
 }
 
-// BundleFormat binds the current access checks and endpoint identities to review.
+// BundleFormat binds inventory ownership and expected service transitions to review.
 // Plans without a format predate these guarantees and must be regenerated.
-const BundleFormat = 2
+const BundleFormat = 4
 
 // Bundle is a reviewed, executable change across switches.
 type Bundle struct {
-	Format   int             `json:"format"`
-	Snapshot evidence.Digest `json:"snapshot,omitempty"`
-	Intent   evidence.Digest `json:"intent_digest,omitempty"`
-	Baseline evidence.Digest `json:"baseline_digest,omitempty"`
-	Prune    bool            `json:"prune"`
+	Environment    string          `json:"environment,omitempty"`
+	Generation     evidence.Digest `json:"generation,omitempty"`
+	ExecutionOwner string          `json:"execution_owner,omitempty"`
+	Format         int             `json:"format"`
+	Snapshot       evidence.Digest `json:"snapshot,omitempty"`
+	Intent         evidence.Digest `json:"intent_digest,omitempty"`
+	Baseline       evidence.Digest `json:"baseline_digest,omitempty"`
+	Prune          bool            `json:"prune"`
 
 	RestoreHealth *rollout.Health   `json:"restore_health,omitempty"`
 	Save          bool              `json:"save"`
@@ -174,7 +180,7 @@ func PlanContext(ctx context.Context, req PlanRequest) (*Bundle, error) {
 	if req.Now.IsZero() {
 		req.Now = time.Now()
 	}
-	b := &Bundle{Format: BundleFormat, Extensions: slices.Clone(req.Extensions), CreatedAt: req.Now.UTC(), Refused: []Refusal{}}
+	b := &Bundle{Format: BundleFormat, Environment: req.Fleet.SourceEnvironment, Generation: req.Fleet.Generation, Extensions: slices.Clone(req.Extensions), CreatedAt: req.Now.UTC(), Refused: []Refusal{}}
 	intent, err := fabric.EncodeIntent(req.Fleet.Intent)
 	if err != nil {
 		return nil, err
@@ -187,7 +193,7 @@ func PlanContext(ctx context.Context, req PlanRequest) (*Bundle, error) {
 		}
 		b.Baseline = evidence.DigestOf(body)
 	}
-	chosen, err := selectSwitches(req)
+	chosen, missing, err := selectSwitches(req)
 	if err != nil {
 		return nil, err
 	}
@@ -204,28 +210,26 @@ func PlanContext(ctx context.Context, req PlanRequest) (*Bundle, error) {
 		case errors.Is(err, errUnchanged):
 			b.Unchanged++
 		case err != nil:
-			b.Refused = append(b.Refused, Refusal{Switch: sw.Name, Reason: err.Error()})
+			b.Refused = append(b.Refused, Refusal{Switch: sw.Name, Code: refusalCode(err), Reason: err.Error()})
 		default:
 			b.Items = append(b.Items, it)
 		}
 	}
+	for _, name := range missing {
+		b.Refused = append(b.Refused, Refusal{Switch: name, Code: "evidence_incomplete", Reason: "expected member absent from observation"})
+	}
 	if err := checkAssignmentPeers(req.Fleet, b, chosen); err != nil {
 		return nil, err
 	}
-	members := make([]rollout.Member, 0, len(b.Items))
+	addresses := make([]string, 0, len(b.Items))
 	for _, it := range b.Items {
-		members = append(members, it.Member)
+		addresses = append(addresses, it.Mgmt)
+		if it.PeerMgmt != "" {
+			addresses = append(addresses, it.PeerMgmt)
+		}
 	}
-	b.Change, b.Save = req.Change, req.Save
-	b.Risk = governance.Assess(riskItems(b.Items), riskPolicy(req.Risk))
-	strategy := req.Strategy
-	if b.Risk.Class == governance.ClassMajor {
-		// Major changes go one switch at a time behind a canary.
-		strategy.WaveSize, strategy.NoCanary = 1, false
-	}
-	b.Strategy = strategy
-	b.Waves = rollout.Schedule(members, strategy)
-	if err := rollout.Validate(b.Waves); err != nil {
+	b.ExecutionOwner = req.Fleet.OwnerFor(addresses)
+	if err := b.schedule(req); err != nil {
 		return nil, err
 	}
 	id, err := BundleID(b)
@@ -236,29 +240,70 @@ func PlanContext(ctx context.Context, req PlanRequest) (*Bundle, error) {
 	return b, nil
 }
 
-// Explicit targets must resolve uniquely within the selected region and observation.
-func selectSwitches(req PlanRequest) ([]*device.Switch, error) {
+// schedule binds every member to its approved save before hashing the bundle.
+func (b *Bundle) schedule(req PlanRequest) error {
+	b.Change, b.Save = req.Change, req.SaveProcedure != ""
+	if b.Save && !req.SaveProcedure.Valid() {
+		return fmt.Errorf("%w: invalid save procedure", ErrTampered)
+	}
+	members := make([]rollout.Member, 0, len(b.Items))
+	for _, it := range b.Items {
+		it.SaveProcedure = req.SaveProcedure
+		members = append(members, it.Member)
+	}
+	b.Risk = governance.Assess(riskItems(b.Items), riskPolicy(req.Risk))
+	strategy := req.Strategy
+	if b.Risk.Class == governance.ClassMajor {
+		// Major changes go one switch at a time behind a canary.
+		strategy.WaveSize, strategy.NoCanary = 1, false
+	}
+	b.Strategy = strategy
+	b.Waves = rollout.Schedule(members, strategy)
+	return rollout.Validate(b.Waves)
+}
+
+// The requested roster comes from intent. A truncated observation cannot
+// silently shrink a regional or whole-fabric review to the responding subset.
+func selectSwitches(req PlanRequest) ([]*device.Switch, []string, error) {
 	var chosen []*device.Switch
-	selectedNames := map[string]bool{}
+	seen := map[string]bool{}
 	for _, sw := range req.Fleet.Switches {
-		if !selected(req, sw) {
+		if sw == nil || !selected(req, sw) {
 			continue
 		}
-		if selectedNames[sw.Name] {
-			return nil, fmt.Errorf("workflow: switch %q is ambiguous", sw.Name)
+		if seen[sw.Name] {
+			return nil, nil, fmt.Errorf("workflow: switch %q is ambiguous", sw.Name)
 		}
 		chosen = append(chosen, sw)
-		selectedNames[sw.Name] = true
+		seen[sw.Name] = true
 	}
+	var missing []string
 	for _, name := range req.Switches {
-		if !selectedNames[name] {
-			return nil, fmt.Errorf("workflow: switch %q is absent from the selected region or snapshot", name)
+		r, _, ok := req.Fleet.Intent.Locate(name)
+		if !ok || req.Region != "" && r.Name != req.Region {
+			return nil, nil, fmt.Errorf("workflow: switch %q is absent from selected intent", name)
+		}
+		if !seen[name] {
+			missing = append(missing, name)
 		}
 	}
-	if req.Region != "" && len(chosen) == 0 {
-		return nil, fmt.Errorf("workflow: region %q contains no observed switches", req.Region)
+	if len(req.Switches) == 0 {
+		for _, r := range req.Fleet.Intent.Regions {
+			if req.Region != "" && r.Name != req.Region {
+				continue
+			}
+			for _, sw := range r.Switches {
+				if !seen[sw.Name] {
+					missing = append(missing, sw.Name)
+				}
+			}
+		}
 	}
-	return chosen, nil
+	if len(chosen)+len(missing) == 0 {
+		return nil, nil, fmt.Errorf("workflow: no declared targets in scope %q", req.Region)
+	}
+	slices.Sort(missing)
+	return chosen, slices.Compact(missing), nil
 }
 
 func selected(req PlanRequest, sw *device.Switch) bool {
@@ -272,23 +317,52 @@ func selected(req PlanRequest, sw *device.Switch) bool {
 }
 
 // planSwitch returns errUnchanged when the switch needs no change.
+var (
+	errCoverage  = errors.New("workflow: incomplete evidence")
+	errIdentity  = errors.New("workflow: identity changed")
+	errPlacement = errors.New("workflow: placement conflict")
+	errBaseline  = errors.New("workflow: baseline conflict")
+)
+
+func refusalCode(err error) string {
+	for _, c := range []struct {
+		err  error
+		code string
+	}{
+		{errCoverage, "evidence_incomplete"}, {errIdentity, "identity_changed"}, {errPlacement, "placement_conflict"}, {errBaseline, "baseline_conflict"},
+		{plan.ErrStale, "plan_drifted"}, {plan.ErrUnsafe, "unsafe_plan"}, {plan.ErrCollateral, "collateral_change"}, {plan.ErrNotConverged, "not_converged"},
+	} {
+		if errors.Is(err, c.err) {
+			return c.code
+		}
+	}
+	return "planning_failed"
+}
+
 func planSwitch(ctx context.Context, req PlanRequest, sw *device.Switch) (*Item, error) {
 	if !sw.Configured() {
-		return nil, fmt.Errorf("configuration evidence is %s", sw.Coverage.Status(device.DimConfig))
+		return nil, fmt.Errorf("%w: configuration evidence is %s", errCoverage, sw.Coverage.Status(device.DimConfig))
 	}
 	r, s, ok := req.Fleet.Intent.Locate(sw.Name)
 	if !ok {
 		return nil, fmt.Errorf("switch is not in the intent")
 	}
 	if s.Mgmt.Addr != sw.Mgmt || !s.MatchesHostname(sw.Config.Hostname) {
-		return nil, fmt.Errorf("workflow: %s does not match the observed management address and hostname", s.Name)
+		return nil, fmt.Errorf("%w: %s does not match the observed management address and hostname", errIdentity, s.Name)
 	}
 	d := plan.Compile(r, s)
-	d.Reset = append(d.Reset, req.Reset[s.Name]...)
+	if req.Before == nil && len(req.Reset[s.Name])+len(req.Networks)+len(req.Removed[s.Name]) > 0 {
+		return nil, fmt.Errorf("%w: targeted removal requires previous intent", plan.ErrUnsafe)
+	}
+	for _, name := range req.Reset[s.Name] {
+		d.Reset = append(d.Reset, fabric.CanonicalPort(name))
+	}
 	maps.Copy(d.Remove.Networks, req.Networks)
 	d.Remove.Neighbors = append(d.Remove.Neighbors, req.Removed[s.Name]...)
 	if req.Baseline != nil {
-		d.Merge(req.Baseline.Resolve(r.Name, s.Role).Desired(sw.Config))
+		if err := req.Baseline.Resolve(r.Name, s.Role).ApplyTo(d, sw.Config); err != nil {
+			return nil, fmt.Errorf("%w: %w", errBaseline, err)
+		}
 	}
 	opt := plan.Options{Prune: req.Prune}
 	ops, err := operations(req, sw, d, opt)
@@ -296,7 +370,7 @@ func planSwitch(ctx context.Context, req PlanRequest, sw *device.Switch) (*Item,
 		return nil, err
 	}
 	if err := checkPlacement(req.Extensions, r, s, sw.Config, ops); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errPlacement, err)
 	}
 	if len(ops) == 0 {
 		return nil, errUnchanged
@@ -355,7 +429,9 @@ func operations(req PlanRequest, sw *device.Switch, d *plan.Desired, opt plan.Op
 	if r, s, ok := req.Before.Locate(sw.Name); ok {
 		before = plan.Compile(r, s)
 		if req.Baseline != nil {
-			before.Merge(req.Baseline.Resolve(r.Name, s.Role).Desired(sw.Config))
+			if err := req.Baseline.Resolve(r.Name, s.Role).ApplyTo(before, sw.Config); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return plan.Delta(before, d, sw.Config, opt)
@@ -389,7 +465,16 @@ func newItem(r *fabric.Region, s *fabric.Switch, sw *device.Switch, ops []plan.O
 		}
 		peerMgmt = other.Mgmt.Addr.Unmap().String()
 	}
+	targetConfig, err := plan.Simulate(sw.Config, cs.Ops())
+	if err != nil {
+		return nil, err
+	}
+	services, err := rollout.Between(sw.Config, targetConfig)
+	if err != nil {
+		return nil, err
+	}
 	return &Item{
+		Services: services,
 		PeerMgmt: peerMgmt,
 		Member:   rollout.Member{Name: s.Name, Region: r.Name, Role: s.Role, VPCPeer: peer},
 		Mgmt:     sw.Mgmt.String(),

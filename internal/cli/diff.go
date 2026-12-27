@@ -8,10 +8,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/cache"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/diff"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/cache"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/diff"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/fabric/internal/assure"
 	"github.com/gatework/fabric/internal/bootstrap"
@@ -30,7 +30,7 @@ func newDiff(e env) *cobra.Command {
 			"有变化的交换机按“丢失项多、变更行多”排序；--switch 或 -v 显示配置明细。有变化时退出码为 3。",
 		Example: "  fabric diff --environment lab --from PREVIOUS_ID --snapshot CURRENT_ID\n  fabric diff --environment lab --from PREVIOUS_ID --switch SHA2-BDR02",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			in, err := bootstrap.ReadIntent(ff.intent)
+			in, err := bootstrap.ReadIntent(cmd.Context(), ff.intent)
 			if err != nil {
 				return err
 			}

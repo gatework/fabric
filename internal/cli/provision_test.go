@@ -3,7 +3,7 @@ package cli
 import (
 	"database/sql"
 
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/store/environment"
 
 	"bytes"
 
@@ -42,8 +42,8 @@ func TestNetworkAddPlansAffectedLeaves(t *testing.T) {
 	t.Parallel()
 	intent, snap, plans := intentCopy(t), snapshotDir(t), t.TempDir()
 	out := runOK(t, "network", "add", "--intent", intent, "<capture>", snap, "-o", plans,
-		"--region", "dc1", "--name", "db", "--tenant", "PROD", "--gateway", "10.10.60.1/24")
-	for _, want := range []string{"新增网络 db：VLAN 2 → L2VNI 10002", "DC1-BDR01 无采集数据", "2 台需要变更", "意图已更新"} {
+		"--region", "dc1", "--name", "db", "--tenant", "PROD", "--switch", "DC1-LEF01,DC1-LEF02", "--gateway", "10.10.60.1/24")
+	for _, want := range []string{"新增网络 db：VLAN 2 → L2VNI 10002", "2 台需要变更", "意图已更新"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
@@ -168,8 +168,8 @@ func TestSavedPlanIndexRecovery(t *testing.T) {
 	e := testEnv(&out, &diagnostic)
 	e.home = t.TempDir()
 	e.environ = map[string]string{"GATEWORK_DATA_HOME": data, "GATEWORK_ENVIRONMENT": "fixture"}
-	args := []string{"network", "add", "--intent", intentCopy(t), "<capture>", snapshotDir(t), "-o", plans, "--region", "dc1", "--name", "db", "--tenant", "PROD", "--gateway", "10.10.60.1/24", "--json"}
-	path, err := environment.Path(filepath.Join(data, "v1"), "fixture")
+	args := []string{"network", "add", "--intent", intentCopy(t), "<capture>", snapshotDir(t), "-o", plans, "--region", "dc1", "--name", "db", "--tenant", "PROD", "--switch", "DC1-LEF01,DC1-LEF02", "--gateway", "10.10.60.1/24", "--json"}
+	path, err := environment.Path(filepath.Join(data, "v2"), "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}

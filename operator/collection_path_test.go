@@ -14,13 +14,24 @@ import (
 	"github.com/gatework/fabric/internal/synth"
 	"github.com/gatework/fabric/operator"
 	"github.com/gatework/fabric/vendors/nxos"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store/environment"
 )
+
+func attestHistory(m environment.Member) environment.Member {
+	var commands []cache.CommandReceipt
+	for _, o := range m.Capture.Outputs {
+		commands = append(commands, cache.CommandReceipt{Command: o.Command, Source: cache.SourceStored, ObservedAt: o.RecordedAt, Digest: o.Digest(), Failure: o.Failure})
+	}
+	if len(commands) > 0 {
+		m.Receipt.Dimensions = []cache.DimensionReceipt{cache.SummarizeCommands("commands", commands)}
+	}
+	return m
+}
 
 func TestPinnedPathRetainsOnlySelectedEvidence(t *testing.T) {
 	ctx := t.Context()
@@ -40,7 +51,7 @@ interface Ethernet1/1
 	m := environment.Member{Device: d, Receipt: rc, Capture: capture.Capture{Host: d.Mgmt, DeviceKey: rc.DeviceKey(), Outputs: []capture.Output{o}}}
 	save := func(id string, m environment.Member) {
 		t.Helper()
-		if err := db.Save(ctx, environment.Collection{ID: id, Module: "fabric", Started: at, Finished: at, Devices: []environment.Member{m}}); err != nil {
+		if err := db.Save(ctx, environment.Collection{ID: id, Module: "fabric", Started: at, Finished: at, Devices: []environment.Member{attestHistory(m)}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -127,7 +138,7 @@ func TestHistoricalPathRequiresPinnedTopology(t *testing.T) {
 				}
 				c.Outputs = append(c.Outputs, capture.Output{Command: p.Command, Raw: body, RecordedAt: at})
 			}
-			col.Devices = append(col.Devices, environment.Member{Device: d, Receipt: rc, Capture: c})
+			col.Devices = append(col.Devices, attestHistory(environment.Member{Device: d, Receipt: rc, Capture: c}))
 		}
 		if err := db.Save(ctx, col); err != nil {
 			t.Fatal(err)

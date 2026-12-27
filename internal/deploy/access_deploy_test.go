@@ -48,7 +48,7 @@ func TestAssignmentDeployChecksLivePorts(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	addr := netip.MustParseAddr("192.0.2.8")
-	in, err := fabric.DecodeIntent([]byte("schema: 1\nregions:\n  - name: racks\n    switches:\n      - {name: oob, mgmt: 192.0.2.8, role: oob}\n"))
+	in, err := fabric.DecodeIntent([]byte("schema: 2\nregions:\n  - name: racks\n    switches:\n      - {name: oob, mgmt: 192.0.2.8, role: oob}\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestAssignmentDeployChecksLivePorts(t *testing.T) {
 		"show mac address-table":    "VLAN MAC Address Type age Secure NTFY Ports\n---------+-----------------+--------+---------+------+----+------------------\n",
 	}
 	sw := nxos.Assemble(ctx, device.Identity{Name: "oob", Mgmt: addr, Region: "racks", Role: fabric.RoleOOB}, outs)
-	f := &inventory.Fleet{Intent: in, Switches: []*device.Switch{sw}}
+	f := &inventory.Fleet{Intent: in, Owners: map[string]string{addr.String(): "cli"}, Switches: []*device.Switch{sw}}
 	sheet := provision.AssignmentSheet{Links: []provision.AccessLink{{ID: "bmc", Server: "srv", Kind: "port", Mode: "access", VLANs: "100", Members: []provision.AccessMember{{Switch: "oob", Port: "auto"}}}}}
 	at := time.Now()
 	out, err := review.PrepareAssignment(ctx, f, "", sheet, governance.Record{}, at)

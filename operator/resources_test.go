@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/gatework/fabric/operator"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 func TestResourceIntentAuthorityAndNativeOutput(t *testing.T) {

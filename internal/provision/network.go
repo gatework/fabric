@@ -5,16 +5,11 @@ import (
 	"net/netip"
 	"slices"
 
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/set"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/internal/numbering"
 )
-
-// Default pools when a region declares none.
-func defaultVLANs() set.Set[uint16] { return set.New(set.Range[uint16]{Min: 2, Max: 3967}) }
-
-func defaultL3VNIs() set.Set[uint32] { return set.New(set.Range[uint32]{Min: 50000, Max: 59999}) }
 
 // AddNetwork adds a distributed anycast gateway: a VLAN mapped to an L2VNI
 // on every VTEP of the region (or the listed ones), routed in a tenant.
@@ -51,8 +46,12 @@ func (q AddNetwork) Apply(in *fabric.Intent, obs *Observation) (Result, error) {
 		return res, err
 	}
 	n := &fabric.Network{Name: q.Name, VLAN: vlan, VNI: q.VNI, Tenant: q.Tenant, ACLIn: q.ACLIn, Switches: slices.Clone(q.Switches)}
+	n.Placement = fabric.PlaceAll
+	if len(n.Switches) > 0 {
+		n.Placement = fabric.PlaceSelected
+	}
 	if q.Gateway.IsValid() {
-		if err := gatewayFree(r, obs, q.Gateway); err != nil {
+		if err := gatewayFree(r, obs, q.Tenant, q.Gateway); err != nil {
 			return res, err
 		}
 		n.Gateway = fabric.PrefixOf(q.Gateway)
@@ -114,11 +113,7 @@ func allocateVLAN(r *fabric.Region, obs *Observation, want fabric.VLAN, res *Res
 		}
 		return want, nil
 	}
-	pool := defaultVLANs()
-	if r.Underlay != nil && r.Underlay.Pools.VLANs != nil {
-		pool = *r.Underlay.Pools.VLANs
-	}
-	v, err := numbering.Lowest(pool, used)
+	v, err := numbering.Lowest(vlanPool(r), used)
 	if err != nil {
 		return 0, err
 	}
@@ -128,15 +123,28 @@ func allocateVLAN(r *fabric.Region, obs *Observation, want fabric.VLAN, res *Res
 
 // gatewayFree rejects a gateway that overlaps a declared gateway, a fabric
 // link or any address configured on the region's switches.
-func gatewayFree(r *fabric.Region, obs *Observation, gw netip.Prefix) error {
+func gatewayFree(r *fabric.Region, obs *Observation, tenant string, gw netip.Prefix) error {
 	for _, n := range r.Networks {
-		if n.Gateway.IsValid() && n.Gateway.Overlaps(gw) {
+		if !r.IsolatedVRFs(n.Tenant, tenant) && n.Gateway.IsValid() && n.Gateway.Overlaps(gw) {
 			return fmt.Errorf("%w: gateway %s overlaps network %s (%s)", ErrConflict, gw, n.VLAN, n.Gateway)
 		}
 	}
-	for _, p := range obs.addresses(r) {
-		if p.Bits() < 32 && p.Masked().Overlaps(gw.Masked()) {
-			return fmt.Errorf("%w: gateway %s overlaps configured address %s", ErrConflict, gw, p)
+	for _, sw := range r.Switches {
+		cfg, ok := obs.config(sw.Name)
+		if !ok {
+			continue
+		}
+		for _, i := range cfg.Interfaces {
+			if r.IsolatedVRFs(i.VRF, tenant) {
+				continue
+			}
+			for _, addresses := range [][]netip.Prefix{i.Addresses, i.Secondary} {
+				for _, p := range addresses {
+					if p.Overlaps(gw) {
+						return fmt.Errorf("%w: gateway %s overlaps configured address %s on %s", ErrConflict, gw, p, sw.Name)
+					}
+				}
+			}
 		}
 	}
 	return nil

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -201,8 +201,8 @@ func TestAssignVPCBundle(t *testing.T) {
 	a.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.12", VirtualPeerLink: "10.0.0.12"}
 	b.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.11", VirtualPeerLink: "10.0.0.11"}
 	for _, sw := range []*device.Switch{a, b} {
-		sw.Config.VLANs[101] = device.VLAN{}
-		sw.Config.VLANs[300] = device.VLAN{}
+		sw.Config.VLANs[101] = device.VLAN{VNI: 10101}
+		sw.Config.VLANs[300] = device.VLAN{VNI: 10300}
 	}
 	obs := provision.NewObservation([]*device.Switch{a, b})
 	out, res := apply(t, in, provision.AssignmentSheet{Links: []provision.AccessLink{{Members: []provision.AccessMember{{Switch: leafA, Port: "Eth1/2"}, {Switch: leafB, Port: "Eth1/2"}}, Profile: "server-trunk", Description: "APP-07"}}}, obs)

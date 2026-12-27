@@ -9,14 +9,17 @@ import (
 
 	"github.com/spf13/cobra"
 
-	nbootstrap "github.com/gatework/netops/bootstrap"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/cli/cachecmd"
-	"github.com/gatework/netops/cli/settings"
-	"github.com/gatework/netops/store/snapshot"
-	"github.com/gatework/netops/term"
+	nbootstrap "github.com/gatework/netops/v2/bootstrap"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/cli/cachecmd"
+	"github.com/gatework/netops/v2/cli/settings"
+	"github.com/gatework/netops/v2/store/snapshot"
+	"github.com/gatework/netops/v2/term"
 
+	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/internal/bootstrap"
+	"github.com/gatework/fabric/internal/numbering"
+	"github.com/gatework/fabric/internal/review"
 )
 
 // Exit codes.
@@ -30,19 +33,29 @@ const (
 
 // exitError carries a specific exit code with an optional message.
 type exitError struct {
-	code int
-	msg  string
+	code  int
+	msg   string
+	cause error
 }
 
 func (e *exitError) Error() string { return e.msg }
 
+func (e *exitError) Unwrap() error { return e.cause }
+
 func exit(code int, format string, args ...any) error {
-	return &exitError{code: code, msg: fmt.Sprintf(format, args...)}
+	var causes []error
+	for _, arg := range args {
+		if cause, ok := arg.(error); ok {
+			causes = append(causes, cause)
+		}
+	}
+	return &exitError{code: code, msg: fmt.Sprintf(format, args...), cause: errors.Join(causes...)}
 }
 
 // env abstracts process state for tests.
 type env struct {
 	delivery        *ncli.Delivery
+	linked          bool
 	operatorNetwork string
 	environmentName string
 	collectionID    string
@@ -106,7 +119,10 @@ func run(ctx context.Context, args []string, e env) (exitCode int) {
 			return err
 		}
 		path = cfg.Path
-		applyDefaults(root, cfg)
+		cmd.SetContext(bootstrap.WithCredentialSettings(ctx, cfg.Path, disabled))
+		if err := applyDefaults(cmd, cfg); err != nil {
+			return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
+		}
 		if err := cmd.ValidateRequiredFlags(); err != nil {
 			return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
 		}
@@ -120,12 +136,35 @@ func run(ctx context.Context, args []string, e env) (exitCode int) {
 	root.SetOut(e.stdout)
 	root.SetErr(e.stderr)
 	cmd, err := ncli.Execute(ctx, root)
-	ncli.ConfigureFailure(output, cmd, args, err)
+	ncli.ConfigureFailure(output, cmd, args, issueFor(err))
 	if writeErr := delivery.Err(); writeErr != nil {
 		fmt.Fprintln(e.stderr, output.Diagnostic(ncli.ExitCode(writeErr), writeErr.Error()))
 		return ncli.ExitCode(writeErr)
 	}
 	return reportExit(ctx, e.stderr, output, err)
+}
+
+func issueFor(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := term.IssueOf(err); ok {
+		return err
+	}
+	var code string
+	switch {
+	case errors.Is(err, fabric.ErrIntent):
+		code = "invalid_intent"
+	case errors.Is(err, review.ErrIntentChanged):
+		code = "intent_changed"
+	case errors.Is(err, numbering.ErrExhausted):
+		code = "resource_exhausted"
+	case errors.Is(err, review.ErrTampered):
+		code = "plan_drifted"
+	default:
+		return err
+	}
+	return term.WithIssue(err, term.Issue{Code: code})
 }
 
 func reportExit(ctx context.Context, stderr io.Writer, output *term.CommandOutput, err error) int {
@@ -166,17 +205,17 @@ func newRoot(e env) *cobra.Command {
 	root.PersistentFlags().String("settings", "", "工具运行设置 YAML 文件")
 	root.PersistentFlags().Bool("no-settings", false, "跳过自动发现的设置与凭据文件")
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
-	root.AddCommand(settings.Command(nbootstrap.Env{App: "fabric", Environ: e.environ, Home: e.home}, settings.WithSnapshotIDs(settings.Schema[bootstrap.Config], "snapshot", "backup_snapshot")))
+	root.AddCommand(settings.Command(nbootstrap.Env{App: "fabric", Environ: e.environ, Home: e.home}, settings.WithSnapshotIDs(func(body []byte) error { _, err := bootstrap.DecodeSettings(body); return err }, "snapshot", "backup_snapshot")))
 	root.AddCommand(
 		newParse(e), newCollect(e), newCache(e, cachecmd.Command), newCache(e, cachecmd.Snapshots), newCheck(e), newBackup(e), newBaseline(e),
-		newAdopt(e), newChange(e),
+		newAdopt(e), newIntent(), newChange(e),
 		newNetwork(e), newTenant(e), newSwitch(e), newPort(e), newAssign(e), newTemplate(e),
 		newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e),
 	)
 	ncli.ApplySections(root,
 		ncli.Section{ID: "topology", Title: "拓扑与终端定位：", Commands: []string{"topology", "locate", "path"}},
 		ncli.Section{ID: "assurance", Title: "健康与变更影响：", Commands: []string{"status", "check", "diff", "impact", "capacity", "backup"}},
-		ncli.Section{ID: "intent", Title: "意图与资源管理：", Commands: []string{"adopt", "baseline", "network", "tenant", "switch", "port", "assign", "template"}},
+		ncli.Section{ID: "intent", Title: "意图与资源管理：", Commands: []string{"adopt", "intent", "baseline", "network", "tenant", "switch", "port", "assign", "template"}},
 		ncli.Section{ID: "changes", Title: "变更与执行复盘：", Commands: []string{"change"}},
 		ncli.Section{ID: "evidence", Title: "采集与快照：", Commands: []string{"collect", "cache", "snapshot", "parse"}},
 		ncli.Section{ID: "settings", Title: "工具设置：", Commands: []string{"settings"}},

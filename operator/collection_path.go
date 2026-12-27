@@ -9,10 +9,10 @@ import (
 	"github.com/gatework/fabric/internal/reach"
 	"github.com/gatework/fabric/internal/topology"
 	"github.com/gatework/fabric/vendors/nxos"
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/environment"
 )
 
 // PathMember identifies an original device and its last captured command time.
