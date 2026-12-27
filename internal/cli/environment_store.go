@@ -3,22 +3,27 @@ package cli
 import (
 	"context"
 	"encoding/json"
-
 	"iter"
+	"log/slog"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/gatework/fabric/adapter/snapshot"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/internal/app"
 	inventory "github.com/gatework/fabric/internal/fleet"
+	"github.com/gatework/fabric/internal/parallel"
 	"github.com/gatework/fabric/observation"
 	"github.com/gatework/fabric/vendors/nxos"
 	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
+	ncli "github.com/gatework/netops/v2/cli"
 
 	"github.com/gatework/netops/v2/store/environment"
 	wire "github.com/gatework/netparse/observation"
@@ -84,40 +89,56 @@ func projectMACs(m *environment.Member, loc environment.Location, scopes map[int
 	}
 }
 
-func fabricMembers(ctx context.Context, id, root string, rows []inventory.CollectResult) iter.Seq2[environment.Member, error] {
+// Prepare small, ordered groups outside the SQLite writer lock. Hold at
+// most four live command captures even when collection fan-out is higher.
+func fabricMembers(ctx context.Context, id, root string, rows []inventory.CollectResult, workers int) iter.Seq2[environment.Member, error] {
+	width := max(1, min(workers, 4))
 	return func(yield func(environment.Member, error) bool) {
-		for _, r := range rows {
-			var raw capture.Capture
-			if r.Commands > 0 {
-				var err error
-				raw, err = snapshot.ReadCapture(ctx, filepath.Join(root, r.Mgmt), nil)
-				if err != nil {
-					yield(environment.Member{}, err)
+		var preparation time.Duration
+		defer func() {
+			ncli.OperationLogger(ctx).DebugContext(ctx, "collection preparation",
+				slog.String("module", "fabric"), slog.Int("workers", width), slog.Int("targets", len(rows)),
+				slog.Int64("parse_us", preparation.Microseconds()), slog.Bool("cancelled", ctx.Err() != nil))
+		}()
+		for group := range slices.Chunk(rows, width) {
+			if err := ctx.Err(); err != nil {
+				yield(environment.Member{}, err)
+				return
+			}
+			at := time.Now()
+			items, errs := parallel.Map(ctx, width, group, func(ctx context.Context, r inventory.CollectResult) (environment.Member, error) {
+				var raw capture.Capture
+				if r.Commands > 0 {
+					var err error
+					raw, err = snapshot.ReadCapture(ctx, filepath.Join(root, r.Mgmt), nil)
+					if err != nil {
+						return environment.Member{}, err
+					}
+				}
+				m, proofs, err := environment.AttestCommands(r.Receipt, raw)
+				if err == nil {
+					err = projectMember(ctx, id, &m, proofs)
+				}
+				return m, err
+			})
+			preparation += time.Since(at)
+			for i, m := range items {
+				items[i] = environment.Member{}
+				if !yield(m, errs[i]) || errs[i] != nil {
 					return
 				}
-			}
-			m, err := environment.AttestedMember(r.Receipt, raw)
-			if err == nil {
-				err = projectMember(ctx, id, &m)
-			}
-			if !yield(m, err) || err != nil {
-				return
 			}
 		}
 	}
 }
 
-func projectMember(ctx context.Context, id string, m *environment.Member) error {
-	p, state, err := observation.ProjectTables(ctx, m.Capture)
+func projectMember(ctx context.Context, id string, m *environment.Member, proofs []cache.CommandReceipt) error {
+	p, sw, err := observation.ProjectSwitch(ctx, m.Capture)
 	if err != nil {
 		return err
 	}
 	// The conditional NX-OS procedure attests every issued command under
 	// a single dimension. Bind each fact to the exact command it decoded.
-	proofs, err := environment.MatchCommands(m.Receipt, m.Capture)
-	if err != nil {
-		return err
-	}
 	for _, e := range p.Snapshot.Evidence {
 		if n := p.Steps[e.Dimension]; n > 0 {
 			dim := cache.SummarizeCommands(e.Dimension, []cache.CommandReceipt{proofs[n-1]})
@@ -133,7 +154,7 @@ func projectMember(ctx context.Context, id string, m *environment.Member) error 
 			remaining[d] = i
 		}
 	}
-	var sw device.Switch
+
 	for _, probe := range nxos.Probes() {
 		d := probe.Dimension
 		i, ok := remaining[d]
@@ -144,7 +165,7 @@ func projectMember(ctx context.Context, id string, m *environment.Member) error 
 		dim := cache.SummarizeCommands(d, []cache.CommandReceipt{proofs[i]})
 		if nxos.UsableOutput(o) {
 			text := nxos.Text(ctx, o)
-			nxos.Observe(ctx, &sw, d, text)
+			nxos.Observe(ctx, sw, d, text)
 			dim.Status = sw.Coverage.Status(d)
 			if strings.TrimSpace(text) == "" && dim.Status.Complete() {
 				dim.Status = evidence.StatusPartial
@@ -157,7 +178,8 @@ func projectMember(ctx context.Context, id string, m *environment.Member) error 
 			return err
 		}
 	}
-	projectLocations(id, m, p, state)
+	projectLocations(id, m, p, sw.State)
+	app.IndexMember(m, sw, proofs)
 	m.Projection, err = json.Marshal(p)
 	return err
 }

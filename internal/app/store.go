@@ -69,6 +69,11 @@ func StoredFleetReader(ctx context.Context, layout nboot.Env, profile nboot.Envi
 		m := StoredMember{row.Member}
 		ob, err := inventory.ReadObservation(ctx, d, dims, m, nil, cache.Policy{Mode: cache.ModeOffline, DefaultTTL: profile.RuntimeTTL, TTL: map[evidence.Dimension]time.Duration{device.DimConfig: profile.ConfigTTL}})
 		ob.BatchID = row.CollectionID
+		ob.ObservationIDs = make(map[string]string, len(row.ObservationIDs))
+		for i, output := range row.Capture.Outputs {
+			// Capture.Output uses the final response for a repeated command.
+			ob.ObservationIDs[output.Command] = row.ObservationIDs[i]
+		}
 		restoreReceipt(&ob.Freshness, m.Receipt)
 		return ob, err
 	}, nil
@@ -80,6 +85,7 @@ func restoreReceipt(f *cache.Freshness, published cache.Receipt) {
 	// and merge outcomes, which a successful read alone cannot establish.
 	if r := f.Receipt; r != nil {
 		r.BatchStored, r.Stored = published.BatchStored, published.Stored
+		r.LastAttempt = published.LastAttempt
 		r.Snapshot = slices.Clone(published.Snapshot)
 		r.CloseFailure, r.StorageFailure = published.CloseFailure, published.StorageFailure
 		if published.Source == cache.SourceFallback || published.Source == cache.SourceUnavailable {

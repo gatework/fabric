@@ -124,7 +124,7 @@ func run(ctx context.Context, args []string, e env) (exitCode int) {
 		layout := nbootstrap.Env{App: bootstrap.App, Home: e.home, Environ: e.environ}
 		path = cfg.Path
 		cmd.SetContext(bootstrap.WithCredentialSettings(ctx, cfg.Path, layout.SkipCredentialDiscovery(disabled)))
-		if err := applyDefaults(cmd, cfg); err != nil {
+		if err := applyDefaults(ctx, cmd, cfg); err != nil {
 			return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
 		}
 		if err := checkStorageFlags(cmd, layout); err != nil {
@@ -218,16 +218,16 @@ func newRoot(e env) *cobra.Command {
 	}, "snapshot", "backup_snapshot")))
 	root.AddCommand(
 		newParse(e), newCollect(e), newCache(e, cachecmd.Command), newCache(e, cachecmd.Snapshots), newCheck(e), newBackup(e), newBaseline(e),
-		newAdopt(e), newIntent(), newChange(e),
+		newAdopt(e), newIntent(e), newChange(e),
 		newNetwork(e), newTenant(e), newSwitch(e), newPort(e), newAssign(e), newTemplate(e),
-		newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e),
+		newRisk(e), newEvidence(e), newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e),
 	)
 	ncli.ApplySections(root,
 		ncli.Section{ID: "topology", Title: "拓扑与终端定位：", Commands: []string{"topology", "locate", "path"}},
-		ncli.Section{ID: "assurance", Title: "健康与变更影响：", Commands: []string{"status", "check", "diff", "impact", "capacity", "backup"}},
+		ncli.Section{ID: "assurance", Title: "健康与变更影响：", Commands: []string{"status", "check", "diff", "impact", "capacity", "backup", "risk"}},
 		ncli.Section{ID: "intent", Title: "意图与资源管理：", Commands: []string{"adopt", "intent", "baseline", "network", "tenant", "switch", "port", "assign", "template"}},
 		ncli.Section{ID: "changes", Title: "变更与执行复盘：", Commands: []string{"change"}},
-		ncli.Section{ID: "evidence", Title: "采集与快照：", Commands: []string{"collect", "cache", "snapshot", "parse"}},
+		ncli.Section{ID: "evidence", Title: "采集与快照：", Commands: []string{"collect", "cache", "snapshot", "parse", "evidence"}},
 		ncli.Section{ID: "settings", Title: "工具设置：", Commands: []string{"settings"}},
 	)
 	if e.operatorNetwork != "" {

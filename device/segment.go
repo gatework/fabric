@@ -94,17 +94,43 @@ func (s Segment) Gaps() []string {
 	return gaps
 }
 
+// HasSegments reports whether any configuration references a VNI. It avoids
+// assembling and sorting the complete model for a presence check.
+func (c *Config) HasSegments() bool {
+	if len(c.EVPN) > 0 || c.NVE != nil && len(c.NVE.Members) > 0 {
+		return true
+	}
+	for _, vlan := range c.VLANs {
+		if vlan.VNI != 0 {
+			return true
+		}
+	}
+	for _, vrf := range c.VRFs {
+		if vrf.VNI != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // Segments returns every VNI referenced anywhere in the configuration,
 // ordered by VNI.
 func (c *Config) Segments() []Segment {
-	byVNI := map[fabric.VNI]*Segment{}
+	size := len(c.EVPN)
+	if c.NVE != nil {
+		size = max(size, len(c.NVE.Members))
+	}
+	out := make([]Segment, 0, size)
+	byVNI := make(map[fabric.VNI]int, size)
+	// Store indexes, never pointers into a slice which can grow.
 	get := func(v fabric.VNI) *Segment {
-		s, ok := byVNI[v]
+		i, ok := byVNI[v]
 		if !ok {
-			s = &Segment{VNI: v}
-			byVNI[v] = s
+			i = len(out)
+			byVNI[v] = i
+			out = append(out, Segment{VNI: v})
 		}
-		return s
+		return &out[i]
 	}
 	for vlan, def := range c.VLANs {
 		if def.VNI != 0 {
@@ -132,10 +158,8 @@ func (c *Config) Segments() []Segment {
 		s := get(vni)
 		s.EVPN = &e
 	}
-	out := make([]Segment, 0, len(byVNI))
-	for _, s := range byVNI {
-		c.completeSegment(s)
-		out = append(out, *s)
+	for i := range out {
+		c.completeSegment(&out[i])
 	}
 	slices.SortFunc(out, func(a, b Segment) int { return cmp.Compare(a.VNI, b.VNI) })
 	return out
@@ -171,6 +195,23 @@ func (c *Config) L3VNIs() map[fabric.VNI]string {
 			} else {
 				out[v.VNI] = name
 			}
+		}
+	}
+	return out
+}
+
+// RoutedVLANs identifies L3 transit VLANs from their routing owner and SVI.
+// A competing EVPN instance or an explicitly bridged NVE member must remain
+// visible as a conflict, not be hidden as a routing transit.
+func (c *Config) RoutedVLANs() map[fabric.VLAN]string {
+	out := make(map[fabric.VLAN]string)
+	for _, s := range c.Segments() {
+		vlan, unique := s.VLAN()
+		if !unique || s.Layer != LayerL3 || s.VRF == "" || s.SVI == nil || !s.SVI.IPForward || s.SVI.VRF != s.VRF {
+			continue
+		}
+		if s.EVPN == nil && (s.Member == nil || s.Member.AssociateVRF) {
+			out[vlan] = s.VRF
 		}
 	}
 	return out

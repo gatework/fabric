@@ -5,16 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/netip"
 	"slices"
+	"time"
 
-	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/internal/app"
 	"github.com/gatework/fabric/internal/assure"
 	"github.com/gatework/fabric/internal/bootstrap"
 	"github.com/gatework/fabric/internal/capacity"
 	"github.com/gatework/fabric/internal/check"
-	"github.com/gatework/fabric/internal/endpoint"
 	"github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/internal/maintenance"
 	"github.com/gatework/fabric/internal/reach"
@@ -24,6 +22,8 @@ import (
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/cli/cachecmd"
 	nd "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/store/snapshot"
 )
 
@@ -41,12 +41,17 @@ type inspectionInput struct {
 	Snapshot, Previous, Region, Switch, Severity string
 	Source, Destination, Target, VRF, VLAN, VNI  string
 	Select, Exclude                              []string
+	Top                                          int    `json:"top"`
 	Bits                                         int    `json:"subnet-bits"`
 	FailOn                                       string `json:"fail-on"`
 	SrcRegion                                    string `json:"src-region"`
 	DstRegion                                    string `json:"dst-region"`
 	SrcVRF                                       string `json:"src-vrf"`
 	DstVRF                                       string `json:"dst-vrf"`
+	SrcVLAN                                      string `json:"src-vlan"`
+	DstVLAN                                      string `json:"dst-vlan"`
+	SrcVNI                                       string `json:"src-vni"`
+	DstVNI                                       string `json:"dst-vni"`
 	VLANs                                        int    `json:"max-vlans"`
 	MACs                                         int    `json:"max-macs"`
 	NVEPeers                                     int    `json:"max-nve-peers"`
@@ -57,7 +62,7 @@ func resultSchema(id string) string { return fmt.Sprintf("%s.v%d", id, resultVer
 
 func (c *invocation) inspect(id string) (map[string]any, error) {
 	limits := capacity.DefaultLimits()
-	in := inspectionInput{Bits: 24, VLANs: limits.VLANs, MACs: limits.MACs, NVEPeers: limits.NVEPeers, PortChannels: limits.PortChannels}
+	in := inspectionInput{Top: 5, Bits: 24, VLANs: limits.VLANs, MACs: limits.MACs, NVEPeers: limits.NVEPeers, PortChannels: limits.PortChannels}
 	raw, err := json.Marshal(c.input)
 	if err != nil || json.Unmarshal(raw, &in) != nil || in.Bits < 0 || in.Bits > 32 {
 		return invalid(id), c.ctx.Err()
@@ -86,7 +91,8 @@ func (c *invocation) inspect(id string) (map[string]any, error) {
 		}
 		q.Dimensions = app.MaintenanceDimensions()
 	}
-	f, err := c.loadInspection(cmp.Or(in.Snapshot, settings.Snapshot), q)
+	snapshotID := cmp.Or(in.Snapshot, settings.Snapshot)
+	f, err := c.loadInspection(snapshotID, q)
 	if c.ctx.Err() != nil {
 		return nil, c.ctx.Err()
 	}
@@ -101,14 +107,66 @@ func (c *invocation) inspect(id string) (map[string]any, error) {
 	if status == "invalid" {
 		return invalid(id), c.ctx.Err()
 	}
-	if partial && status != "failed" {
-		status, code = "partial", "evidence_incomplete"
+	doc := inspectionDocument(id, result, status, code, partial)
+	doc["evidence"] = inspectionReferences(f, snapshotID)
+	return doc, nil
+}
+
+// Missing observations qualify a decision without replacing a specific
+// finding, an invalid input, or a failed evaluation.
+func inspectionDocument(id string, result any, status, code string, partial bool) map[string]any {
+	if partial && status == "ok" {
+		status = "partial"
 	}
 	doc := queryDocument(id, result, status, code)
-	if len(f.Freshness) > 0 {
-		doc["evidence"] = f.Freshness
+	if partial && code != "evidence_incomplete" {
+		issues, _ := doc["issues"].([]any)
+		doc["issues"] = append(issues, map[string]string{"code": "evidence_incomplete"})
 	}
-	return doc, nil
+	return doc
+}
+
+// Only stable references and the state of the selected measurements belong
+// on the wire. Never expose the private inventory, labels or probe commands.
+type inspectionReference struct {
+	DeviceKey    string                `json:"device_key"`
+	CollectionID string                `json:"collection_id,omitempty"`
+	SnapshotID   string                `json:"snapshot_id,omitempty"`
+	Failure      failure.Code          `json:"failure,omitempty"`
+	Identity     cache.IdentityStatus  `json:"identity,omitempty"`
+	LastAttempt  time.Time             `json:"last_attempt,omitzero"`
+	Stale        []evidence.Dimension  `json:"stale,omitempty"`
+	Dimensions   []inspectionDimension `json:"dimensions,omitempty"`
+}
+
+type inspectionDimension struct {
+	Dimension     evidence.Dimension `json:"dimension"`
+	Status        evidence.Status    `json:"status"`
+	Source        cache.Source       `json:"source"`
+	ObservedAt    time.Time          `json:"observed_at,omitzero"`
+	ObservationID string             `json:"observation_id,omitempty"`
+}
+
+func inspectionReferences(f *fleet.Fleet, snapshotID string) []inspectionReference {
+	refs := make([]inspectionReference, 0, len(f.Freshness))
+	for _, value := range f.Freshness {
+		d := value.Device
+		pub := f.Publications[d.Mgmt]
+		row := inspectionReference{DeviceKey: cache.DeviceKey(d, d.Labels["view"]), CollectionID: pub.BatchID, SnapshotID: snapshotID, Failure: value.Failure, Stale: value.Stale}
+		if r := value.Receipt; r != nil {
+			row.Identity, row.LastAttempt = r.Identity, r.LastAttempt
+			row.Failure = cmp.Or(row.Failure, r.Failure, r.CloseFailure, r.StorageFailure)
+			for _, d := range r.Dimensions {
+				dim := inspectionDimension{Dimension: d.Dimension, Status: d.Status, Source: d.Source, ObservedAt: d.ObservedAt}
+				if len(d.Commands) == 1 && d.Commands[0].Digest.Valid() {
+					dim.ObservationID = pub.ObservationIDs[d.Commands[0].Command]
+				}
+				row.Dimensions = append(row.Dimensions, dim)
+			}
+		}
+		refs = append(refs, row)
+	}
+	return refs
 }
 
 func queryFailure(id, code string) map[string]any { return queryDocument(id, nil, "failed", code) }
@@ -163,7 +221,7 @@ func (c *invocation) evaluate(in inspectionInput, q app.ReadRequest, f *fleet.Fl
 			return r, "partial", "evidence_incomplete"
 		}
 	case "capacity":
-		if min(in.VLANs, in.MACs, in.NVEPeers, in.PortChannels) < 1 {
+		if min(in.Top, in.VLANs, in.MACs, in.NVEPeers, in.PortChannels) < 1 {
 			return nil, "invalid", ""
 		}
 		limits := capacity.Limits{VLANs: in.VLANs, MACs: in.MACs, NVEPeers: in.NVEPeers, PortChannels: in.PortChannels}
@@ -171,7 +229,7 @@ func (c *invocation) evaluate(in inspectionInput, q app.ReadRequest, f *fleet.Fl
 		if len(rows) == 0 {
 			return []capacity.Region{}, "partial", "scope_empty"
 		}
-		return rows, "ok", ""
+		return capacity.Top(rows, in.Top), "ok", ""
 	case "locate":
 		scope, err := app.LocationScope(in.Target, in.Region, in.VRF, in.VLAN, in.VNI)
 		if err != nil {
@@ -196,14 +254,15 @@ func (c *invocation) evaluate(in inspectionInput, q app.ReadRequest, f *fleet.Fl
 }
 
 func evaluatePath(in inspectionInput, f *fleet.Fleet) (any, string, string) {
-	for _, target := range []string{in.Source, in.Destination} {
-		if _, err := netip.ParseAddr(target); err != nil {
-			if _, err := fabric.ParseMAC(target); err != nil {
-				return nil, "invalid", ""
-			}
-		}
+	src, err := app.LocationScope(in.Source, in.SrcRegion, in.SrcVRF, in.SrcVLAN, in.SrcVNI)
+	if err != nil {
+		return nil, "invalid", ""
 	}
-	trace, err := assure.PathFabric(f).TraceIn(in.Source, in.Destination, endpoint.Scope{Region: in.SrcRegion, VRF: in.SrcVRF}, endpoint.Scope{Region: in.DstRegion, VRF: in.DstVRF})
+	dst, err := app.LocationScope(in.Destination, in.DstRegion, in.DstVRF, in.DstVLAN, in.DstVNI)
+	if err != nil {
+		return nil, "invalid", ""
+	}
+	trace, err := assure.PathFabric(f).TraceIn(in.Source, in.Destination, src, dst)
 	if err != nil {
 		code, status := "endpoint_incomplete", "partial"
 		if errors.Is(err, reach.ErrNotFound) {

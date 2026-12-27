@@ -20,9 +20,12 @@ import (
 // Observation carries only the evidence chosen for the requested dimensions.
 type Observation struct {
 	// BatchID names an immutable environment publication, not a device session.
-	BatchID   string
-	Capture   capture.Capture
-	Freshness cache.Freshness
+	BatchID string
+	// ObservationIDs maps each selected command to its original database
+	// reference, before filtering. It never leaves the process as a map.
+	ObservationIDs map[string]string
+	Capture        capture.Capture
+	Freshness      cache.Freshness
 }
 
 // FailedReceipt reports gaps in the collection itself, even if a later

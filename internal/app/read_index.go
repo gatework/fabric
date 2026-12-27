@@ -1,0 +1,663 @@
+package app
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/gatework/netops/v2/cache"
+	nd "github.com/gatework/netops/v2/device"
+	op "github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/store/environment"
+)
+
+var errNotIndexed = errors.New("fabric: projection unavailable")
+
+func (r *reader) read(ctx context.Context) error {
+	if r.action == "risk.compare" {
+		return r.compare(ctx)
+	}
+	err := environment.Read(ctx, r.path, func(db *sql.DB) error {
+		if err := r.selectMembers(ctx, db); err != nil {
+			return err
+		}
+		if r.action == "evidence.explain" {
+			return r.explain(ctx, db)
+		}
+		if err := r.coverage(ctx, db); err != nil {
+			return err
+		}
+		if r.action == "change.preview" {
+			return nil
+		}
+		if err := r.records(ctx, db); err != nil {
+			return err
+		}
+		if err := r.support(ctx, db, r.q.Collection, r.keys); err != nil {
+			return err
+		}
+		switch r.action {
+		case "endpoint.attachments", "evpn.route", "relation.list":
+			return r.domainSupport(ctx, db)
+		case "diagnose", "risk.evaluate":
+			if err := r.ruleCoverage(ctx, db); err != nil {
+				return err
+			}
+			if r.action == "diagnose" {
+				r.diagnose()
+			}
+		case "object.resolve":
+			if (r.q.IP != "" || r.q.Name != "" || r.q.MAC != "") && (len(r.page.Objects) > 1 || r.page.NextCursor != "") {
+				r.gap(Gap{Code: "ambiguous_object", Reason: "narrow_scope"})
+			}
+		}
+		return nil
+	})
+	if err == nil && r.action == "change.preview" {
+		return r.preview(ctx)
+	}
+	return err
+}
+
+func (r *reader) selectMembers(ctx context.Context, db *sql.DB) error {
+	var ok bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='fabric_batches')`).Scan(&ok); err != nil {
+		return err
+	}
+	if !ok {
+		return errNotIndexed
+	}
+	err := db.QueryRowContext(ctx, `SELECT evaluation_id,member_count,gap_count,digest FROM fabric_batches JOIN collections USING(collection_id) JOIN collection_hash USING(collection_id) WHERE module='fabric' AND collection_id=? AND version=?`, r.q.Collection, projectionVersion).Scan(&r.page.Evaluation, &r.memberCount, &r.gapCount, &r.digest)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errNotIndexed
+	}
+	if err != nil {
+		return err
+	}
+	if r.q.Evaluation != "" {
+		if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM private_evaluation_headers WHERE collection_id=? AND evaluation_id=?)", r.q.Collection, r.q.Evaluation).Scan(&ok); err != nil {
+			return err
+		}
+		if !ok {
+			return environment.ErrReplayUnavailable
+		}
+		r.page.Evaluation = r.q.Evaluation
+	}
+	switch r.action {
+	case "risk.compare", "risk.list", "risk.evaluate", "diagnose":
+		if err := verifyEvaluation(ctx, db, r.q.Collection, r.page.Evaluation); err != nil {
+			return err
+		}
+		if r.policy == "" {
+			if err := db.QueryRowContext(ctx, "SELECT policy FROM private_evaluation_headers WHERE evaluation_id=? AND collection_id=?", r.page.Evaluation, r.q.Collection).Scan(&r.policy); err != nil {
+				return err
+			}
+		}
+		r.page.Policy = r.policy
+	}
+	if err := r.authorize(ctx, db); err != nil {
+		return err
+	}
+	return r.selectObjects(ctx, db)
+}
+
+func (r *reader) selectObjects(ctx context.Context, db *sql.DB) error {
+	if r.action == "change.preview" {
+		var keys []string
+		for _, id := range []string{r.q.Source, r.q.Target} {
+			key, err := r.deviceKey(id)
+			if err != nil || r.devices[key] != id {
+				return environment.ErrReplayUnavailable
+			}
+			keys = append(keys, key)
+		}
+		r.keys = keys
+		r.unrestricted = false
+	}
+	if r.q.Subject != "" {
+		k, err := r.deviceKey(r.q.Subject)
+		if err != nil {
+			return err
+		}
+		r.keys = []string{k}
+		r.unrestricted = false
+		if r.q.Subject == r.devices[k] {
+			return nil
+		}
+		rows, err := db.QueryContext(ctx, "SELECT subject FROM fabric_objects WHERE collection_id=? AND device_key=?", r.q.Collection, k)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			if r.objectID(k, id) == r.q.Subject {
+				r.subject = id
+				return nil
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		return environment.ErrReplayUnavailable
+	}
+	return nil
+}
+
+func (r *reader) authorize(ctx context.Context, db *sql.DB) error {
+	allow := op.DeviceAuthorization(ctx)
+	r.devices = map[string]string{}
+
+	r.keys = nil
+	// The unrestricted, pseudonymous local view does not need any inventory
+	// fields. Never use this path when a device authorization hook is bound.
+	if !r.caller.Managed && allow == nil && r.q.Region == "" && !r.caller.Fields["ip"] {
+		r.unrestricted = true
+		return r.localKeys(ctx, db)
+	}
+	members, err := r.inventory(ctx, db)
+	if err != nil {
+		return err
+	}
+	r.keys = make([]string, 0, len(members))
+	for _, m := range members {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		d := m.device
+		if r.q.Region != "" && r.q.Region != d.Site || allow != nil && !allow("fabric", d.Clone()) {
+			continue
+		}
+		r.keys = append(r.keys, m.key)
+	}
+	if len(r.keys) == 0 || len(members) != r.memberCount {
+		return environment.ErrReplayUnavailable
+	}
+	r.unrestricted = len(r.keys) == len(members)
+	return nil
+}
+
+type indexedMember struct {
+	key    string
+	device nd.Device
+}
+
+func loadInventory(ctx context.Context, db *sql.DB, collection string) ([]indexedMember, error) {
+	rows, err := db.QueryContext(ctx, `SELECT device_key,device_json FROM private_members WHERE collection_id=? ORDER BY device_key`, collection)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []indexedMember
+	for rows.Next() {
+		var m indexedMember
+		var raw []byte
+		if err := rows.Scan(&m.key, &raw); err != nil {
+			return nil, err
+		}
+		if json.Unmarshal(raw, &m.device) != nil || cache.DeviceKey(m.device, m.device.Labels["view"]) != m.key {
+			return nil, environment.ErrReplayUnavailable
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (r *reader) localKeys(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, "SELECT device_key FROM private_members WHERE collection_id=? ORDER BY device_key", r.q.Collection)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return err
+		}
+		r.keys = append(r.keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(r.keys) == 0 || len(r.keys) != r.memberCount {
+		return environment.ErrReplayUnavailable
+	}
+	return nil
+}
+
+func (r *reader) deviceID(key string) string {
+	if v := r.devices[key]; v != "" {
+		return v
+	}
+	token := r.token("device", key)
+	r.devices[key] = token
+	return token
+}
+
+func (r *reader) deviceKey(ref string) (string, error) {
+	prefix, _, _ := strings.Cut(ref, ".")
+	for _, key := range r.keys {
+		if r.deviceID(key) == prefix {
+			return key, nil
+		}
+	}
+	return "", environment.ErrReplayUnavailable
+}
+
+func (r *reader) selection() any {
+	if r.unrestricted {
+		return nil
+	}
+	b, _ := json.Marshal(r.keys)
+	return string(b)
+}
+
+func (r *reader) coverage(ctx context.Context, db *sql.DB) error {
+	dimensions := map[string][]string{
+		"nve.peer": {"nve_peers"}, "vpc.inspect": {"configuration", "vpc", "port_channels"},
+		"segment.inspect": {"configuration", "nve_vnis"}, "endpoint.attachments": {"configuration", "macs", "nve_vnis", "vpc"},
+		"evpn.route": {"l2routes", "mac_ips", "configuration", "nve_vnis"}, "change.preview": {"configuration"},
+	}
+	if r.q.Rule != "" {
+		dimensions[r.action] = ruleDimensions(r.q.Rule)
+	} else if r.q.Scenario != "" {
+		dimensions[r.action] = scenarioDimensions(r.q.Scenario)
+	}
+	query := `SELECT device_key,dimension,quality,reason FROM fabric_evidence_refs WHERE collection_id=? AND quality IN ('partial','missing')`
+	args := []any{r.q.Collection}
+	if !r.unrestricted {
+		query += " AND device_key IN (SELECT value FROM json_each(?))"
+		args = append(args, r.selection())
+	}
+	if dims := dimensions[r.action]; dims != nil {
+		b, _ := json.Marshal(dims)
+		query += " AND dimension IN (SELECT value FROM json_each(?))"
+		args = append(args, string(b))
+	}
+	count := r.gapCount
+	if !r.unrestricted || dimensions[r.action] != nil {
+		if err := db.QueryRowContext(ctx, "SELECT count(*) FROM ("+query+")", args...).Scan(&count); err != nil {
+			return err
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	rows, err := db.QueryContext(ctx, query+" ORDER BY device_key,dimension LIMIT 8", args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, dim, quality, reason string
+		if err := rows.Scan(&key, &dim, &quality, &reason); err != nil {
+			return err
+		}
+		r.gap(Gap{Code: reason, Subject: r.deviceID(key), Dimension: dim, Reason: quality})
+	}
+	r.page.GapCount = count
+	return rows.Err()
+}
+
+func (r *reader) gap(g Gap) {
+	p := &r.page
+	p.Coverage = "partial"
+	p.GapCount++
+	if len(p.Gaps) < 8 {
+		p.Gaps = append(p.Gaps, g)
+		if g.Dimension != "" && !(r.action == "object.resolve" && r.q.Subject == g.Subject) {
+			for i := range p.Actions {
+				a := &p.Actions[i]
+				if a.Operation == "fabric.collect.preview" && a.Arguments["subject_id"] == g.Subject {
+					dims, _ := a.Arguments["dimension"].([]string)
+					if !slices.Contains(dims, g.Dimension) {
+						a.Arguments["dimension"] = append(dims, g.Dimension)
+					}
+					return
+				}
+			}
+			args := map[string]any{"collection_id": r.q.Collection, "subject_id": g.Subject, "dimension": []string{g.Dimension}}
+			if !r.caller.Managed {
+				args["environment"] = r.q.Environment
+			}
+			p.Actions = append(p.Actions, NextAction{Operation: "fabric.collect.preview", Arguments: args, Reason: g.Code, Permissions: []string{"read"}})
+		}
+	}
+}
+
+func (r *reader) explain(ctx context.Context, db *sql.DB) error {
+	key, err := r.deviceKey(r.q.Evidence)
+	if err != nil {
+		return err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT observation_id,dimension,observed_at,quality,identity FROM fabric_evidence_refs WHERE collection_id=? AND device_key=? AND observation_id IS NOT NULL AND quality!='not_applicable'`, r.q.Collection, key)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ref EvidenceRef
+		var raw string
+		if err := rows.Scan(&raw, &ref.Dimension, &ref.ObservedAt, &ref.Quality, &ref.Identity); err != nil {
+			return err
+		}
+		if r.evidenceID(key, raw) == r.q.Evidence {
+			r.attach(key, raw, ref)
+			if ref.Quality != "complete" {
+				r.gap(Gap{Code: "observation_incomplete", Dimension: ref.Dimension, Subject: r.deviceID(key)})
+			}
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return environment.ErrReplayUnavailable
+}
+
+func (r *reader) attach(key, raw string, ref EvidenceRef) []string {
+	if raw == "" {
+		return []string{}
+	}
+	if ref.Collection == "" {
+		ref.Collection = r.q.Collection
+	}
+	ref.Device = r.deviceID(key)
+	ref.ID = r.evidenceID(key, raw)
+	for _, e := range r.page.Evidence {
+		if e.ID == ref.ID {
+			return []string{ref.ID}
+		}
+	}
+	ref.Freshness = "unknown"
+	if t, err := time.Parse(time.RFC3339Nano, ref.ObservedAt); err == nil && !t.After(r.now) {
+		ref.Freshness = "fresh"
+		if r.now.Sub(t) > 15*time.Minute {
+			ref.Freshness = "stale"
+		}
+	}
+	r.page.Evidence = append(r.page.Evidence, ref)
+	return []string{ref.ID}
+}
+
+type objectRow struct {
+	key, subject, kind, detail, perm string
+	scope                            Scope
+}
+
+func (o *objectRow) scan() []any {
+	return []any{&o.key, &o.subject, &o.kind, &o.scope.Region, &o.scope.VRF, &o.scope.VLAN, &o.scope.VNI, &o.detail, &o.perm}
+}
+
+func (r *reader) publish(o objectRow) ObjectRef {
+	out := ObjectRef{ID: r.objectID(o.key, o.subject), Kind: o.kind, Scope: o.scope}
+	out.Scope.Device = r.deviceID(o.key)
+	if o.kind == "switch" {
+		out.ID = out.Scope.Device
+	}
+	if o.perm == "" || op.IsIdentityField(o.perm) && r.caller.Fields[o.perm] {
+		out.Name = o.detail
+	}
+	return out
+}
+
+const objectColumns = "o.device_key,o.subject,o.kind,o.region,o.vrf,o.vlan,o.vni,o.detail,o.permission"
+
+func (r *reader) factFields() (string, string) {
+	fields := []string{""}
+	for _, f := range op.IdentityFields() {
+		if r.caller.Fields[f] {
+			fields = append(fields, f)
+		}
+	}
+	b, _ := json.Marshal(fields)
+	clause := " AND f.permission IN (SELECT value FROM json_each(?))"
+	switch r.action {
+	case "segment.inspect":
+		clause += " AND o.kind IN ('vlan','svi','l2_vni','l3_vni')"
+	case "nve.peer":
+		clause += " AND o.kind='nve_peer'"
+	case "vpc.inspect":
+		clause += " AND f.dimension IN ('vpc','port_channels')"
+	}
+	return clause, string(b)
+}
+
+// Only fixed SQL fragments determine identifiers. Bind every request value.
+func (r *reader) statement(seq int64) (string, []any, error) {
+	q := r.q
+	base := "fabric_objects o"
+	cols := "o.seq," + objectColumns
+	alias := "o"
+	var filters string
+	args := []any{q.Collection, r.selection(), seq}
+	filter := func(field string, v any) { filters += " AND " + field + "=?"; args = append(args, v) }
+	switch r.action {
+	case "object.resolve":
+		filters, args = r.objectLookup(args)
+		if q.Kind != "" {
+			filter("o.kind", q.Kind)
+		}
+	case "fact.list", "segment.inspect", "nve.peer", "vpc.inspect":
+		base = "fabric_facts f JOIN fabric_objects o USING(collection_id,subject)"
+		alias = "f"
+		cols = "f.seq," + objectColumns + ",f.attribute,f.value"
+		if len(q.Fields) > 0 {
+			b, _ := json.Marshal(q.Fields)
+			filters += " AND f.attribute IN (SELECT value FROM json_each(?))"
+			args = append(args, string(b))
+		}
+		if q.Attribute != "" {
+			filter("f.attribute", q.Attribute)
+		}
+		clause, fields := r.factFields()
+		filters += clause
+		args = append(args, fields)
+	case "relation.list", "endpoint.attachments", "evpn.route":
+		base = "fabric_relations f JOIN fabric_objects o USING(collection_id,subject) JOIN fabric_objects t ON t.collection_id=f.collection_id AND t.subject=f.target AND t.device_key=o.device_key"
+		alias = "f"
+		cols = "f.seq," + objectColumns + ",f.predicate," + strings.ReplaceAll(objectColumns, "o.", "t.")
+		if q.Predicate != "" {
+			filter("f.predicate", q.Predicate)
+		}
+		if r.action == "evpn.route" {
+			filters += " AND o.kind='evpn_route'"
+		}
+		if r.action == "endpoint.attachments" {
+			filters += " AND o.kind='endpoint' AND f.dimension='macs'"
+		}
+	case "risk.evaluate", "risk.list", "diagnose":
+		base = "fabric_evaluations f JOIN fabric_objects o USING(collection_id,subject)"
+		alias = "f"
+		cols = "f.seq," + objectColumns + ",f.rule,f.status,f.severity"
+		filters, args = r.riskFilters(args)
+	default:
+		return "", nil, op.ErrArguments
+	}
+	scope, args := r.scopeFilter(args)
+	filters += scope
+	query := "SELECT " + cols + ",coalesce(e.observation_id,''),e.dimension,e.observed_at,e.quality,e.identity FROM " + base +
+		" JOIN fabric_evidence_refs e ON e.collection_id=o.collection_id AND e.device_key=o.device_key AND e.dimension=" + alias + ".dimension WHERE " + alias + ".collection_id=? AND (? IS NULL OR o.device_key IN (SELECT value FROM json_each(?2))) AND " + alias + ".seq>?" + filters + " ORDER BY " + alias + ".seq LIMIT ?"
+	return query, append(args, r.limit+1), nil
+}
+
+func (r *reader) objectLookup(args []any) (string, []any) {
+	if value, permission := lookupValue(r.q); value != "" {
+		v, _ := json.Marshal(value)
+		return ` AND ((o.detail=? AND o.permission=?) OR EXISTS(SELECT 1 FROM fabric_facts l WHERE l.collection_id=o.collection_id AND l.subject=o.subject AND l.attribute=? AND l.permission=? AND l.value=?))`, append(args, value, permission, permission, permission, string(v))
+	}
+	return "", args
+}
+
+func (r *reader) riskFilters(args []any) (string, []any) {
+	q := r.q
+	var filters string
+	filter := func(field string, v any) { filters += " AND " + field + "=?"; args = append(args, v) }
+	filter("f.evaluation_id", r.page.Evaluation)
+	if r.action != "risk.evaluate" {
+		filters += " AND f.status IN ('fail','unknown')"
+	}
+	if q.Scenario != "" {
+		b, _ := json.Marshal(scenarioDimensions(q.Scenario))
+		filters += " AND f.dimension IN (SELECT value FROM json_each(?))"
+		args = append(args, string(b))
+	}
+	if q.Rule != "" {
+		filter("f.rule", q.Rule)
+	}
+	if q.Severity != "" {
+		filter("f.severity", q.Severity)
+	}
+	return filters, args
+}
+
+func (r *reader) scopeFilter(args []any) (string, []any) {
+	q := r.q
+	var filters string
+	filter := func(field string, v any) { filters += " AND " + field + "=?"; args = append(args, v) }
+	if r.subject != "" {
+		if r.action == "relation.list" {
+			filters += " AND (o.subject=? OR t.subject=?)"
+			args = append(args, r.subject, r.subject)
+		} else {
+			filter("o.subject", r.subject)
+		}
+	}
+	var fields []string
+	var values []any
+	if q.VRF != "" {
+		fields = append(fields, "vrf=?")
+		values = append(values, q.VRF)
+	}
+	if q.VLAN != 0 {
+		fields = append(fields, "vlan=?")
+		values = append(values, q.VLAN)
+	}
+	if q.VNI != 0 {
+		fields = append(fields, "vni=?")
+		values = append(values, q.VNI)
+	}
+	if len(fields) > 0 {
+		filters += " AND ((o." + strings.Join(fields, " AND o.") + ")"
+		args = append(args, values...)
+		if r.action == "relation.list" {
+			filters += " OR (t." + strings.Join(fields, " AND t.") + ")"
+			args = append(args, values...)
+		}
+		filters += ")"
+	}
+	return filters, args
+}
+
+func (r *reader) records(ctx context.Context, db *sql.DB) error {
+	seq, err := r.position()
+	if err != nil {
+		return err
+	}
+	sqlText, args, err := r.statement(seq)
+	if err != nil {
+		return err
+	}
+	rows, err := db.QueryContext(ctx, sqlText, args...)
+	if err != nil {
+		return fmt.Errorf("fabric: read projection: %w", err)
+	}
+	defer rows.Close()
+	used := 0
+	for n := 0; rows.Next(); n++ {
+		if n >= r.limit || used >= 48<<10 {
+			r.page.NextCursor = r.cursor(seq)
+			break
+		}
+		var from, to objectRow
+		var a, b, c, raw string
+		var ref EvidenceRef
+		fields := append([]any{&seq}, from.scan()...)
+		switch r.action {
+		case "object.resolve":
+		case "relation.list", "endpoint.attachments", "evpn.route":
+			fields = append(append(fields, &a), to.scan()...)
+		case "risk.list", "risk.evaluate", "diagnose":
+			fields = append(fields, &a, &b, &c)
+		default:
+			fields = append(fields, &a, &b)
+		}
+		fields = append(fields, &raw, &ref.Dimension, &ref.ObservedAt, &ref.Quality, &ref.Identity)
+		if err := rows.Scan(fields...); err != nil {
+			return err
+		}
+		subject := r.publish(from)
+		ids := r.attach(from.key, raw, ref)
+		used += len(subject.Name) + len(subject.Scope.Region) + len(subject.Scope.VRF) + len(b) + len(to.detail) + 720
+		id := r.token("row", fmt.Sprint(r.q.Collection, "/", r.action, "/", seq))
+		switch r.action {
+		case "object.resolve":
+			r.page.Objects = append(r.page.Objects, subject)
+		case "relation.list", "endpoint.attachments", "evpn.route":
+			r.page.Relations = append(r.page.Relations, Relation{ID: id, Source: "observed", From: subject, Predicate: a, To: r.publish(to), EvidenceIDs: ids})
+		case "risk.list", "risk.evaluate", "diagnose":
+			r.page.Findings = append(r.page.Findings, Finding{Rule: a, Subject: subject, Verdict: b, Severity: c, EvidenceIDs: ids})
+		default:
+			var val any
+			if err := json.Unmarshal([]byte(b), &val); err != nil {
+				return environment.ErrReplayUnavailable
+			}
+			r.page.Facts = append(r.page.Facts, Fact{ID: id, Subject: subject, Attribute: a, Value: val, Source: "observed", EvidenceIDs: ids})
+		}
+	}
+	return rows.Err()
+}
+
+// support attaches secondary dimensions after the page cursor has closed.
+// The read-only VFS uses just one connection, so nested queries during a
+// rows.Next loop would deadlock. Reuse the already authorized member set.
+func (r *reader) support(ctx context.Context, db *sql.DB, collection string, keys []string) error {
+	primary := make(map[string]bool, len(r.page.Evidence))
+	for _, ref := range r.page.Evidence {
+		if ref.Collection == collection {
+			primary[ref.ID] = true
+		}
+	}
+	type dep struct{ device, dimension string }
+	needed := map[dep][]int{}
+	for i, f := range r.page.Findings {
+		if d := extraEvidence(f.Rule); d != "" && (r.action != "risk.compare" || slices.ContainsFunc(f.EvidenceIDs, func(id string) bool { return primary[id] })) {
+			key := dep{f.Subject.Scope.Device, string(d)}
+			needed[key] = append(needed[key], i)
+		}
+	}
+	if len(needed) == 0 {
+		return nil
+	}
+	for _, key := range keys {
+		sub := dep{r.devices[key], "configuration"}
+		indexes := needed[sub]
+		if len(indexes) == 0 {
+			continue
+		}
+		ref := EvidenceRef{Collection: collection, Dimension: sub.dimension}
+		var raw string
+		err := db.QueryRowContext(ctx, `SELECT coalesce(observation_id,''),observed_at,quality,identity FROM fabric_evidence_refs WHERE collection_id=? AND device_key=? AND dimension=?`, collection, key, sub.dimension).Scan(&raw, &ref.ObservedAt, &ref.Quality, &ref.Identity)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		ids := r.attach(key, raw, ref)
+		for _, i := range indexes {
+			f := &r.page.Findings[i]
+			f.EvidenceIDs = append(f.EvidenceIDs, ids...)
+		}
+		delete(needed, sub)
+	}
+	return nil
+}

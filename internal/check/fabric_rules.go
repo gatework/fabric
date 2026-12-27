@@ -206,7 +206,7 @@ func vtepReachability(f *Fabric, sub assess.Subject) []assess.Finding {
 	ordered := slices.Sorted(maps.Keys(all))
 	for _, sw := range f.VTEPs() {
 		own, ok := addrs[sw.Name]
-		if !ok || len(sw.Config.Segments()) == 0 {
+		if !ok || !sw.Config.HasSegments() {
 			continue
 		}
 		seen := map[string]bool{}

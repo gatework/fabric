@@ -98,3 +98,16 @@ func TestIdleNeedsBothNeighborAndBundleEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestTopPreservesFullCoverageAndRanksByPeak(t *testing.T) {
+	t.Parallel()
+	regions := []capacity.Region{{SwitchesTotal: 4, SwitchesAtLimit: 2, SwitchesIncomplete: 1, Switches: []capacity.Switch{
+		{Name: "low", Ports: capacity.Usage{Used: 9, Total: 10}},
+		{Name: "z", VLANs: capacity.Usage{Used: 123, Total: 100}},
+		{Name: "a", MACs: capacity.Usage{Used: 123, Total: 100}},
+	}}}
+	top := capacity.Top(regions, 1)[0]
+	if len(top.Switches) != 1 || top.Switches[0].Name != "a" || top.SwitchesTotal != 4 || top.SwitchesOmitted != 3 || top.SwitchesAtLimit != 2 || top.SwitchesIncomplete != 1 || regions[0].Switches[0].Name != "low" {
+		t.Fatal(top)
+	}
+}

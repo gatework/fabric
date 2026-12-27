@@ -150,3 +150,34 @@ func TestReviewedServiceTransition(t *testing.T) {
 		t.Fatalf("unrelated adjacency loss missed: %+v", issues)
 	}
 }
+
+func TestActiveVLANLossStopsRollout(t *testing.T) {
+	t.Parallel()
+	health := func(active string) rollout.Health {
+		return rollout.HealthOf(device.State{VPC: &device.VPCStatus{
+			Members:   []device.VPCMember{{ID: 10, Port: "Po10", Up: true, VLANs: active}},
+			PeerLinks: []device.VPCLink{{Port: "Po99", Up: true, VLANs: active}},
+		}})
+	}
+	before := health("100-102,200")
+	for _, tc := range []struct {
+		name, vlans string
+		losses      int
+	}{
+		{"added", "200,100-103", 0},
+		{"removed", "100,102,200", 2},
+		{"missing", "", 2},
+		{"invalid", "100,7000", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := rollout.Gate(before, health(tc.vlans)); len(got) != tc.losses {
+				t.Fatal(got)
+			}
+		})
+	}
+	d := rollout.Transition{Removed: rollout.Services{VNIs: []rollout.Service{{VNI: 10101, Layer: "L2", Domain: "101"}}}}
+	if got := d.Check(before, health("100,102,200")); len(got) != 0 {
+		t.Fatal(got)
+	}
+}

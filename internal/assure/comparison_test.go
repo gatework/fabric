@@ -58,3 +58,41 @@ func TestCompareRequiresPositiveNewerEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestVNIRecoveryRequiresSameService(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	sample := func(layer, domain string, up bool) []assess.Observation {
+		d := nd.Device{ID: "leaf", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "cisco_nxos"}
+		sw := &device.Switch{Name: "leaf", Mgmt: d.Mgmt, Role: fabric.RoleLeaf}
+		sw.State.NVEVNIs = []device.NVEVNI{{Layer: layer, VNI: 10100, Domain: domain, Up: up}}
+		a := assess.Assessment{Rules: []assess.RuleOutcome{{Rule: check.RuleNVEVNIDown, State: assess.RuleRan}}}
+		at := now
+		if up {
+			at = now.Add(time.Second)
+		} else {
+			a.Findings = []assess.Finding{{Rule: check.RuleNVEVNIDown, Subject: assess.NewSubject("vni", "10100"), Severity: assess.SeverityCritical}}
+		}
+		dim := cache.DimensionReceipt{Dimension: device.DimNVEVNIs, Identity: cache.IdentityMatched, Status: evidence.StatusComplete, Source: cache.SourceCollected, ObservedAt: at}
+		m := cache.Freshness{Device: d, Receipt: &cache.Receipt{Device: d, Dimensions: []cache.DimensionReceipt{dim}}}
+		return switchObservations(sw, m, a, "policy")
+	}
+	for _, tc := range []struct{ fromLayer, fromDomain, toLayer, toDomain, want string }{
+		{"L2", "100", "L2", "100", "resolved"},
+		{"L2", "100", "L3", "100", "incomparable"},
+		{"L2", "100", "L2", "101", "incomparable"},
+		{"L3", "red", "L3", "blue", "incomparable"},
+		{"L3", "red", "L3", "red", "resolved"},
+		{"L3", "", "L3", "", "incomparable"},
+	} {
+		changes := assess.Compare(sample(tc.fromLayer, tc.fromDomain, false), sample(tc.toLayer, tc.toDomain, true))
+		if len(changes) == 0 {
+			t.Fatal("missing transition")
+		}
+		for _, change := range changes {
+			if change.State != tc.want {
+				t.Fatalf("%+v: %+v", tc, changes)
+			}
+		}
+	}
+}

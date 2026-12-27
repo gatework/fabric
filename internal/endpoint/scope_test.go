@@ -44,3 +44,44 @@ func TestRepeatedHostnamesKeepRegionalCoverage(t *testing.T) {
 		}
 	}
 }
+
+func TestDualHomeRequiresTwoActiveLegsOfOneVPC(t *testing.T) {
+	t.Parallel()
+	const mac = "0200.0000.0001"
+	leaf := func(name string) *device.Switch {
+		sw := &device.Switch{Name: name, Config: device.NewConfig()}
+		for _, d := range []evidence.Dimension{device.DimConfig, device.DimMACs, device.DimVPC, device.DimPortChannels} {
+			sw.Coverage = sw.Coverage.With(d, evidence.StatusComplete)
+		}
+		sw.Config.VLANs[100] = device.VLAN{VNI: 10100}
+		sw.Config.VPC = &device.VPCDomain{ID: 7, VirtualPeerLink: "192.0.2.1"}
+		sw.Config.Interfaces["port-channel10"] = device.Interface{Kind: device.KindPortChannel, VPC: 10, Mode: fabric.PortTrunk, Layer2: true}
+		sw.State.MACs = []device.MACEntry{{VLAN: 100, MAC: mac, Port: "Eth1/1"}}
+		sw.State.PortChannels = []device.PortChannel{{Name: "Po10", Up: true, Members: []device.PortChannelMember{{Port: "Eth1/1", Bundled: true}}}}
+		sw.State.VPC = &device.VPCStatus{DomainID: 7, PeerOK: true, KeepaliveOK: true, VirtualPeerLink: true, ConsistencyOK: true, PerVLANConsistent: true, Type2Consistent: true, Members: []device.VPCMember{{ID: 10, Port: "Po10", Up: true, Consistent: true, VLANs: "100-101"}}}
+		return sw
+	}
+	for _, tc := range []struct {
+		name, want string
+		change     func(*device.Switch)
+	}{
+		{"both active", "dual_homed", func(s *device.Switch) { s.State.MACs[0].Port = "Po10" }},
+		{"orphan", "conflict", func(s *device.Switch) { s.State.MACs[0].Port = "Eth1/5" }},
+		{"wrong member", "conflict", func(s *device.Switch) { s.State.VPC.Members[0].ID = 12 }},
+		{"inactive vlan", "conflict", func(s *device.Switch) { s.State.VPC.Members[0].VLANs = "101" }},
+		{"missing vlan list", "incomplete", func(s *device.Switch) { s.State.VPC.Members[0].VLANs = "" }},
+		{"wrong domain", "conflict", func(s *device.Switch) { s.Config.VPC.ID = 9; s.State.VPC.DomainID = 9 }},
+		{"partial vpc", "incomplete", func(s *device.Switch) { s.Coverage = s.Coverage.With(device.DimVPC, evidence.StatusPartial) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a, b := leaf("a"), leaf("b")
+			tc.change(b)
+			r := endpoint.Region{Name: "campus", Switches: []*device.Switch{a, b}, Peers: map[string]string{"a": "b", "b": "a"}, ExpectedDomains: map[string]int{"a": 7, "b": 7}}
+			got := endpoint.Build([]endpoint.Region{r}).Lookup(mac)
+			if got.Status != tc.want {
+				t.Fatalf("expected %s, got %+v", tc.want, got)
+			}
+		})
+	}
+}

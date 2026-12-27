@@ -41,7 +41,7 @@ func pair(keepalive bool) (*fabric.Region, topology.Audit, []*device.Switch) {
 	}
 	l1 := &device.Switch{Name: "L1", Role: fabric.RoleLeaf}
 	l1.Config = &device.Config{Interfaces: map[string]device.Interface{
-		"port-channel10": {Name: "port-channel10", Kind: device.KindPortChannel, VPC: 10, Description: "DB-01"},
+		"port-channel10": {Name: "port-channel10", Kind: device.KindPortChannel, VPC: 10, Description: "DB-01", Layer2: true, Mode: fabric.PortTrunk},
 		"Ethernet1/5":    {Name: "Ethernet1/5", Kind: device.KindEthernet, Description: "LAB"},
 	}}
 	l1.State.PortChannels = []device.PortChannel{{Group: 10, Name: "Po10", Up: true, Members: []device.PortChannelMember{{Port: "Eth1/1", Bundled: true}}}}
@@ -56,11 +56,14 @@ func pair(keepalive bool) (*fabric.Region, topology.Audit, []*device.Switch) {
 	full(l1, device.DimConfig, device.DimMACs, device.DimPortChannels)
 	l2 := &device.Switch{Name: "L2", Role: fabric.RoleLeaf}
 	l2.State.VPC = &device.VPCStatus{DomainID: 1, PeerOK: true, KeepaliveOK: keepalive, KeepaliveStatus: "peer is not reachable", ConsistencyOK: true,
-		PerVLANConsistent: true, Type2Consistent: true, Members: []device.VPCMember{{ID: 10, Port: "Po10", Consistent: true, Up: true}}}
-	l1.Config.VPC = &device.VPCDomain{ID: 1}
-	l2.Config = l1.Config
+		PerVLANConsistent: true, Type2Consistent: true, VirtualPeerLink: true, Members: []device.VPCMember{{ID: 10, Port: "Po10", Consistent: true, Up: true, VLANs: "100-101"}}}
+	l1.Config.VPC = &device.VPCDomain{ID: 1, VirtualPeerLink: "192.0.2.2"}
+	l1.Config.VLANs = map[fabric.VLAN]device.VLAN{100: {VNI: 10100}}
+	l2.Config = l1.Config.Clone()
+	l2.Config.VPC.VirtualPeerLink = "192.0.2.1"
 	l2.State.PortChannels = slices.Clone(l1.State.PortChannels)
 	v := *l2.State.VPC
+	v.Members = slices.Clone(v.Members)
 	v.KeepaliveOK = true
 	l1.State.VPC = &v
 	full(l1, device.DimVPC)
@@ -70,7 +73,7 @@ func pair(keepalive bool) (*fabric.Region, topology.Audit, []*device.Switch) {
 
 func TestSpineThatIsTheLastPathIsBlocked(t *testing.T) {
 	t.Parallel()
-	r, a, sws := pair(true)
+	r, a, sws := pairWithVNI(true)
 	rep, err := maintenance.Assess(r, a, sws, "SPN1")
 	if err != nil {
 		t.Fatal(err)
@@ -84,9 +87,18 @@ func TestSpineThatIsTheLastPathIsBlocked(t *testing.T) {
 	}
 }
 
+func pairWithVNI(keepalive bool) (*fabric.Region, topology.Audit, []*device.Switch) {
+	r, a, sws := pair(keepalive)
+	for _, sw := range sws {
+		sw.Coverage = sw.Coverage.With(device.DimNVEVNIs, evidence.StatusComplete)
+		sw.State.NVEVNIs = []device.NVEVNI{{VNI: 10100, Layer: "L2", Domain: "100", State: "Up", Up: true}}
+	}
+	return r, a, sws
+}
+
 func TestLeafSplitsSingleAndDualHomedEndpoints(t *testing.T) {
 	t.Parallel()
-	r, a, sws := pair(true)
+	r, a, sws := pairWithVNI(true)
 	rep, err := maintenance.Assess(r, a, sws, "L1")
 	if err != nil {
 		t.Fatal(err)
@@ -105,7 +117,7 @@ func TestLeafSplitsSingleAndDualHomedEndpoints(t *testing.T) {
 
 func TestLeafWhosePeerCannotCarryIsBlocked(t *testing.T) {
 	t.Parallel()
-	r, a, sws := pair(false)
+	r, a, sws := pairWithVNI(false)
 	rep, _ := maintenance.Assess(r, a, sws, "L1")
 	if rep.Verdict != maintenance.VerdictBlocked || len(rep.PeerIssues) == 0 {
 		t.Fatalf("L1 with a broken peer = %+v", rep)
@@ -114,7 +126,7 @@ func TestLeafWhosePeerCannotCarryIsBlocked(t *testing.T) {
 
 func TestMissingEvidenceIsNotReady(t *testing.T) {
 	t.Parallel()
-	r, a, sws := pair(true)
+	r, a, sws := pairWithVNI(true)
 	sws[0].Coverage = evidence.Coverage{}
 	rep, _ := maintenance.Assess(r, a, sws, "L1")
 	if rep.Verdict != maintenance.VerdictUnknown || len(rep.Missing) == 0 {
@@ -126,7 +138,7 @@ func TestMissingEvidenceIsNotReady(t *testing.T) {
 }
 
 func ExampleAssess() {
-	r, a, sws := pair(true)
+	r, a, sws := pairWithVNI(true)
 	rep, _ := maintenance.Assess(r, a, sws, "SPN1")
 	fmt.Println(rep.Verdict, rep.Isolated)
 	// Output: 不可维护 [L1]
@@ -203,7 +215,7 @@ func TestBorderExitBackups(t *testing.T) {
 
 func TestSpineWithUnknownPathsCannotBeCleared(t *testing.T) {
 	t.Parallel()
-	r, a, sws := pair(true)
+	r, a, sws := pairWithVNI(true)
 	a.Uplinks = []topology.Uplinks{{Switch: "L1", Declared: 2, Redundancy: topology.RedundancyUnknown}}
 	rep, err := maintenance.Assess(r, a, sws, "SPN1")
 	if err != nil || rep.Verdict != maintenance.VerdictUnknown || len(rep.Missing) == 0 {
@@ -238,11 +250,103 @@ func TestFailClosedOnUnprovedPeer(t *testing.T) {
 		func(sw *device.Switch) { sw.State.VPC.Members[0].Consistent = false },
 		func(sw *device.Switch) { sw.State.PortChannels[0].Members[0].Bundled = false },
 	} {
-		r, a, sws := pair(true)
+		r, a, sws := pairWithVNI(true)
 		damage(sws[1])
 		rep, err := maintenance.Assess(r, a, sws, "L1")
 		if err != nil || rep.Verdict != maintenance.VerdictBlocked || len(rep.DualHomed) != 0 {
 			t.Fatalf("unproved takeover %+v %v", rep, err)
+		}
+	}
+}
+
+func TestTakeoverRequiresActiveVLANsOnBothLegs(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		leg   int
+		vlans string
+		want  maintenance.Verdict
+	}{
+		{"peer missing active list", 1, "", maintenance.VerdictUnknown},
+		{"local malformed list", 0, "100-xyz", maintenance.VerdictUnknown},
+		{"peer VLAN missing", 1, "200", maintenance.VerdictBlocked},
+		{"local VLAN missing", 0, "1-99,101-110", maintenance.VerdictBlocked},
+		{"peer carries VLAN", 1, "1-101,200", maintenance.VerdictRisky},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, a, sws := pairWithVNI(true)
+			sws[tc.leg].State.VPC.Members[0].VLANs = tc.vlans
+			rep, err := maintenance.Assess(r, a, sws, "L1")
+			if err != nil || rep.Verdict != tc.want || (len(rep.DualHomed) != 0) != (tc.want == maintenance.VerdictRisky) {
+				t.Fatalf("takeover %+v: %v", rep, err)
+			}
+		})
+	}
+}
+
+func TestTakeoverRequiresMatchingSegment(t *testing.T) {
+	t.Parallel()
+	r, a, sws := pairWithVNI(true)
+	sws[1].Config.VLANs[100] = device.VLAN{VNI: 10200}
+	rep, err := maintenance.Assess(r, a, sws, "L1")
+	if err != nil || rep.Verdict != maintenance.VerdictBlocked || len(rep.DualHomed) > 0 {
+		t.Fatalf("wrong VNI accepted for takeover: %+v, %v", rep, err)
+	}
+}
+
+func TestStandbyRequiresOperationalBinding(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name   string
+		change func(*device.NVEVNI)
+		want   maintenance.Verdict
+	}{
+		{"up", func(*device.NVEVNI) {}, maintenance.VerdictRisky},
+		{"down", func(v *device.NVEVNI) { v.State = "Down"; v.Up = false }, maintenance.VerdictBlocked},
+		{"unknown", func(v *device.NVEVNI) { v.State = "" }, maintenance.VerdictUnknown},
+		{"domain", func(v *device.NVEVNI) { v.Domain = "101" }, maintenance.VerdictBlocked},
+		{"layer", func(v *device.NVEVNI) { v.Layer = "L3"; v.Domain = "PROD" }, maintenance.VerdictBlocked},
+		{"number", func(v *device.NVEVNI) { v.VNI++ }, maintenance.VerdictBlocked},
+		{"missing", nil, maintenance.VerdictUnknown},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			r, a, sws := pair(true)
+			if tt.change != nil {
+				r, a, sws = pairWithVNI(true)
+				tt.change(&sws[1].State.NVEVNIs[0])
+			}
+			rep, err := maintenance.Assess(r, a, sws, "L1")
+			if err != nil || rep.Verdict != tt.want || len(rep.Takeover) != 1 || (len(rep.DualHomed) > 0) != (tt.want == maintenance.VerdictRisky) {
+				t.Fatalf("standby %+v %v", rep, err)
+			}
+		})
+	}
+}
+
+func TestTakeoverRequiresMatchingRoutingOwner(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		domain, state string
+		want          maintenance.Verdict
+	}{
+		{"PROD", "Up", maintenance.VerdictRisky},
+		{"OTHER", "Up", maintenance.VerdictBlocked},
+		{"PROD", "Down", maintenance.VerdictBlocked},
+		{"", "", maintenance.VerdictBlocked},
+	} {
+		r, a, sws := pairWithVNI(true)
+		for _, sw := range sws {
+			sw.Config.Interfaces["Vlan100"] = device.Interface{VRF: "PROD"}
+			sw.Config.VRFs = map[string]device.VRF{"PROD": {VNI: 50000}}
+		}
+		if tc.domain != "" {
+			sws[1].State.NVEVNIs = append(sws[1].State.NVEVNIs, device.NVEVNI{VNI: 50000, Layer: "L3", Domain: tc.domain, State: tc.state, Up: tc.state == "Up"})
+		}
+		rep, err := maintenance.Assess(r, a, sws, "L1")
+		if err != nil || rep.Verdict != tc.want || len(rep.Takeover) != 2 || rep.Takeover[1].VRF != "PROD" {
+			t.Fatalf("domain=%q state=%q standby %+v %v", tc.domain, tc.state, rep, err)
 		}
 	}
 }

@@ -61,9 +61,9 @@ func PrepareAssignment(ctx context.Context, fleet *inventory.Fleet, snapshot evi
 
 // SaveAssignment publishes the reviewed wiring and intent under the same lock
 // used by the other provisioning commands.
-func SaveAssignment(ctx context.Context, intentPath, plans string, original []byte, out *Provisioned) (string, error) {
+func SaveAssignment(ctx context.Context, intentPath, plans string, original []byte, out *Provisioned) (ProvisionReceipt, error) {
 	if out == nil || out.Bundle == nil {
-		return "", fmt.Errorf("workflow: assignment has no reviewed plan")
+		return ProvisionReceipt{}, fmt.Errorf("workflow: assignment has no reviewed plan")
 	}
 	return SaveProvision(ctx, intentPath, plans, original, out.Intent, out.Bundle)
 }

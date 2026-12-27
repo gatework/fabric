@@ -37,22 +37,22 @@ func resourceTasks() []task {
 	assign.fixed, assign.files = []string{"--save"}, "file"
 	assign.description = "保存服务器接线分配到所选环境的正式意图，生成本地计划"
 
-	template := task{path: "template", effect: "plan", flags: "snapshot reference style", files: "intent", description: "从配置备份生成可填写的服务器接线模板"}
+	template := task{path: "template", effect: "plan+save", flags: "snapshot reference style", files: "intent", description: "从配置备份生成可填写的服务器接线模板"}
 	template.fields = map[string]any{"format": map[string]any{
 		"type": "string", "enum": []string{"yaml", "xlsx"}, "default": "yaml", "description": "接线模板工件的文件格式",
 	}}
 	return append(tasks, preview, saveResource(assign),
 		nativeResource(template, "servers.yaml"),
 		task{path: "template", action: "list", effect: "read", flags: "snapshot", files: "intent", fixed: []string{"--list"}, description: "列出备份中的接入样式、样板接口、差异和样本数"},
-		nativeResource(task{path: "adopt", effect: "plan", flags: "snapshot subnet-bits", description: "从快照反推意图草稿并列出冲突，导出 YAML"}, "intent.yaml"),
-		nativeResource(task{path: "baseline.derive", effect: "plan", flags: "snapshot subnet-bits", files: "intent", description: "按现网多数值推导基线，导出 YAML 草稿"}, "baseline.yaml"),
-		task{path: "switch.day0", direct: day0, finish: publishResource, effect: "plan", flags: "name", required: "name", files: "intent", description: "导出指定交换机的原生 day-0 配置"},
+		nativeResource(task{path: "adopt", effect: "plan+save", flags: "snapshot subnet-bits", description: "从快照反推意图草稿并列出冲突，导出 YAML"}, "intent.yaml"),
+		nativeResource(task{path: "baseline.derive", effect: "plan+save", flags: "snapshot subnet-bits", files: "intent", description: "按现网多数值推导基线，导出 YAML 草稿"}, "baseline.yaml"),
+		task{path: "switch.day0", direct: day0, finish: publishResource, effect: "plan+save", flags: "name", required: "name", files: "intent", description: "导出指定交换机的原生 day-0 配置"},
 	)
 }
 
 func saveResource(t task) task {
-	t.action, t.effect, t.finish = "save", "plan", savedResource
-	t.flags += " revision"
+	t.action, t.effect, t.finish = "save", "plan+save", savedResource
+	t.flags += " revision idempotency-key"
 	t.required = strings.TrimSpace(t.required + " revision")
 	return t
 }
@@ -113,8 +113,9 @@ func savedResource(_ *invocation, doc map[string]any) (map[string]any, error) {
 	// The CLI returns its local plan directory for shell users. Linked callers
 	// use plan_id with change.show, verify, or the operator handoff.
 	delete(result, "plan_path")
-	if result["code"] == "intent_changed" {
-		doc["issues"] = []any{map[string]any{"code": "intent_changed", "message": result["message"]}}
+	switch result["code"] {
+	case "intent_changed", "intent_publish_pending", "plan_index_pending", "plan_recovery_refused":
+		doc["issues"] = []any{map[string]any{"code": result["code"], "message": result["message"]}}
 	}
 	return doc, nil
 }

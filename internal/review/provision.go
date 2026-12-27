@@ -106,85 +106,135 @@ func ProvisionContext(ctx context.Context, req ProvisionRequest) (*Provisioned, 
 // SaveProvision compares the original intent bytes under an exclusive lock,
 // backs them up and replaces the intent. A non-nil bundle stays unavailable
 // to deployment until its intent has been committed and directory-synced.
-func SaveProvision(ctx context.Context, intentPath, plans string, original []byte, in *fabric.Intent, b *Bundle) (path string, err error) {
+func SaveProvision(ctx context.Context, intentPath, plans string, original []byte, in *fabric.Intent, b *Bundle) (r ProvisionReceipt, err error) {
+	return SaveProvisionFor(ctx, SaveKey{}, intentPath, plans, original, in, b)
+}
+
+// SaveProvisionFor serializes the compare, request reservation and publication.
+func SaveProvisionFor(ctx context.Context, k SaveKey, intentPath, plans string, original []byte, in *fabric.Intent, b *Bundle) (r ProvisionReceipt, err error) {
 	if b != nil {
 		if err := b.RefusalError(); err != nil {
-			return "", err
+			return r, err
 		}
 	}
 	intentPath, err = filepath.EvalSymlinks(intentPath)
 	if err != nil {
-		return "", fmt.Errorf("workflow: resolve intent: %w", err)
+		return r, fmt.Errorf("workflow: resolve intent: %w", err)
 	}
 	lock, err := disk.Lock(ctx, intentPath+".lock", 5*time.Second)
 	if err != nil {
-		return "", fmt.Errorf("workflow: lock intent: %w", err)
+		return r, fmt.Errorf("workflow: lock intent: %w", err)
 	}
 	defer func() { err = errors.Join(err, lock.Close()) }()
-	current, _, err := disk.ReadFile(ctx, intentPath, 16<<20)
+	current, revision, err := disk.ReadFile(ctx, intentPath, 16<<20)
 	if err != nil {
-		return "", fmt.Errorf("workflow: read intent: %w", err)
-	}
-	if !bytes.Equal(current, original) {
-		return "", ErrIntentChanged
+		return r, fmt.Errorf("workflow: read intent: %w", err)
 	}
 	body, err := fabric.EncodeIntent(in)
 	if err != nil {
-		return "", err
+		return r, err
 	}
-	committed := false
-	if b != nil && len(b.Items) > 0 {
-		if !evidence.Digest(b.ID).Valid() || b.Intent != evidence.DigestOf(body) {
-			return "", ErrTampered
+	if k == (SaveKey{}) {
+		k, err = generatedSaveKey(b, original, body, plans)
+		if err != nil {
+			return r, err
 		}
-		parent, openErr := store.Open(plans)
-		if openErr != nil {
-			return "", fmt.Errorf("workflow: open plan directory: %w", openErr)
+	}
+	if previous, found, readErr := SavedProvision(ctx, intentPath, plans, k); found || readErr != nil {
+		return previous, readErr
+	}
+	if !bytes.Equal(current, original) {
+		return r, ErrIntentChanged
+	}
+	r.RequestID = string(k.ID)
+	r.Revision, r.IntentDigest = revision, string(evidence.DigestOf(body))
+	defer func() {
+		if !r.Committed && r.Path != "" {
+			// Only stageProvision can reserve a new plan directory here.
+			err = errors.Join(err, os.RemoveAll(r.Path))
 		}
-		root := filepath.Join(parent.Root(), b.ID)
-		if err := os.Mkdir(root, 0o700); err != nil {
-			return "", fmt.Errorf("workflow: reserve plan directory: %w", err)
-		}
-		defer func() {
-			if !committed {
-				// This call exclusively reserved the new plan directory.
-				err = errors.Join(err, os.RemoveAll(root))
-			}
-		}()
-		if err := disk.SyncDir(parent.Root()); err != nil {
-			return "", fmt.Errorf("workflow: sync plan directory: %w", err)
-		}
-		st, openErr := store.OpenExisting(root)
-		if openErr != nil {
-			return "", fmt.Errorf("workflow: open staged plan: %w", openErr)
-		}
-		if err := writeBundleManifest(ctx, st, b, pendingManifest); err != nil {
-			return "", err
-		}
-		path = root
+	}()
+	if err := stageProvision(ctx, &r, plans, b); err != nil {
+		return r, err
 	}
 	if _, err := disk.WriteFile(ctx, intentPath+".bak", current); err != nil {
-		return "", fmt.Errorf("workflow: backup intent: %w", err)
+		return r, fmt.Errorf("workflow: backup intent: %w", err)
 	}
+	r.Phase = "prepared"
+	if err = k.persist(ctx, intentPath, r); err != nil {
+		return r, err
+	}
+	defer func() {
+		if !r.Committed {
+			err = errors.Join(err, os.Remove(k.file(intentPath)))
+			return
+		}
+		if saveErr := k.persist(ctx, intentPath, r); saveErr != nil {
+			err = errors.Join(err, saveErr)
+			r.Phase = "receipt_sync"
+		}
+	}()
 	receipt, err := disk.WriteFile(ctx, intentPath, body)
-	committed = receipt.Committed
+	r.Committed = receipt.Committed
 	if err != nil {
-		return path, fmt.Errorf("workflow: persist intent (committed=%t, staged plan %q): %w", committed, path, err)
+		r.Phase = "intent_sync"
+		return r, fmt.Errorf("workflow: persist intent (committed=%t): %w", r.Committed, err)
 	}
-	if path == "" {
-		return "", nil
+	return publishProvision(ctx, r, r.Path != "")
+}
+
+func generatedSaveKey(b *Bundle, original, body []byte, plans string) (SaveKey, error) {
+	var plan string
+	if b != nil {
+		plan = b.ID
 	}
-	return path, publishProvision(path)
+	return NewSaveKey("", "", "", []string{string(evidence.DigestOf(original)), string(evidence.DigestOf(body)), plan, plans})
+}
+
+func stageProvision(ctx context.Context, r *ProvisionReceipt, plans string, b *Bundle) error {
+	if b == nil || len(b.Items) == 0 {
+		return nil
+	}
+	if !evidence.Digest(b.ID).Valid() || string(b.Intent) != r.IntentDigest {
+		return ErrTampered
+	}
+	parent, openErr := store.Open(plans)
+	if openErr != nil {
+		return fmt.Errorf("workflow: open plan directory: %w", openErr)
+	}
+	root := filepath.Join(parent.Root(), b.ID)
+	if err := os.Mkdir(root, 0o700); err != nil {
+		return fmt.Errorf("workflow: reserve plan directory: %w", err)
+	}
+	r.Path, r.PlanID = root, b.ID
+	if err := disk.SyncDir(parent.Root()); err != nil {
+		return fmt.Errorf("workflow: sync plan directory: %w", err)
+	}
+	st, openErr := store.OpenExisting(root)
+	if openErr != nil {
+		return fmt.Errorf("workflow: open staged plan: %w", openErr)
+	}
+	return writeBundleManifest(ctx, st, b, pendingManifest)
 }
 
 const pendingManifest = ".pending-manifest.json"
 
-func publishProvision(dir string) error {
-	if err := os.Rename(filepath.Join(dir, pendingManifest), filepath.Join(dir, manifestName)); err != nil {
-		return fmt.Errorf("workflow: intent committed, publish the staged manifest %s: %w", filepath.Join(dir, pendingManifest), err)
+func publishProvision(ctx context.Context, r ProvisionReceipt, pending bool) (ProvisionReceipt, error) {
+	if pending {
+		r.Phase = "manifest_publish"
+		if err := ctx.Err(); err != nil {
+			return r, err
+		}
+		if err := os.Rename(filepath.Join(r.Path, pendingManifest), filepath.Join(r.Path, manifestName)); err != nil {
+			return r, fmt.Errorf("workflow: intent committed, publish the staged manifest: %w", err)
+		}
 	}
-	if err := disk.SyncDir(dir); err != nil {
-		return fmt.Errorf("workflow: intent committed and plan visible, plan directory sync failed for %s: %w", dir, err)
+	if r.Path != "" {
+		r.Phase = "manifest_sync"
+		if err := disk.SyncDir(r.Path); err != nil {
+			return r, fmt.Errorf("workflow: intent committed and plan visible, sync plan directory: %w", err)
+		}
 	}
-	return nil
+	r.Phase, r.Saved = "saved", true
+	return r, nil
 }

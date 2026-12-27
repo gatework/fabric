@@ -46,7 +46,7 @@ func TestApplyDefaults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := applyDefaults(c, cfg); err != nil {
+		if err := applyDefaults(t.Context(), c, cfg); err != nil {
 			t.Fatal(err)
 		}
 		if got := c.Flag(tt.flag).Value.String(); got != tt.want {
@@ -60,7 +60,7 @@ func TestBackupRequiresBackupSnapshot(t *testing.T) {
 	var out bytes.Buffer
 	root := newRoot(env{stdout: &out, stderr: &out})
 	backup, _, _ := root.Find([]string{"backup"})
-	if err := applyDefaults(backup, bootstrap.Config{Snapshot: "/snap"}); err != nil {
+	if err := applyDefaults(t.Context(), backup, bootstrap.Config{Snapshot: "/snap"}); err != nil {
 		t.Fatal(err)
 	}
 	root.SetArgs([]string{"backup"})
@@ -265,7 +265,7 @@ func TestInvalidDefaultDoesNotSatisfyRequiredFlag(t *testing.T) {
 	if err := root.MarkFlagRequired("snapshot"); err != nil {
 		t.Fatal(err)
 	}
-	if err := applyDefaults(root, bootstrap.Config{Snapshot: "invalid"}); err == nil || !strings.Contains(err.Error(), "--snapshot") {
+	if err := applyDefaults(t.Context(), root, bootstrap.Config{Snapshot: "invalid"}); err == nil || !strings.Contains(err.Error(), "--snapshot") {
 		t.Fatalf("invalid default: %v", err)
 	}
 	if err := root.ValidateRequiredFlags(); err == nil {

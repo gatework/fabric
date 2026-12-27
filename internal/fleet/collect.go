@@ -38,16 +38,26 @@ type CollectResult struct {
 	Error     string           `json:"error,omitempty"`
 }
 
+// ReusableCapture retains the actual device attempt independently of the
+// time when the output is republished.
+type ReusableCapture struct {
+	capture.Capture
+	LastAttempt time.Time
+}
+
 // Collect writes this attempt's receipts to a new batch directory. Each
 // device is published atomically, including any failed or partial responses.
-func Collect(ctx context.Context, targets []device.Device, root, environment string, workers int, events batch.Events[CollectResult], reusable map[netip.Addr]capture.Capture, fetch Collector) ([]CollectResult, error) {
+func Collect(ctx context.Context, targets []device.Device, root, environment string, workers int, events batch.Events[CollectResult], reusable map[netip.Addr]ReusableCapture, fetch Collector) ([]CollectResult, error) {
 	report, err := batch.Run(ctx, targets, batch.Options[CollectResult]{Workers: workers, Events: events, Task: func(ctx context.Context, d device.Device) (CollectResult, error) {
-		c, ok := reusable[d.Mgmt]
+		reuse, ok := reusable[d.Mgmt]
+		c := reuse.Capture
+		started := reuse.LastAttempt
 		var err error
 		var meta *cache.Receipt
 		source := cache.SourceReused
 		if !ok {
 			var o Observation
+			started = time.Now().UTC()
 			o, err = fetch(ctx, d)
 			c, meta = o.Capture, o.Freshness.Attempt
 			if meta == nil {
@@ -71,7 +81,12 @@ func Collect(ctx context.Context, targets []device.Device, root, environment str
 				return CollectResult{}, errors.Join(failure.Wrap(failure.CodeStorage, "fabric: collection export", writeErr), err)
 			}
 		}
-		return collectionResult(d, c, source, meta, err), err
+		row := collectionResult(d, c, source, meta, err)
+		if meta != nil && !meta.LastAttempt.IsZero() {
+			started = meta.LastAttempt
+		}
+		row.Receipt.LastAttempt = started
+		return row, err
 	}})
 	results := make([]CollectResult, 0, len(report.Results))
 	for _, r := range report.Results {

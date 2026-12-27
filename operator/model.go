@@ -18,25 +18,41 @@ import (
 // modelRow is a public projection, independent of the private switch and its
 // configuration. Optional zero counts and negative states must survive JSON.
 type modelRow struct {
-	Interface   string `json:"interface,omitempty"`
-	VNI         uint32 `json:"vni,omitempty"`
-	Layer       string `json:"layer,omitempty"`
-	VLAN        uint16 `json:"vlan,omitempty"`
-	Up          *bool  `json:"up,omitempty"`
-	Peer        string `json:"peer,omitempty"`
-	ASN         uint32 `json:"asn,omitempty"`
-	Established *bool  `json:"established,omitempty"`
-	Prefixes    *int   `json:"prefixes,omitempty"`
-	Members     *int   `json:"members,omitempty"`
-	Bundled     *int   `json:"bundled,omitempty"`
-	MAC         string `json:"mac,omitempty"`
-	PeerLearned *bool  `json:"peer_learned,omitempty"`
-	RemoteVTEP  string `json:"remote_vtep,omitempty"`
+	Interface       string `json:"interface,omitempty"`
+	VNI             uint32 `json:"vni,omitempty"`
+	Layer           string `json:"layer,omitempty"`
+	VLAN            uint16 `json:"vlan,omitempty"`
+	Up              *bool  `json:"up,omitempty"`
+	Peer            string `json:"peer,omitempty"`
+	ASN             uint32 `json:"asn,omitempty"`
+	Established     *bool  `json:"established,omitempty"`
+	Prefixes        *int   `json:"prefixes,omitempty"`
+	Members         *int   `json:"members,omitempty"`
+	Bundled         *int   `json:"bundled,omitempty"`
+	MAC             string `json:"mac,omitempty"`
+	PeerLearned     *bool  `json:"peer_learned,omitempty"`
+	RemoteVTEP      string `json:"remote_vtep,omitempty"`
+	IP              string `json:"ip,omitempty"`
+	NextHops        *int   `json:"next_hops,omitempty"`
+	Full            *bool  `json:"full,omitempty"`
+	RemotePort      string `json:"remote_port,omitempty"`
+	DomainID        int    `json:"domain_id,omitempty"`
+	PeerOK          *bool  `json:"peer_ok,omitempty"`
+	KeepaliveOK     *bool  `json:"keepalive_ok,omitempty"`
+	VirtualPeerLink *bool  `json:"virtual_peer_link,omitempty"`
+	PeerLink        *bool  `json:"peer_link,omitempty"`
+	MemberID        int    `json:"member_id,omitempty"`
+	Consistent      *bool  `json:"consistent,omitempty"`
+	ActiveVLANs     string `json:"active_vlans,omitempty"`
+	VLANs           *int   `json:"vlans,omitempty"`
+	VRFs            *int   `json:"vrfs,omitempty"`
+	Interfaces      *int   `json:"interfaces,omitempty"`
+	EVPNVNIs        *int   `json:"evpn_vnis,omitempty"`
 }
 
 func modelOperation(s scope) op.Operation {
-	return replay.Model("fabric", "从指定采集批次读取一台交换机的 VNI、NVE 对端、EVPN 会话、端口聚合或 MAC 转发表。", s.environment, s.bound,
-		[]string{"nve_vnis", "nve_peers", "bgp", "port_channels", "mac"}, decodeModel)
+	return replay.Model("fabric", "从指定采集批次读取一台交换机的配置统计、接口、vPC、OSPF、CDP、NVE、EVPN、端口聚合和转发表，不返回原始配置。", s.environment, s.bound,
+		[]string{"nve_vnis", "nve_peers", "bgp", "port_channels", "mac", "interfaces", "vpc", "ospf", "cdp", "mac_ips", "l2routes", "config"}, decodeModel)
 }
 
 func decodeModel(ctx context.Context, req replay.Request) (replay.Page[modelRow], error) {
@@ -52,6 +68,8 @@ func decodeModel(ctx context.Context, req replay.Request) (replay.Page[modelRow]
 	dim := map[string]evidence.Dimension{
 		"nve_vnis": device.DimNVEVNIs, "nve_peers": device.DimNVEPeers,
 		"bgp": device.DimBGP, "port_channels": device.DimPortChannels, "mac": device.DimMACs,
+		"interfaces": device.DimInterfaces, "vpc": device.DimVPC, "ospf": device.DimOSPF, "cdp": device.DimCDP,
+		"mac_ips": device.DimMACIPs, "l2routes": device.DimL2Routes, "config": device.DimConfig,
 	}[req.Table]
 	command, err := (nxos.Profile{}).Command(dim)
 	if err != nil {
@@ -80,7 +98,7 @@ func decodeModel(ctx context.Context, req replay.Request) (replay.Page[modelRow]
 	if !status.Complete() || !decoded.Complete() {
 		page.Gaps = append(page.Gaps, "table_partial")
 	}
-	if err := projectState(ctx, &sw.State, dim, req, &page); err != nil {
+	if err := projectState(ctx, &sw, dim, req, &page); err != nil {
 		return replay.Page[modelRow]{}, err
 	}
 	return page, nil
@@ -128,7 +146,8 @@ func modelCoverage(receipt cache.Receipt, dim evidence.Dimension, command string
 
 // Keep the page bounded even for large forwarding tables. Rejected rows
 // contribute neither to the offset nor to the count of usable rows.
-func projectState(ctx context.Context, st *device.State, dim evidence.Dimension, req replay.Request, page *replay.Page[modelRow]) error {
+func projectState(ctx context.Context, sw *device.Switch, dim evidence.Dimension, req replay.Request, page *replay.Page[modelRow]) error {
+	st := &sw.State
 	rejected := false
 	add := func(row modelRow, valid bool) {
 		if !valid {
@@ -162,6 +181,10 @@ func projectState(ctx context.Context, st *device.State, dim evidence.Dimension,
 				return err
 			}
 			add(macRow(entry))
+		}
+	default:
+		if err := projectAdditional(ctx, sw, dim, add); err != nil {
+			return err
 		}
 	}
 	if rejected {

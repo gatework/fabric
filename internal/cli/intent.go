@@ -11,8 +11,8 @@ import (
 	"github.com/gatework/netops/v2/store/disk"
 )
 
-func newIntent() *cobra.Command {
-	group := &cobra.Command{Use: "intent", Short: "意图文件迁移"}
+func newIntent(e env) *cobra.Command {
+	group := &cobra.Command{Use: "intent", Short: "意图文件迁移与保存恢复"}
 	var path string
 	migrate := &cobra.Command{Use: "migrate", Args: cobra.NoArgs, Short: "将 schema 1 意图转换为 schema 2 并输出到 stdout，保留原文件",
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -35,6 +35,6 @@ func newIntent() *cobra.Command {
 		}}
 	migrate.Flags().StringVar(&path, "file", "", "原始意图 YAML 文件")
 	_ = migrate.MarkFlagRequired("file")
-	group.AddCommand(migrate)
+	group.AddCommand(migrate, newIntentRepair(e))
 	return group
 }

@@ -44,6 +44,17 @@ type Switch interface {
 	Apply(ctx context.Context, run func(context.Context, apply.Session[*device.Config]) error) (opErr, closeErr error)
 }
 
+// A read-only comparison is optional. An unavailable comparison must never
+// turn into a save command, even if the running state is already satisfied.
+type startupVerifier interface {
+	VerifyStartup(ctx context.Context, observed, procedure evidence.Digest) error
+}
+
+func startupMatches(ctx context.Context, sw Switch, observed, procedure evidence.Digest) bool {
+	reader, ok := sw.(startupVerifier)
+	return ok && observed.Valid() && procedure.Valid() && reader.VerifyStartup(ctx, observed, procedure) == nil
+}
+
 // Executions persists the execution record of a plan on a switch. The
 // netops store/journal.Journal implements it.
 type Executions interface {
@@ -140,7 +151,8 @@ type Request struct {
 	// ApproveRestore confirms the full recovery bundle digest for the
 	// authenticated holder, who must be independent of its requester.
 	ApproveRestore func(evidence.Digest, ndevice.Device) error
-	// AuthorizePeer checks permission to observe an unchanged vPC peer.
+	// AuthorizePeer checks permission to observe a vPC peer, including
+	// a peer scheduled in a different wave. It must be concurrency-safe.
 	AuthorizePeer func(ndevice.Device) error
 	// Leases, when set, leases each wave's switches by management address
 	// before the wave and releases them after it, so that no other gatework
@@ -251,12 +263,33 @@ func (req Request) checkWave(w rollout.Wave) error {
 	if err := req.checkWindow(); err != nil {
 		return err
 	}
-	if req.Reauthorize != nil {
-		for _, member := range w.Switches {
-			if err := req.Reauthorize(ItemDevice(req.itemsByName[member.Name])); err != nil {
-				return failure.New(failure.CodeRejected, "wave authorization")
-			}
+	for _, member := range w.Switches {
+		if err := req.checkPermissions(req.itemsByName[member.Name]); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+// Both sides of a planned vPC change must still be executable, even when
+// they are scheduled in separate waves. An unchanged peer only needs view.
+func (req Request) checkPermissions(it *review.Item) error {
+	if req.Reauthorize != nil && req.Reauthorize(ItemDevice(it)) != nil {
+		return failure.New(failure.CodeRejected, "switch authorization")
+	}
+	var d ndevice.Device
+	if peer := req.itemsByName[it.Member.VPCPeer]; peer != nil {
+		d = ItemDevice(peer)
+		if req.Reauthorize != nil && req.Reauthorize(d) != nil {
+			return failure.New(failure.CodeRejected, "planned vPC peer authorization")
+		}
+	} else if it.Peer != nil {
+		d = it.Peer.Device.Clone()
+	} else {
+		return nil
+	}
+	if req.AuthorizePeer != nil && req.AuthorizePeer(d) != nil {
+		return failure.New(failure.CodeRejected, "vPC peer view permission")
 	}
 	return nil
 }
@@ -307,7 +340,14 @@ func health(ctx context.Context, sw Switch, cfg *device.Config, it *review.Item,
 	if cfg.VPC != nil && (s.State.VPC == nil || s.State.VPC.DomainID != cfg.VPC.ID) {
 		return rollout.Health{}, errPeerDrift
 	}
-	return rollout.HealthOf(s.State), nil
+	h := rollout.HealthOf(s.State)
+	if cfg.VPC != nil {
+		h.VPCPeerOK = s.State.VPC.ReadyForAccess(cfg.VPC.ID) && s.State.VPC.PeerLinkReady(cfg)
+		if !h.ActiveVLANsKnown() {
+			return rollout.Health{}, fmt.Errorf("%w: active vPC VLAN evidence missing", errPeerDrift)
+		}
+	}
+	return h, nil
 }
 
 // CheckpointName names the checkpoint taken before a bundle is applied.
@@ -339,10 +379,7 @@ func deploySwitch(ctx context.Context, req Request, it *review.Item) (res Switch
 			if err := req.checkWindow(); err != nil {
 				return err
 			}
-			if req.Reauthorize != nil {
-				return req.Reauthorize(ItemDevice(it))
-			}
-			return nil
+			return req.checkPermissions(it)
 		},
 		Journal: req.Journal.Execution(it.Plan.Meta().ID, it.Plan.Target().ID), Now: req.Now,
 	})
@@ -427,8 +464,8 @@ func (m *memberAttempt) deploy(ctx context.Context, req Request, it *review.Item
 		return errPeerDrift
 	}
 	if ready == change.Satisfied {
-		// The read-only observation is enough to settle the attempt without
-		// creating another checkpoint, opening a write session or saving.
+		// Never repeat a previous save. A satisfied running configuration
+		// alone says nothing about a requested startup configuration.
 		m.stage = apply.StagePrecheck
 		rec, err := m.attempt.Execute(ctx, observedConfig{cfg})
 		if err != nil {
@@ -438,7 +475,19 @@ func (m *memberAttempt) deploy(ctx context.Context, req Request, it *review.Item
 			return apply.ErrProtocol
 		}
 		res.observed = evidence.Digest(cfg.Fingerprint)
-		return m.checkHealth(ctx, req, it, res, before)
+		if err := m.checkHealth(ctx, req, it, res, before); err != nil || !req.Bundle.Save {
+			return err
+		}
+		m.stage = apply.StageSave
+		if err := req.checkPermissions(it); err != nil {
+			return err
+		}
+		matched := startupMatches(ctx, sw, res.observed, it.SaveProcedure)
+		if err := m.attempt.ObserveStartup(ctx, res.observed, matched); err != nil {
+			res.Outcome = OutcomeSaveFailed
+			return err
+		}
+		return nil
 	}
 	if err := m.prepare(ctx, req, it, sw, res); err != nil {
 		return err
@@ -517,6 +566,9 @@ func (m *memberAttempt) checkHealth(ctx context.Context, req Request, it *review
 	if _, done := req.verified[it.Member.VPCPeer]; done && createsPeerLink(it) && createsPeerLink(peer) {
 		if !after.VPCPeerOK {
 			res.Lost = append(res.Lost, "vpc peer not established")
+		} else if err := req.checkPermissions(it); err != nil {
+			res.Outcome = OutcomeDegraded
+			return err
 		} else if err := checkPlannedPeer(ctx, req, peer, false); err != nil {
 			res.Outcome = OutcomeDegraded
 			return err

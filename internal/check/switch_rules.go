@@ -87,7 +87,7 @@ func SwitchRules() []assess.Rule[*device.Switch] {
 		switchRule(RuleBGPSessionDown, "BGP EVPN 会话未建立", crit, rt, []evidence.Dimension{device.DimBGP}, bgpDown),
 		switchRule(RuleBGPNoPrefixes, "BGP EVPN 会话未收到前缀", med, rt, []evidence.Dimension{device.DimBGP}, bgpNoPrefixes),
 		switchRule(RuleOSPFNotFull, "OSPF 邻居未达到 FULL", high, rt, []evidence.Dimension{device.DimOSPF}, ospfNotFull),
-		switchRule(RuleVPCUnhealthy, "vPC 对端或一致性异常", crit, rt, []evidence.Dimension{device.DimVPC}, vpcUnhealthy),
+		switchRule(RuleVPCUnhealthy, "vPC 对端或一致性异常", crit, rt, []evidence.Dimension{device.DimConfig, device.DimVPC}, vpcUnhealthy),
 		switchRule(RulePortChannelDown, "Port-channel 成员未捆绑", med, rt, []evidence.Dimension{device.DimPortChannels}, portChannelDown),
 		switchRule(RuleDuplicateMAC, "EVPN 检测到重复或冻结的 MAC", high, rt, []evidence.Dimension{device.DimL2Routes}, duplicateMACs),
 		scaleRule(),
@@ -141,21 +141,25 @@ func bySubject(a, b assess.Finding) int {
 	return strings.Compare(a.Subject.String(), b.Subject.String())
 }
 
-func sortedInterfaces(cfg *device.Config, kind device.InterfaceKind) []device.Interface {
-	var out []device.Interface
-	for _, name := range slices.Sorted(maps.Keys(cfg.Interfaces)) {
-		if i := cfg.Interfaces[name]; i.Kind == kind {
-			out = append(out, i)
+// Sort only the matching keys. Copying full interface records for every
+// rule is expensive, especially on access switches with many physical ports.
+func sortedSVIs(cfg *device.Config) []string {
+	var names []string
+	for name, iface := range cfg.Interfaces {
+		if iface.Kind == device.KindSVI {
+			names = append(names, name)
 		}
 	}
-	return out
+	slices.Sort(names)
+	return names
 }
 
 func sviAttributes(sw *device.Switch, sub assess.Subject) []assess.Finding {
 	cfg := sw.Config
 	var out []assess.Finding
 	anycast := false
-	for _, i := range sortedInterfaces(cfg, device.KindSVI) {
+	for _, name := range sortedSVIs(cfg) {
+		i := cfg.Interfaces[name]
 		if !i.Anycast {
 			continue
 		}
@@ -183,7 +187,8 @@ func sviAttributes(sw *device.Switch, sub assess.Subject) []assess.Finding {
 func orphanSVIs(sw *device.Switch, sub assess.Subject) []assess.Finding {
 	cfg := sw.Config
 	var out []assess.Finding
-	for _, i := range sortedInterfaces(cfg, device.KindSVI) {
+	for _, name := range sortedSVIs(cfg) {
+		i := cfg.Interfaces[name]
 		v, err := fabric.ParseVLAN(strings.TrimPrefix(i.Name, "Vlan"))
 		if err != nil || v == 1 {
 			continue
@@ -245,7 +250,8 @@ func unusedTemplates(sw *device.Switch, sub assess.Subject) []assess.Finding {
 func undefinedPolicies(sw *device.Switch, sub assess.Subject) []assess.Finding {
 	cfg := sw.Config
 	var out []assess.Finding
-	for _, i := range sortedInterfaces(cfg, device.KindSVI) {
+	for _, name := range sortedSVIs(cfg) {
+		i := cfg.Interfaces[name]
 		for _, acl := range []string{i.ACLIn, i.ACLOut} {
 			if _, ok := cfg.ACLs[acl]; acl != "" && !ok {
 				out = append(out, found(sub.Child("interface", i.Name), i.Name+" 引用未定义的 ACL "+acl, "defined", "undefined"))
@@ -441,7 +447,7 @@ func bgpDown(sw *device.Switch, sub assess.Subject) []assess.Finding {
 func bgpNoPrefixes(sw *device.Switch, sub assess.Subject) []assess.Finding {
 	var out []assess.Finding
 	for _, n := range sw.State.BGP.Neighbors {
-		if n.Established && n.Prefixes == 0 && sw.Role != fabric.RoleSpine {
+		if n.RequiresPrefixes(sw.Role) && n.Prefixes == 0 {
 			out = append(out, found(sub.Child("bgp_neighbor", n.Address), "EVPN 邻居 "+n.Address+" 已建立但收到 0 条前缀", ">0", 0))
 		}
 	}
@@ -467,6 +473,9 @@ func vpcUnhealthy(sw *device.Switch, sub assess.Subject) []assess.Finding {
 	var out []assess.Finding
 	if !v.PeerOK {
 		out = append(out, found(dom, "vPC 对端状态："+v.PeerStatus, "peer adjacency formed ok", v.PeerStatus))
+	}
+	if sw.Configured() && sw.Config.VPC != nil && !v.PeerLinkReady(sw.Config) {
+		out = append(out, found(dom.Child("peer_link", "sync"), "vPC peer-link 未证实符合配置且处于运行状态", "up", "unverified"))
 	}
 	if !v.KeepaliveOK {
 		out = append(out, found(dom, "vPC keepalive："+v.KeepaliveStatus, "peer is alive", v.KeepaliveStatus))
@@ -500,7 +509,7 @@ func portChannelDown(sw *device.Switch, sub assess.Subject) []assess.Finding {
 func duplicateMACs(sw *device.Switch, sub assess.Subject) []assess.Finding {
 	var out []assess.Finding
 	for _, r := range sw.State.L2Routes {
-		if strings.Contains(r.Flags, "Dup") || strings.Contains(r.Flags, "PF") {
+		if r.Duplicate() {
 			out = append(out, found(sub.Child("mac", string(r.MAC)), fmt.Sprintf("拓扑 %s MAC %s 标志 %s", r.Topology, r.MAC, r.Flags), "unique", r.Flags))
 		}
 	}

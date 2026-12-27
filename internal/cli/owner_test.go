@@ -67,10 +67,14 @@ func TestChangeRechecksBindingBeforeSend(t *testing.T) {
 	repair.Items = []*review.Item{&item}
 	policy := filepath.Join(t.TempDir(), "authz.yml")
 	g.actor = "alice"
+	recheckPlanned := g.recheck(ctx, e, b, policy, authz.PermDeploy)
 	for _, permissions := range []string{"deploy, view", "deploy"} {
 		body := "roles: [{name: ops, permissions: [" + permissions + "]}]\nbindings: {alice: [ops]}\n"
 		if err := os.WriteFile(policy, []byte(body), 0600); err != nil {
 			t.Fatal(err)
+		}
+		if err := recheckPlanned(ds[0]); (err == nil) != strings.Contains(permissions, "view") {
+			t.Fatalf("planned peer policy %s: %v", permissions, err)
 		}
 		err := g.recheck(ctx, e, &repair, policy, authz.PermDeploy)(ds[0])
 		if (err == nil) != strings.Contains(permissions, "view") {

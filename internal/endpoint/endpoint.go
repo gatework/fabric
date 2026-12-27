@@ -50,6 +50,8 @@ type Region struct {
 	Switches []*device.Switch
 	// Peers maps each vPC member to its peer.
 	Peers map[string]string
+	// ExpectedDomains applies when the pair came from a declared inventory.
+	ExpectedDomains map[string]int
 }
 
 type regionVTEP struct{ region, address string }
@@ -63,6 +65,7 @@ type Index struct {
 	byIP       map[string][]fabric.MAC
 	owners     map[regionVTEP][]string
 	peers      map[regionSwitch]string
+	legs       map[legKey]legProof
 	missingMAC []regionSwitch
 	missingIP  []regionSwitch
 	claims     ipClaims
@@ -75,12 +78,13 @@ func Build(regions []Region) *Index {
 
 func build(regions []Region, preserve bool) *Index {
 	x := &Index{preserve: preserve, byMAC: map[fabric.MAC][]Location{}, byLocal: map[string][]Location{}, byIP: map[string][]fabric.MAC{}, owners: map[regionVTEP][]string{}, peers: map[regionSwitch]string{}, claims: ipClaims{}}
+	x.legs = make(map[legKey]legProof)
 	for _, r := range regions {
 		x.indexOwners(r)
 	}
 	for _, r := range regions {
 		for _, sw := range r.Switches {
-			x.add(r.Name, sw, r.Domains[sw])
+			x.add(r, sw)
 			key := regionSwitch{r.Name, sw.Name}
 			if !sw.Has(device.DimMACs) || !sw.Has(device.DimL2Routes) || !sw.Has(device.DimMACIPs) {
 				x.missingMAC = append(x.missingMAC, key)
@@ -326,12 +330,7 @@ func (x *Index) classify(res Result) string {
 	case len(res.MACs) > 1 || len(res.Anomalies) > 0:
 		return "conflict"
 	case len(switches) > 1:
-		for name := range switches {
-			if _, ok := switches[x.peers[regionSwitch{res.Attached[0].Region, name}]]; !ok || len(switches) != 2 {
-				return "conflict"
-			}
-		}
-		return "dual_homed"
+		return x.dualHoming(res.Attached, switches)
 	case len(switches) == 1:
 		return "local"
 	case len(res.Remote) > 0:
@@ -361,8 +360,9 @@ func (x *Index) indexOwners(r Region) {
 	}
 }
 
-func (x *Index) add(region string, sw *device.Switch, domains map[fabric.VLAN]device.BridgeDomain) {
-	record := x.recorder(sw, domains)
+func (x *Index) add(r Region, sw *device.Switch) {
+	region := r.Name
+	record := x.recorder(sw, r)
 	ports := localPorts(sw)
 	peers := map[vlanMAC]bool{}
 	for _, e := range sw.State.MACs {
@@ -409,7 +409,7 @@ func (x *Index) add(region string, sw *device.Switch, domains map[fabric.VLAN]de
 	}
 }
 
-func (x *Index) recorder(sw *device.Switch, domains map[fabric.VLAN]device.BridgeDomain) func(Location, bool) {
+func (x *Index) recorder(sw *device.Switch, r Region) func(Location, bool) {
 	type placement struct {
 		vlanMAC
 		local      bool
@@ -425,7 +425,7 @@ func (x *Index) recorder(sw *device.Switch, domains map[fabric.VLAN]device.Bridg
 	}
 	memberships := map[string]membership{}
 	return func(loc Location, retain bool) {
-		if d, ok := domains[loc.VLAN]; ok {
+		if d, ok := r.Domains[sw][loc.VLAN]; ok {
 			loc.VNI, loc.VRF, loc.Conflict = d.VNI, d.VRF, d.Conflict
 		} else if sw.Config != nil && sw.Configured() {
 			if svi, ok := sw.Config.Interfaces[loc.VLAN.SVI()]; ok {
@@ -439,6 +439,9 @@ func (x *Index) recorder(sw *device.Switch, domains map[fabric.VLAN]device.Bridg
 				memberships[loc.Port] = m
 			}
 			loc.Bundle, loc.Members, loc.Conflict = m.bundle, m.members, loc.Conflict || m.conflict
+		}
+		if !x.preserve && loc.Local && r.Peers[sw.Name] != "" {
+			x.recordLeg(sw, loc, r.ExpectedDomains[sw.Name])
 		}
 		k := placement{vlanMAC{loc.VLAN, loc.MAC}, loc.Local, loc.Port, loc.VTEP}
 		// A partial table must not hide a corroborating complete local FDB.

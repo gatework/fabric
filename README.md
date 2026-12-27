@@ -1,5 +1,7 @@
 # fabric
 
+[AI 原子查询、风险扫描与上线验收](docs/atomic-operations.md)
+
 ## Gatework 目录布局 v3
 
 默认根目录为 `~/.gatework`，主配置为 `gatework.yml`，可用绝对路径 `GATEWORK_HOME` 更换整个根目录。首次安装可执行 `netops settings init --environment lab`。已有旧版配置时，先停写并核对未决执行，运行 `netops settings migrate --from-config ~/.gatework --dry-run --json` 预览，单独归档旧目录后再全新初始化。历史只用原工具只读查阅，凭据单独交付，缓存重新采集。
@@ -100,6 +102,12 @@ fabric change --apply ROLLBACK_PLAN_ID --confirm ROLLBACK_PLAN_ID
 旧脚本的 `fabric report deploy` 复盘入口已迁至 `fabric change --show EXECUTION_ID --format markdown`。执行 ID 由 `change --apply` 返回，可用同一 ID 查看逐台结果、健康变化和回滚指引。
 
 执行配置变更时，连接器核对设备提示符与预期主机名。受管环境同时校验清单 ID、管理地址、平台和逻辑视图。执行前应确保清单主机名可与设备提示符匹配。每次写入前复查变更窗口、环境清单和授权。若发生变更或撤权，请根据执行回执复核已完成的命令，再决定如何恢复。
+
+使用 `--authz` 时，vPC 两端都在计划中的变更要求双方均有 `view` 和 `deploy` 权限。只读依赖的未变更对端只需 `view`。每波启动和写入前重新检查。若缺少必要权限，本波停止，后续波次跳过。
+
+对 `change --plan --save` 生成的计划，运行配置已经满足时，Fabric 在同一只读会话内核对运行配置和启动配置。只有设备身份、保存规程和配置指纹均匹配才继续，且不会再次发送保存命令。独立核验通过时，`save_receipt.startup_verified` 为真，`attempted`、`sent`、`confirmed` 均为假。设备不支持读取、输出缺失或指纹不匹配时，结果为 `save_failed` 并停止后续波次。保留执行 ID 并用 `change --verify EXECUTION_ID` 只读复核。复核无法替代跳过设备的执行。
+
+`change --show EXECUTION_ID` 和 `change --verify EXECUTION_ID` 都按设备检查执行汇总与独立账本。出现冲突时保留原始文件、账本和 checkpoint 回执，停止自动化处理并人工核对。
 
 恢复原生 checkpoint 时，先用 `fabric change --plan --rollback-from EXECUTION_ID --switch IP` 生成恢复计划。请保留原计划、执行记录和 checkpoint 回执，复核会比对交换机身份、配置指纹和变更前的邻接状态。仅在设备上手工创建的 checkpoint 缺少这些证据，需按现场恢复流程处理。
 

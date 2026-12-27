@@ -99,8 +99,16 @@ func TestResourceIntentAuthorityAndNativeOutput(t *testing.T) {
 		t.Fatalf("save failed to commit the formal intent: %s", result)
 	}
 	first := read(formal)
-	result, _ = run("lab", "network.add.save", change, false)
-	if !bytes.Contains(result, []byte("intent_changed")) || !bytes.Equal(read(formal), first) || !bytes.Equal(read(formal+".bak"), original) {
+	var saved, replay struct {
+		Request   string `json:"request_id"`
+		Digest    string `json:"intent_digest"`
+		Committed bool   `json:"committed"`
+	}
+	if err := json.Unmarshal(result, &saved); err != nil || saved.Request == "" || !saved.Committed {
+		t.Fatalf("missing save receipt %s", result)
+	}
+	result, _ = run("lab", "network.add.save", change, true)
+	if json.Unmarshal(result, &replay) != nil || replay != saved || !bytes.Equal(read(formal), first) || !bytes.Equal(read(formal+".bak"), original) {
 		t.Fatalf("retry duplicated an auto-allocation or changed the backup: %s", result)
 	}
 	// An operator can edit the authoritative file outside the service between

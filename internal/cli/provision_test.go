@@ -1,12 +1,8 @@
 package cli
 
 import (
-	"database/sql"
-
-	"github.com/gatework/netops/v2/store/environment"
-
 	"bytes"
-
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -14,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/gatework/fabric"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/environment"
 )
 
 func intentCopy(t *testing.T) string {
@@ -188,13 +186,24 @@ func TestSavedPlanIndexRecovery(t *testing.T) {
 	}
 	var doc struct {
 		Result struct {
-			Plan  string   `json:"plan_id"`
-			Code  string   `json:"code"`
-			Route []string `json:"repair_route"`
+			Plan         string          `json:"plan_id"`
+			Code         string          `json:"code"`
+			Route        []string        `json:"repair_route"`
+			Committed    bool            `json:"committed"`
+			Saved        bool            `json:"saved"`
+			Indexed      bool            `json:"indexed"`
+			NoRetry      bool            `json:"do_not_retry"`
+			Phase        string          `json:"phase"`
+			Revision     evidence.Digest `json:"revision"`
+			IntentDigest evidence.Digest `json:"intent_digest"`
 		}
 	}
 	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Result.Code != "plan_index_pending" || doc.Result.Plan == "" || len(doc.Result.Route) < 3 {
 		t.Fatalf("missing repair receipt: %s %v", out.Bytes(), err)
+	}
+	result := doc.Result
+	if !result.Committed || !result.Saved || result.Indexed || !result.NoRetry || result.Phase != "plan_index" || !result.Revision.Valid() || !result.IntentDigest.Valid() || result.Route[1] != "intent" || result.Route[2] != "repair" {
+		t.Fatalf("unverifiable save receipt: %s", out.Bytes())
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)

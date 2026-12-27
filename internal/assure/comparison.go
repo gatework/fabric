@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 
+	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/check"
 	"github.com/gatework/fabric/internal/fleet"
@@ -87,36 +89,61 @@ func switchObservations(sw *device.Switch, m cache.Freshness, a assess.Assessmen
 	for _, d := range m.Receipt.Dimensions {
 		proofs[d.Dimension] = d
 	}
-	add := func(id assess.RuleID, dim evidence.Dimension, kind, subject string) {
-		if !ran[id] || subject == "" {
+	root := assess.NewSubject("device", key)
+	if sw.Region != "" {
+		root = root.Child("region", sw.Region)
+	}
+	add := func(id assess.RuleID, dim evidence.Dimension, subject assess.Subject, identified bool) {
+		if !ran[id] || subject.Key() == "" {
 			return
 		}
 		d := proofs[dim]
 		status := "pass"
-		sev, failed := issues[object{id, subject}]
+		sev, failed := issues[object{id, subject.Key()}]
 		if failed {
 			status = "fail"
 		}
-		if !d.Status.Complete() || d.Identity != cache.IdentityMatched || !d.Source.Available() || d.Source == cache.SourceFallback || m.Failure != "" || slices.Contains(m.Stale, dim) || fleet.DegradedReceipt(m.Receipt) {
+		if !identified || !d.Status.Complete() || d.Identity != cache.IdentityMatched || !d.Source.Available() || d.Source == cache.SourceFallback || m.Failure != "" || slices.Contains(m.Stale, dim) || fleet.DegradedReceipt(m.Receipt) {
 			status = "unknown"
 		}
-		row := assess.Observation{DeviceKey: key, Rule: string(id), Subject: assess.NewSubject("device", key).Child(kind, subject).ObjectKey("device"), Policy: policy, Status: status, ObservedAt: d.ObservedAt}
+		row := assess.Observation{DeviceKey: key, Rule: string(id), Subject: subject.ObjectKey("device"), Policy: policy, Status: status, ObservedAt: d.ObservedAt}
 		if failed {
 			row.Severity = sev.String()
 		}
 		out = append(out, row)
 	}
 	for _, n := range sw.State.BGP.Neighbors {
-		add(check.RuleBGPSessionDown, device.DimBGP, "bgp_neighbor", n.Address)
+		add(check.RuleBGPSessionDown, device.DimBGP, root.Child("bgp_neighbor", n.Address), true)
 		if n.Established && sw.Role.VTEP() {
-			add(check.RuleBGPNoPrefixes, device.DimBGP, "bgp_neighbor", n.Address)
+			add(check.RuleBGPNoPrefixes, device.DimBGP, root.Child("bgp_neighbor", n.Address), true)
 		}
 	}
 	for _, n := range sw.State.NVEPeers {
-		add(check.RuleNVEPeerDown, device.DimNVEPeers, "nve_peer", n.Peer)
+		add(check.RuleNVEPeerDown, device.DimNVEPeers, root.Child("nve_peer", n.Peer), true)
+	}
+	counts := make(map[fabric.VNI]int)
+	for _, n := range sw.State.NVEVNIs {
+		counts[n.VNI]++
 	}
 	for _, n := range sw.State.NVEVNIs {
-		add(check.RuleNVEVNIDown, device.DimNVEVNIs, "vni", n.VNI.String())
+		service, ok := vniService(root, n)
+		add(check.RuleNVEVNIDown, device.DimNVEVNIs, service.Child("vni", n.VNI.String()), ok && n.VNI.Valid() && counts[n.VNI] == 1)
 	}
 	return out
+}
+
+// Reusing a VNI for another bridge domain or VRF cannot close an earlier
+// incident. Keep the numeric VNI as the leaf to match existing rule findings.
+func vniService(root assess.Subject, n device.NVEVNI) (assess.Subject, bool) {
+	switch n.Layer {
+	case "L2":
+		if vlan, err := fabric.ParseVLAN(n.Domain); err == nil {
+			return root.Child("vlan", vlan.String()), true
+		}
+	case "L3":
+		if name := strings.TrimSpace(n.Domain); name != "" && name != "--" && name != "n/a" {
+			return root.Child("vrf", string(evidence.DigestString(name))), true
+		}
+	}
+	return root, false
 }

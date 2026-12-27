@@ -173,3 +173,21 @@ func TestScopedRuleEvidence(t *testing.T) {
 	f.Intent = &fabric.Region{Switches: []*fabric.Switch{{Name: "uncaptured", Role: fabric.RoleLeaf}}}
 	assertRule(check.RuleVTEPReachability, assess.RuleSkipped, device.DimConfig, device.DimNVEPeers)
 }
+
+func TestPhysicalPeerLinkRequiresMatchingLivePort(t *testing.T) {
+	t.Parallel()
+	sw := leaf(t, "DC1-LEF01", "198.51.100.11", func(s string) string { return s })
+	sw.Config.VPC.VirtualPeerLink = ""
+	sw.Config.Interfaces["port-channel99"] = device.Interface{Kind: device.KindPortChannel, PeerLink: true}
+	sw.State.VPC.VirtualPeerLink = false
+	sw.State.VPC.PerVLANConsistent = true
+	got := run(t, &check.Fabric{Name: "dc1", Switches: []*device.Switch{sw}})
+	if len(got[check.RuleVPCUnhealthy]) != 1 {
+		t.Fatalf("wrong peer-link accepted: %+v", got)
+	}
+	sw.State.VPC.PeerLinks[0].Port = "Po99"
+	got = run(t, &check.Fabric{Name: "dc1", Switches: []*device.Switch{sw}})
+	if len(got[check.RuleVPCUnhealthy]) != 0 {
+		t.Fatal(got[check.RuleVPCUnhealthy])
+	}
+}

@@ -13,6 +13,7 @@
 package reach
 
 import (
+	"cmp"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -150,13 +151,10 @@ func (f Fabric) TraceIn(from, to string, src, dst endpoint.Scope) (Trace, error)
 	if err != nil {
 		return Trace{}, err
 	}
-	t := Trace{From: a, To: b}
-	sa, sb := f.switchOf(a.Switch), f.switchOf(b.Switch)
-	a.VRF, b.VRF = vrfOf(sa, a.VLAN), vrfOf(sb, b.VLAN)
-	t.From, t.To = a, b
-	t.Mode = mode(a, b)
+	t := Trace{From: a, To: b, Mode: mode(a, b)}
+	sa, sb := f.switchOf(a.Region, a.Switch), f.switchOf(b.Region, b.Switch)
 	// Equal VNIs and VRF names do not establish a cross-region path.
-	if sa == nil || sb == nil || sa.Region != sb.Region {
+	if sa == nil || sb == nil || a.Region != b.Region || sa.Region != sb.Region {
 		t.Mode = ModeUnknown
 	}
 	if t.Mode == ModeRouted && sa != nil && sa.Config != nil {
@@ -175,7 +173,7 @@ func (f Fabric) TraceIn(from, to string, src, dst endpoint.Scope) (Trace, error)
 	if t.Mode == ModeBridged || t.Mode == ModeRouted {
 		h.overlay("去程", f, sa, a, b, t.Mode)
 		h.overlay("回程", f, sb, b, a, t.Mode)
-		t.Spines = h.underlay(f, a.Switch, b.Switch)
+		t.Spines = h.underlay(f, a.Region, a.Switch, b.Switch)
 		if len(t.Spines) > 0 {
 			h.mtu(f, t, sa, sb)
 		}
@@ -211,7 +209,12 @@ var ErrAmbiguous = fmt.Errorf("reach: ambiguous endpoint")
 // Candidates lists the observed endpoint claims used to resolve a scoped trace.
 // Remote sightings retain their producer; a remote sighting alone cannot establish an attachment.
 func (f Fabric) Candidates(query, vrf string) endpoint.Result {
-	return f.Index.LookupScoped(query, endpoint.Scope{VRF: vrf})
+	return f.CandidatesIn(query, endpoint.Scope{VRF: vrf})
+}
+
+// CandidatesIn applies exactly the same region and network scope as TraceIn.
+func (f Fabric) CandidatesIn(query string, scope endpoint.Scope) endpoint.Result {
+	return f.Index.LookupScoped(query, scope)
 }
 
 func (f Fabric) end(query string, scope endpoint.Scope) (End, error) {
@@ -231,9 +234,12 @@ func (f Fabric) end(query string, scope endpoint.Scope) (End, error) {
 		}
 		return End{}, fmt.Errorf("%w: %s", ErrNotFound, query)
 	}
+	if res.Status == "incomplete" {
+		return End{}, fmt.Errorf("%w: %s vPC forwarding evidence", ErrIncomplete, query)
+	}
 	l := res.Attached[0]
 	for _, other := range res.Attached[1:] {
-		sameSite := other.Switch == l.Switch && other.Port == l.Port || other.Switch != l.Switch && peerOwns(f, []string{other.Switch}, l.Switch)
+		sameSite := other.Switch == l.Switch && attachment(other) == attachment(l) || other.Switch != l.Switch && res.Status == "dual_homed"
 		if other.MAC != l.MAC || !sameSegment(l, other) || !sameSite {
 			return End{}, fmt.Errorf("%w: %s (%s/%s, %s/%s)", ErrAmbiguous, query, l.Switch, l.Port, other.Switch, other.Port)
 		}
@@ -243,7 +249,7 @@ func (f Fabric) end(query string, scope endpoint.Scope) (End, error) {
 		return End{}, fmt.Errorf("%w: %s attachment table", ErrIncomplete, query)
 	}
 	l = res.Attached[i]
-	e := End{Region: l.Region, Query: query, Switch: l.Switch, Port: l.Port, VLAN: l.VLAN, VNI: l.VNI, MAC: l.MAC, IP: l.IP}
+	e := End{Region: l.Region, Query: query, Switch: l.Switch, Port: attachment(l), VRF: l.VRF, VLAN: l.VLAN, VNI: l.VNI, MAC: l.MAC, IP: l.IP}
 	if e.IP == "" {
 		for _, x := range append(slices.Clone(res.Attached), res.Remote...) {
 			if x.MAC == l.MAC && x.IP != "" && sameSegment(l, x) && f.complete(x) {
@@ -261,18 +267,18 @@ func (f Fabric) end(query string, scope endpoint.Scope) (End, error) {
 // sameSegment falls back to the local VLAN only when neither observation
 // has a VNI. A known VNI can bridge different VLANs within the region.
 func sameSegment(a, b endpoint.Location) bool {
-	return a.Region == b.Region && a.VNI == b.VNI && (a.VNI != 0 || a.VLAN == b.VLAN)
+	return a.Region == b.Region && a.VRF == b.VRF && a.VNI == b.VNI && (a.VNI != 0 || a.VLAN == b.VLAN)
 }
 
 func (f Fabric) complete(l endpoint.Location) bool {
-	sw := f.switchOf(l.Switch)
+	sw := f.switchOf(l.Region, l.Switch)
 	return sw != nil && sw.Has(l.Source) && (l.PortSource == "" || sw.Has(l.PortSource))
 }
 
-func (f Fabric) switchOf(name string) *device.Switch {
+func (f Fabric) switchOf(region, name string) *device.Switch {
 	var found *device.Switch
 	for _, sw := range f.Switches {
-		if sw.Name == name {
+		if sw.Name == name && (sw.Region == region || sw.Region == "") {
 			if found != nil {
 				return nil // the name cannot identify one observation
 			}
@@ -282,14 +288,11 @@ func (f Fabric) switchOf(name string) *device.Switch {
 	return found
 }
 
-func vrfOf(sw *device.Switch, vlan fabric.VLAN) string {
-	if sw == nil || sw.Config == nil {
-		return ""
+func attachment(l endpoint.Location) string {
+	if l.Bundle != "" {
+		return l.Bundle
 	}
-	if i, ok := sw.Config.Interfaces[fmt.Sprintf("Vlan%d", vlan)]; ok {
-		return i.VRF
-	}
-	return ""
+	return l.Port
 }
 
 func mode(a, b End) Mode {
@@ -297,6 +300,9 @@ func mode(a, b End) Mode {
 	case a.Switch == b.Switch && a.VLAN != 0 && a.VLAN == b.VLAN:
 		return ModeLocal
 	case a.VNI != 0 && a.VNI == b.VNI:
+		if a.VRF != b.VRF {
+			return ModeUnknown
+		}
 		return ModeBridged
 	case a.VRF == "" || b.VRF == "":
 		return ModeUnknown
@@ -435,7 +441,13 @@ func (h *hops) overlay(dir string, f Fabric, sw *device.Switch, src, dst End, m 
 		h.add(dir, step, topology.VerdictUnknown, "缺少目的地址或对应的 EVPN 路由表", "")
 		return
 	}
-	routes := f.routes(src, dst, dim)
+	routes, incomplete := f.routes(src, dst, dim)
+	if incomplete {
+		h.add(dir, step, topology.VerdictUnknown, "EVPN 路由缺少可核实的转发域", "核对目的 VNI、VRF 和来源区域")
+		if len(routes) == 0 {
+			return
+		}
+	}
 	if len(routes) == 0 {
 		h.add(dir, step, topology.VerdictFail, src.Switch+" 没有到 "+what+" 的 EVPN 路由",
 			"检查 "+dst.Switch+" 是否通告（本地是否学到）、两端到 spine 的 BGP EVPN 会话与 route-target")
@@ -446,7 +458,7 @@ func (h *hops) overlay(dir string, f Fabric, sw *device.Switch, src, dst End, m 
 			h.add(dir, step, topology.VerdictUnknown, "无法核实下一跳 VTEP 的归属", "")
 			continue
 		}
-		if !slices.Contains(route.Owners, dst.Switch) && !peerOwns(f, route.Owners, dst.Switch) {
+		if !slices.Contains(route.Owners, dst.Switch) && !peerOwns(f, route.Owners, dst) {
 			h.add(dir, step, topology.VerdictFail, fmt.Sprintf("下一跳 %s（%s），不是目的所在的 %s", route.VTEP, strings.Join(route.Owners, "/"), dst.Switch),
 				"终端可能已迁移而旧路由未撤销，或存在重复 MAC（fabric check --severity high）")
 			continue
@@ -456,28 +468,31 @@ func (h *hops) overlay(dir string, f Fabric, sw *device.Switch, src, dst End, m 
 	}
 }
 
-func (f Fabric) routes(src, dst End, dim evidence.Dimension) []endpoint.Location {
+func (f Fabric) routes(src, dst End, dim evidence.Dimension) ([]endpoint.Location, bool) {
 	var routes []endpoint.Location
-	for _, l := range f.Index.Lookup(string(dst.MAC)).Remote {
-		if l.Switch != src.Switch || l.Source != dim || l.VNI != dst.VNI {
+	incomplete := false
+	for _, l := range f.Index.LookupScoped(string(dst.MAC), endpoint.Scope{Region: src.Region}).Remote {
+		if l.Switch != src.Switch || l.Source != dim || dim == device.DimMACIPs && l.IP != dst.IP {
 			continue
 		}
-		if dim == device.DimMACIPs && l.IP != dst.IP {
+		if l.Conflict || l.VNI == 0 || l.VNI == dst.VNI && l.VRF == "" && dst.VRF != "" {
+			incomplete = true
 			continue
 		}
-		routes = append(routes, l)
+		if l.VNI == dst.VNI && l.VRF == dst.VRF {
+			routes = append(routes, l)
+		}
 	}
-	return routes
+	return routes, incomplete
 }
 
-// peerOwns accepts an anycast VTEP owned by the destination's vPC pair.
-func peerOwns(f Fabric, owners []string, sw string) bool {
-	for _, a := range f.Audits {
-		if p, ok := a.PairOf(sw); ok && (slices.Contains(owners, p.Switches[0]) || slices.Contains(owners, p.Switches[1])) {
-			return true
-		}
-	}
-	return false
+// A route via the other peer is valid only when the same binding was
+// positively observed on both active legs inside the destination's scope.
+func peerOwns(f Fabric, owners []string, dst End) bool {
+	r := f.CandidatesIn(dst.Query, endpoint.Scope{Region: dst.Region, VRF: dst.VRF, VNI: dst.VNI})
+	return r.Status == "dual_homed" && slices.ContainsFunc(r.Attached, func(l endpoint.Location) bool {
+		return l.MAC == dst.MAC && slices.Contains(owners, l.Switch)
+	})
 }
 
 func (h *hops) nvePeer(dir string, sw *device.Switch, vtep string) {
@@ -501,12 +516,15 @@ func (h *hops) nvePeer(dir string, sw *device.Switch, vtep string) {
 
 // underlay verifies both VTEPs keep healthy uplinks and returns the
 // spines both reach: the ECMP set.
-func (h *hops) underlay(f Fabric, a, b string) []string {
+func (h *hops) underlay(f Fabric, region, a, b string) []string {
 	if a == b {
 		return nil
 	}
 	ups := map[string]topology.Uplinks{}
 	for _, au := range f.Audits {
+		if au.Region != region {
+			continue
+		}
 		for _, u := range au.Uplinks {
 			ups[u.Switch] = u
 		}
@@ -557,7 +575,7 @@ const defaultMTU = 1500
 // drops frames above 9166 bytes). Layer-2 port MTU set by a network-qos
 // policy is not observed, so an unconfigured access port is not judged.
 func (h *hops) mtu(f Fabric, t Trace, sa, sb *device.Switch) {
-	under, ok := underlayMTU(f, t.From.Switch, t.To.Switch, t.Spines)
+	under, ok := underlayMTU(f, t.From.Region, t.From.Switch, t.To.Switch, t.Spines)
 	step := "MTU 底层 " + t.From.Switch + " ⇄ " + t.To.Switch
 	if !ok {
 		h.add("底层", step, topology.VerdictUnknown, "未采集互联配置", "")
@@ -584,9 +602,12 @@ func (h *hops) mtu(f Fabric, t Trace, sa, sb *device.Switch) {
 
 // underlayMTU is the smallest MTU on the healthy links between the two
 // VTEPs and the ECMP spines, both ends of each link counted.
-func underlayMTU(f Fabric, a, b string, spines []string) (int, bool) {
+func underlayMTU(f Fabric, region, a, b string, spines []string) (int, bool) {
 	least, seen := 0, false
 	for _, au := range f.Audits {
+		if au.Region != region {
+			continue
+		}
 		for _, c := range au.Links {
 			if !c.Healthy() {
 				continue
@@ -602,10 +623,7 @@ func underlayMTU(f Fabric, a, b string, spines []string) (int, bool) {
 				if e.Layer == "" {
 					continue
 				}
-				m := e.MTU
-				if m == 0 {
-					m = defaultMTU
-				}
+				m := cmp.Or(e.MTU, defaultMTU)
 				if !seen || m < least {
 					least, seen = m, true
 				}

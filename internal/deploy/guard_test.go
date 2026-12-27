@@ -246,3 +246,89 @@ func TestSingleTargetHonorsLeaseOnUnchangedPeer(t *testing.T) {
 		t.Fatalf("peer conflict did not stop the wave: %+v", rep)
 	}
 }
+
+// Both leaves are planned, so neither has an unchanged-peer baseline.
+// Revoking either prerequisite before the first wave must prevent both dials.
+func TestPlannedPeerAuthorization(t *testing.T) {
+	t.Parallel()
+	for _, grant := range []string{"neither", "view only", "deploy only", "revoke after checkpoint", "both"} {
+		t.Run(grant, func(t *testing.T) {
+			t.Parallel()
+			b := bundle(t)
+			fakes := switches(t, b)
+			first, _ := b.Item(b.Waves[0].Switches[0].Name)
+			second, _ := b.Item(b.Waves[1].Switches[0].Name)
+			left, right := first.Plan.Target().Mgmt, second.Plan.Target().Mgmt
+			if first.Member.VPCPeer != second.Member.Name || first.Peer != nil {
+				t.Fatal("fixture must have both vPC peers in the same plan")
+			}
+			dials := 0
+			rep := deploy.Deploy(t.Context(), deploy.Request{
+				Bundle: b, Journal: &memJournal{}, Gate: governance.GateOptions{AckRisk: true},
+				Now:       func() time.Time { return time.Unix(0, 0) },
+				Authorize: func(ndevice.Device) error { return nil },
+				Reauthorize: func(d ndevice.Device) error {
+					if d.Mgmt == right && (grant == "neither" || grant == "view only" ||
+						grant == "revoke after checkpoint" && len(fakes[left].checkpts) > 0) {
+						return review.ErrTampered
+					}
+					return nil
+				},
+				AuthorizePeer: func(d ndevice.Device) error {
+					if d.Mgmt == right && (grant == "neither" || grant == "deploy only") {
+						return review.ErrTampered
+					}
+					return nil
+				},
+				Dial: func(addr netip.Addr) deploy.Switch {
+					dials++
+					return fakes[addr]
+				},
+			})
+			if grant == "both" {
+				if !rep.OK() || len(fakes[left].written) == 0 || len(fakes[right].written) == 0 {
+					t.Fatalf("authorized change failed: %+v", rep)
+				}
+				return
+			}
+			if grant == "revoke after checkpoint" {
+				if len(fakes[left].checkpts) != 1 {
+					t.Fatal("first checkpoint not reached")
+				}
+			} else if dials != 0 {
+				t.Errorf("opened %d sessions with a revoked prerequisite", dials)
+			}
+			if rep.OK() || len(fakes[left].written) > 0 || len(fakes[right].written) > 0 || rep.StoppedAt != 1 {
+				t.Fatalf("revoked vPC dependency: %+v", rep)
+			}
+		})
+	}
+}
+
+func TestUnprovenLivePeerLinkPreventsFirstCheckpoint(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, old, now string }{
+		{"link down", "Po100  up  ", "Po100  down"},
+		{"mode mismatch", "Enabled", "Disabled"},
+		{"malformed active VLANs", "1,100-101,999", "1,100-101,5000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			b := bundle(t)
+			fakes := switches(t, b)
+			first, _ := b.Item(b.Waves[0].Switches[0].Name)
+			other, _ := b.Item(first.Member.VPCPeer)
+			peer := fakes[other.Plan.Target().Mgmt]
+			peer.health["show vpc brief"] = strings.Replace(peer.health["show vpc brief"], tc.old, tc.now, 1)
+			report := executeBundle(t, b, fakes)
+			if report.OK() || report.StoppedAt != 1 {
+				t.Fatal(report)
+			}
+			for _, sw := range fakes {
+				if len(sw.checkpts)+len(sw.written) != 0 {
+					t.Fatal("unproven peer reached device checkpoint")
+				}
+			}
+		})
+	}
+}

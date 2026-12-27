@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"context"
 	"fmt"
+	"strconv"
 
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/fabric/internal/bootstrap"
 	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/operator"
 )
 
 // checkStorageFlags permits explicit exports but never redirects plans, journals
@@ -51,7 +54,7 @@ func checkStorageFlags(cmd *cobra.Command, layout nboot.Env) error {
 // applyDefaults sets the configured files and directories as the defaults
 // of flags the user did not set. A flag satisfied by the configuration is
 // no longer required.
-func applyDefaults(c *cobra.Command, cfg bootstrap.Config) error {
+func applyDefaults(ctx context.Context, c *cobra.Command, cfg bootstrap.Config) error {
 	shared, byCommand := cfg.Defaults()
 	set := func(name, value string) error {
 		f := c.Flags().Lookup(name)
@@ -79,6 +82,18 @@ func applyDefaults(c *cobra.Command, cfg bootstrap.Config) error {
 	for name, value := range overrides {
 		if err := set(name, value); err != nil {
 			return err
+		}
+	}
+	// An outer operation may impose a tighter limit than either a local
+	// setting or an explicit flag. Keep normal CLI precedence without it.
+	if c.CommandPath() == "fabric collect" {
+		workers, err := c.Flags().GetInt("parallel")
+		if err != nil {
+			return err
+		}
+		if bootstrap.ValidateParallel(workers) == nil {
+			workers = operator.LimitParallel(ctx, workers, cfg.Parallel)
+			return c.Flag("parallel").Value.Set(strconv.Itoa(workers))
 		}
 	}
 	return nil

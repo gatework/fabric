@@ -26,13 +26,23 @@ func Project(ctx context.Context, c capture.Capture) (wire.Projection, error) {
 // ProjectTables additionally returns the decoded tables used by the public
 // location index. A later failed read supersedes all earlier successful rows.
 func ProjectTables(ctx context.Context, c capture.Capture) (wire.Projection, device.State, error) {
+	p, sw, err := ProjectSwitch(ctx, c)
+	if err != nil {
+		return wire.Projection{}, device.State{}, err
+	}
+	return p, sw.State, nil
+}
+
+// ProjectSwitch returns the already parsed overlay for private domain indexing.
+// The caller may add further receipt-bound observations before publishing it.
+func ProjectSwitch(ctx context.Context, c capture.Capture) (wire.Projection, *device.Switch, error) {
 	if !c.Host.IsValid() {
-		return wire.Projection{}, device.State{}, errors.New("fabric: missing projection identity")
+		return wire.Projection{}, nil, errors.New("fabric: missing projection identity")
 	}
 	sw := &device.Switch{Mgmt: c.Host}
 	facts, err := projectOverlay(ctx, c, sw)
 	if err != nil {
-		return wire.Projection{}, device.State{}, err
+		return wire.Projection{}, nil, err
 	}
 	s := wire.Snapshot{Kind: wire.Fabric}
 	steps := make(map[evidence.Dimension]int)
@@ -77,7 +87,7 @@ func ProjectTables(ctx context.Context, c capture.Capture) (wire.Projection, dev
 		})
 	}
 	if err := ctx.Err(); err != nil {
-		return wire.Projection{}, device.State{}, err
+		return wire.Projection{}, nil, err
 	}
-	return wire.NewProjection(s, steps, absent), sw.State, nil
+	return wire.NewProjection(s, steps, absent), sw, nil
 }

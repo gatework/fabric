@@ -1,5 +1,7 @@
 # Fabric 的 MCP 能力与验收
 
+AI 的字段授权、分页与固定批次风险查询见[原子运维指南](atomic-operations.md)。以下环境级入口保留给具备相应权限的工作流。设备范围受限的查询使用新版原子操作。
+
 需要检查一次采集中的单机 VNI、邻居或转发表时，使用 `fabric.model`。需要评估多个交换机之间的连通性时，使用 `locate`、`path` 或 `topology`。固定采集模型提供当时观测到的事实，不计算意图偏差，也不产生变更计划。
 
 ## 从采集到操作目录
@@ -28,6 +30,8 @@
 | `nve_peers` | NVE 接口、VTEP 对端地址、运行状态 | 地址不含本地区域标识 |
 | `bgp` | EVPN 对端、AS 号、会话是否建立、已收前缀数 | 会话未建立时不推断前缀数为零 |
 | `port_channels` | 聚合接口、状态、成员总数、已捆绑数 | 成员总数与实际承载流量的数量分别保留 |
+| `interfaces`、`vpc`、`ospf`、`cdp` | 接口、vPC、邻接及发现记录 | 只返回允许的结构化字段 |
+| `mac_ips`、`l2routes`、`config` | EVPN 绑定、二层路由及配置摘要 | 不提供原始配置 |
 | `mac` | MAC、VLAN、本地端口或远端 VTEP、是否从对端学习 | vPC 对端学习不直接证明本机接入 |
 
 ## 预览和刷新
@@ -87,46 +91,56 @@
 
 ## 操作与权限全表
 
-该版本 Fabric 的两个注册入口各有 52 项声明。下表省略每个操作的 `fabric.` 前缀。实际可调用范围由服务目录和授权决定，`operator_cli` 项只给出人工操作路径。
+当前 Fabric 目录声明 67 项操作。下表省略 `fabric.` 前缀，条目来自 [managed_access.go](../operator/managed_access.go)。实际返回的目录由传输、身份与授权共同决定。`operator_cli` 仅提供人工操作路径。对旧报告和跨域接口还需核对明文字段授权。
 
-资源类操作预览与 `.save` 分开授权。检查和容量查询面向已有观测。配置备份、工件解析和变更回执详情需要敏感读取权限。恢复计划同时需要核实与规划权限。
+`device_filter` 表示在分页和汇总前应用设备范围。固定证据的补采预览只解析目标与维度。`refresh` 另验采集范围和许可。计划保存和回滚计划都需要显式 `save`。完整示例见[原子运维](atomic-operations.md)。
 
-### 25 项 · 权限 `read` · 效果 `read` · 范围 `environment`
+### 1 项 · 权限 `collect` · 效果 `collect` · 范围 `observation`
 
-- `assign`、`cache.status`、`capacity`、`check`、`collect.preview`、`collections`、`diff`
-- `impact`、`locate`、`members`、`model`、`network.add`、`network.remove`、`path`
-- `port.free`、`port.release`、`reproject`、`snapshot.list`、`status`、`switch.add`、`switch.remove`、`switch.show`
-- `template.list`、`tenant.add`、`topology`
+- `refresh`
+
+### 2 项 · 权限 `collect` · 效果 `collect` · 范围 `environment`
+
+- `cache.import`、`collect`
+
+### 2 项 · 权限 `operator_cli` · 效果 `operator_cli` · 范围 `environment`
+
+- `change.apply`、`settings.import`
+
+### 12 项 · 权限 `plan+save` · 效果 `plan+save` · 范围 `environment`
+
+- `adopt`、`assign.save`、`baseline.derive`、`change.plan`、`network.add.save`、`network.remove.save`
+- `port.release.save`、`switch.add.save`、`switch.day0`、`switch.remove.save`、`template`、`tenant.add.save`
+
+### 15 项 · 权限 `read` · 效果 `read` · 范围 `device_filter`
+
+- `collect.preview`、`collections`、`diagnose`、`endpoint.attachments`、`evidence.explain`、`evpn.route`
+- `fact.list`、`nve.peer`、`object.resolve`、`relation.list`、`risk.compare`、`risk.evaluate`
+- `risk.list`、`segment.inspect`、`vpc.inspect`
+
+### 1 项 · 权限 `plan` · 效果 `plan` · 范围 `device_filter`
+
+- `change.preview`
+
+### 24 项 · 权限 `read` · 效果 `read` · 范围 `environment`
+
+- `assign`、`cache.status`、`capacity`、`check`、`current`、`diff`
+- `impact`、`locate`、`members`、`model`、`network.add`、`network.remove`
+- `path`、`port.free`、`port.release`、`reproject`、`snapshot.list`、`status`
+- `switch.add`、`switch.remove`、`switch.show`、`template.list`、`tenant.add`、`topology`
 
 ### 8 项 · 权限 `sensitive_read` · 效果 `read` · 范围 `environment`
 
-- `backup`、`cache.import.preview`、`change.show`、`parse`、`settings.import.preview`、`settings.show`、`settings.validate`
-- `snapshot.show`
-
-### 3 项 · 权限 `collect` · 效果 `collect` · 范围 `environment`
-
-- `cache.import`、`collect`、`refresh`
-
-### 1 项 · 权限 `plan` · 效果 `plan` · 范围 `environment`
-
-- `change.plan`
-
-### 11 项 · 权限 `plan+save` · 效果 `plan` · 范围 `environment`
-
-- `adopt`、`assign.save`、`baseline.derive`、`network.add.save`、`network.remove.save`、`port.release.save`、`switch.add.save`
-- `switch.day0`、`switch.remove.save`、`template`、`tenant.add.save`
+- `backup`、`cache.import.preview`、`change.show`、`parse`、`settings.import.preview`、`settings.show`
+- `settings.validate`、`snapshot.show`
 
 ### 1 项 · 权限 `verify` · 效果 `verify` · 范围 `receipt`
 
 - `change.verify`
 
-### 1 项 · 权限 `verify+plan` · 效果 `verify+plan` · 范围 `environment`
+### 1 项 · 权限 `verify+plan+save` · 效果 `verify+plan+save` · 范围 `environment`
 
 - `change.rollback_plan`
-
-### 2 项 · 权限 `operator_cli` · 效果 `operator_cli` · 范围 `environment`
-
-- `change.apply`、`settings.import`
 
 ## 离线验收
 

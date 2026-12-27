@@ -11,6 +11,7 @@ import (
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/term"
 
+	"github.com/gatework/fabric/internal/app"
 	"github.com/gatework/fabric/internal/assure"
 	"github.com/gatework/fabric/internal/endpoint"
 	inventory "github.com/gatework/fabric/internal/fleet"
@@ -21,6 +22,7 @@ import (
 func newPath(e env) *cobra.Command {
 	var ff fleetReadFlags
 	var src, dst endpoint.Scope
+	var srcVLAN, dstVLAN, srcVNI, dstVNI string
 	var asJSON bool
 	c := &cobra.Command{
 		Use:   "path 源 目的",
@@ -29,7 +31,18 @@ func newPath(e env) *cobra.Command {
 			"然后逐跳验证：接入端口与 VLAN 放行 → L2VNI/网关 SVI/L3VNI → 入口 VTEP 的 EVPN 路由与下一跳 → NVE 对端 → 两端上行与 ECMP → 目的端口，回程同样验证。\n" +
 			"路径完整时退出码为 0。",
 		Example: "  fabric path 10.150.93.71 10.150.99.193\n  fabric path e43d.1a1b.d556 10.248.8.10",
-		Args:    cobra.ExactArgs(2),
+		Args: cobra.MatchAll(cobra.ExactArgs(2), func(_ *cobra.Command, args []string) error {
+			var err error
+			src, err = app.LocationScope(args[0], src.Region, src.VRF, srcVLAN, srcVNI)
+			if err != nil {
+				return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
+			}
+			dst, err = app.LocationScope(args[1], dst.Region, dst.VRF, dstVLAN, dstVNI)
+			if err != nil {
+				return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
+			}
+			return nil
+		}),
 		RunE: ff.query(e, nil, func(cmd *cobra.Command, args []string, fleet *inventory.Fleet) error {
 			t, err := assure.PathFabric(fleet).TraceIn(args[0], args[1], src, dst)
 			switch {
@@ -73,6 +86,10 @@ func newPath(e env) *cobra.Command {
 	c.Flags().StringVar(&dst.Region, "dst-region", "", "目的区域")
 	c.Flags().StringVar(&src.VRF, "src-vrf", "", "源 VRF")
 	c.Flags().StringVar(&dst.VRF, "dst-vrf", "", "目的 VRF")
+	c.Flags().StringVar(&srcVLAN, "src-vlan", "", "源 VLAN")
+	c.Flags().StringVar(&dstVLAN, "dst-vlan", "", "目的 VLAN")
+	c.Flags().StringVar(&srcVNI, "src-vni", "", "源 VNI")
+	c.Flags().StringVar(&dstVNI, "dst-vni", "", "目的 VNI")
 	c.Flags().BoolVar(&asJSON, "json", false, "输出 JSON")
 	return c
 }

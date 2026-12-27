@@ -466,3 +466,43 @@ func TestCollectDimensionsUsesOnlyPlannedCommands(t *testing.T) {
 		t.Fatalf("unexpected probe count %d: %v", len(c.Outputs), err)
 	}
 }
+
+func TestVerifyStartupRequiresMatchingReadOnlyEvidence(t *testing.T) {
+	t.Parallel()
+	const running = "hostname leaf\r\n"
+	procedure, err := connector.SaveDigest(cisco.NewNXOS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := nxos.ParseConfig(t.Context(), running)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, startup string
+		ok            bool
+	}{
+		{"match", "!Command: show startup-config\r\n" + running, true},
+		{"different configuration", running + "feature ospf\r\n", false},
+		{"different device", "hostname other\r\n", false},
+		{"missing", "", false},
+		{"unsupported", "% Invalid command\r\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dial, d := scriptedLeaf(t, reply(nxos.RunningConfig, running), reply(nxos.StartupConfig, tc.startup))
+			err := netconnector.New(dial, d).VerifyStartup(t.Context(), evidence.Digest(cfg.Fingerprint), procedure)
+			if (err == nil) != tc.ok {
+				t.Fatalf("startup verification = %v, want success=%v", err, tc.ok)
+			}
+		})
+	}
+	dial, d := scriptedLeaf(t)
+	if err := netconnector.New(dial, d).VerifyStartup(t.Context(), evidence.Digest(cfg.Fingerprint), evidence.DigestString("changed")); failure.Primary(err) != failure.CodeDrifted {
+		t.Fatalf("changed procedure: %v", err)
+	}
+	dial, d = scriptedLeaf(t, reply(nxos.RunningConfig, running))
+	if err := netconnector.New(dial, d).VerifyStartup(t.Context(), evidence.DigestString("changed"), procedure); !errors.Is(err, change.ErrDrifted) {
+		t.Fatalf("changed running state: %v", err)
+	}
+}

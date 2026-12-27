@@ -68,8 +68,11 @@ func (g *guard) authorize(perm authz.Permission) func(ndevice.Device) error {
 // inventory member between the checkpoint and a command stops delivery.
 func (g *guard) recheck(ctx context.Context, e env, b *review.Bundle, policyPath string, perm authz.Permission) func(ndevice.Device) error {
 	peers := make(map[netip.Addr]ndevice.Device)
+	items := b.IndexItems()
 	for _, it := range b.Items {
-		if it.Peer != nil {
+		if peer := items[it.Member.VPCPeer]; peer != nil {
+			peers[it.Plan.Target().Mgmt] = peer.Plan.Target().Clone()
+		} else if it.Peer != nil {
 			peers[it.Plan.Target().Mgmt] = it.Peer.Device.Clone()
 		}
 	}
@@ -98,8 +101,8 @@ func (g *guard) recheck(ctx context.Context, e env, b *review.Bundle, policyPath
 		if err := now.authorize(perm)(d); err != nil {
 			return err
 		}
-		// Access repairs use the unchanged peer as a live prerequisite.
-		// Its permission can be withdrawn independently of the writer.
+		// View permission can be withdrawn even if both members remain
+		// authorized for deployment. Use the freshly loaded policy here.
 		if peer, ok := peers[d.Mgmt]; ok {
 			if err := now.authorize(authz.PermView)(peer); err != nil {
 				return err

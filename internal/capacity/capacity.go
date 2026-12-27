@@ -1,9 +1,11 @@
 package capacity
 
 import (
+	"cmp"
 	"math"
 	"math/bits"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/gatework/fabric"
@@ -59,23 +61,62 @@ func (s Switch) All() []Usage { return []Usage{s.VLANs, s.Ports, s.MACs, s.NVEPe
 
 // Region is one region's capacity.
 type Region struct {
-	Name     string   `json:"name"`
-	Pools    []Usage  `json:"pools"`
-	Switches []Switch `json:"switches"`
+	Name               string   `json:"name"`
+	Pools              []Usage  `json:"pools"`
+	Switches           []Switch `json:"switches"`
+	SwitchesTotal      int      `json:"switches_total"`
+	SwitchesOmitted    int      `json:"switches_omitted"`
+	SwitchesIncomplete int      `json:"switches_incomplete"`
+	SwitchesAtLimit    int      `json:"switches_at_limit"`
 }
 
 // Compute measures a region. intent may be nil, which skips the pools.
 func Compute(name string, intent *fabric.Region, switches []*device.Switch, lim Limits) Region {
-	r := Region{Name: name}
+	r := Region{Name: name, SwitchesTotal: len(switches)}
 	if intent != nil {
 		r.Pools = pools(intent, switches)
 	}
 	for _, sw := range switches {
-		if sw.Config != nil {
-			r.Switches = append(r.Switches, scale(sw, lim))
+		if sw.Config == nil {
+			r.SwitchesIncomplete++
+			continue
 		}
+		s := scale(sw, lim)
+		if s.Ports.Used < 0 || s.MACs.Used < 0 || sw.Role.VTEP() && s.NVEPeers.Used < 0 {
+			r.SwitchesIncomplete++
+		}
+		if peak(s) >= 1 {
+			r.SwitchesAtLimit++
+		}
+		r.Switches = append(r.Switches, s)
 	}
 	return r
+}
+
+// Top keeps all regional summaries, including evidence gaps and exhausted
+// switches outside the visible portion. Ties are stable across acquisitions.
+func Top(regions []Region, n int) []Region {
+	out := slices.Clone(regions)
+	for i, r := range out {
+		rows := slices.Clone(r.Switches)
+		slices.SortStableFunc(rows, func(a, b Switch) int {
+			return cmp.Or(cmp.Compare(peak(b), peak(a)), cmp.Compare(a.Name, b.Name))
+		})
+		count := min(max(n, 0), len(rows))
+		out[i].SwitchesOmitted = max(r.SwitchesTotal, len(rows)) - count
+		out[i].Switches = rows[:count:count]
+	}
+	return out
+}
+
+func peak(s Switch) float64 {
+	best := -1.0
+	for _, u := range s.All() {
+		if u.Total > 0 && u.Used >= 0 {
+			best = max(best, float64(u.Used)/float64(u.Total))
+		}
+	}
+	return best
 }
 
 func scale(sw *device.Switch, lim Limits) Switch {

@@ -15,6 +15,7 @@ import (
 	"github.com/gatework/netops/v2/change"
 	ndevice "github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/store"
 	"github.com/gatework/netops/v2/store/journal"
 
@@ -60,13 +61,13 @@ func ReadReport(ctx context.Context, root string, a *journal.Attempt, b *review.
 	if err != nil {
 		return rep, err
 	}
-	if a.Plan != b.ID {
+	if a == nil || b == nil || a.Plan != b.ID {
 		return rep, review.ErrTampered
 	}
 	err = st.ReadJSON(ctx, ReportPath(st.Root(), a.ID), 0, &rep)
 	if err == nil {
-		if rep.Attempt != a.ID || rep.Bundle != a.Plan {
-			return rep, review.ErrTampered
+		if err := validateReport(ctx, a, b, rep); err != nil {
+			return Report{}, err
 		}
 		return rep, nil
 	}
@@ -100,6 +101,59 @@ func ReadReport(ctx context.Context, root string, a *journal.Attempt, b *review.
 		}
 	}
 	return rep, nil
+}
+
+// A completed summary is a projection of the per-device journal. Check every
+// member before showing any result, including a claimed skip or refusal.
+func validateReport(ctx context.Context, a *journal.Attempt, b *review.Bundle, rep Report) error {
+	if rep.Attempt != a.ID || rep.Bundle != a.Plan {
+		return review.ErrTampered
+	}
+	refused := !rep.Decision.Allowed || len(rep.Denied) > 0
+	if refused && len(rep.Results) != 0 || !refused && len(rep.Results) != len(b.Items) {
+		return review.ErrTampered
+	}
+	results := make(map[string]SwitchResult, len(rep.Results))
+	for _, r := range rep.Results {
+		results[r.Switch] = r
+	}
+	items := b.IndexItems()
+	for _, w := range b.Waves {
+		for _, member := range w.Switches {
+			it := items[member.Name]
+			r, found := results[member.Name]
+			if it == nil || !refused && (!found || r.Mgmt != it.Mgmt || r.Wave != w.Index) {
+				return review.ErrTampered
+			}
+			if err := validateMember(ctx, a, it, r, refused); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateMember(ctx context.Context, a *journal.Attempt, it *review.Item, r SwitchResult, refused bool) error {
+	rec, err := a.Record(ctx, it.Plan.Meta().ID, it.Plan.Target().ID)
+	if errors.Is(err, journal.ErrNotFound) {
+		// A gate, lease or preflight can fail before Begin.
+		if refused || withoutExecution(r) {
+			return nil
+		}
+		return review.ErrTampered
+	}
+	if err != nil {
+		return err
+	}
+	if refused || !matchesReceipt(a.ID, it, r, rec) {
+		return review.ErrTampered
+	}
+	return nil
+}
+
+func withoutExecution(r SwitchResult) bool {
+	return (r.Outcome == OutcomeSkipped || r.Outcome == OutcomeFailed || r.Outcome == OutcomeUncertain) &&
+		r.Record == nil && r.SaveReceipt == nil && !r.Saved && r.Checkpoint == "" && r.CheckpointFingerprint == ""
 }
 
 func samePlanTarget(it *review.Item, d ndevice.Device) bool {
@@ -166,6 +220,17 @@ func saved(rec apply.Record) bool {
 	return r != nil && r.Attempted && r.Sent && r.Confirmed && !r.Uncertain && slices.Contains(rec.Steps, apply.Step{Stage: apply.StageSave, Acked: true})
 }
 
+func startupVerified(rec apply.Record) bool {
+	return !rec.Sent() && rec.Status == apply.StatusSatisfied && rec.Observed.Valid() &&
+		rec.SaveReceipt != nil && *rec.SaveReceipt == (apply.SaveReceipt{StartupVerified: true})
+}
+
+func wroteConfiguration(rec apply.Record) bool {
+	return rec.Pending != nil || rec.Acked > 0 || slices.ContainsFunc(rec.Steps, func(step apply.Step) bool {
+		return step.Stage == apply.StageRestore
+	})
+}
+
 func checkpointAcked(rec apply.Record, checkpoint string) bool {
 	return checkpoint != "" && slices.Contains(rec.Steps, apply.Step{Stage: apply.StageCheckpoint, Name: checkpoint, Acked: true})
 }
@@ -174,8 +239,25 @@ func checkpointAcked(rec apply.Record, checkpoint string) bool {
 // checkpoint or startup-save receipt of another execution.
 func matchesReceipt(attempt string, it *review.Item, r SwitchResult, rec apply.Record) bool {
 	reported := r.Record
+	if r.Outcome == OutcomeSkipped || it.SaveProcedure == "" && rec.SaveReceipt != nil {
+		return false
+	}
+	if r.Outcome == OutcomeVerified {
+		if rec.Status != apply.StatusVerified && rec.Status != apply.StatusSatisfied {
+			return false
+		}
+		if it.SaveProcedure != "" && !saved(rec) && !startupVerified(rec) {
+			return false
+		}
+	}
+	if wroteConfiguration(rec) || r.Checkpoint != "" || r.CheckpointFingerprint != "" {
+		if !checkpointAcked(rec, r.Checkpoint) || r.CheckpointFingerprint != string(it.Plan.Baseline()) {
+			return false
+		}
+	}
 	return matchesPlan(attempt, it, rec) && !rec.Unconfirmed && reported != nil && !reported.Unconfirmed && matchesPlan(attempt, it, *reported) &&
-		reported.Started.Equal(rec.Started) &&
+		reported.Started.Equal(rec.Started) && reported.Finished.Equal(rec.Finished) &&
+		reported.Stage == rec.Stage && reported.Failure == rec.Failure && slices.Equal(reported.Diagnostics, rec.Diagnostics) &&
 		reported.Identity.Attempt == rec.Identity.Attempt && reported.Status == rec.Status && reported.Observed == rec.Observed &&
 		reported.Acked == rec.Acked && reflect.DeepEqual(reported.Pending, rec.Pending) && slices.Equal(reported.Commands, rec.Commands) &&
 		reflect.DeepEqual(reported.SaveReceipt, rec.SaveReceipt) && reflect.DeepEqual(r.SaveReceipt, rec.SaveReceipt) &&
@@ -201,7 +283,7 @@ func Verify(ctx context.Context, root string, b *review.Bundle, rep Report, a *j
 	out := make([]Verification, 0, len(b.Items))
 	// A reconstructed report may lack a gate decision. Explicit refusals
 	// always take precedence, including on interrupted attempts.
-	eligible := len(members) == len(rep.Results) && (rep.Decision.Allowed || rep.Interrupted) && len(rep.Decision.Refusals) == 0 &&
+	eligible := len(members) == len(rep.Results) && len(members) == len(b.Items) && (rep.Decision.Allowed || rep.Interrupted) && len(rep.Decision.Refusals) == 0 &&
 		len(rep.Denied) == 0 && len(b.Refused) == 0 && a.Plan == b.ID && rep.Bundle == b.ID && a.ID == rep.Attempt
 	ok := eligible && len(b.Items) > 0
 	for _, it := range b.Items {
@@ -226,8 +308,7 @@ func verifySwitch(ctx context.Context, root string, b *review.Bundle, it *review
 	if err != nil {
 		return err
 	}
-	wrote := rec.Pending != nil || rec.Acked > 0 || slices.ContainsFunc(rec.Steps, func(step apply.Step) bool { return step.Stage == apply.StageRestore })
-	if !matchesReceipt(a.ID, it, r, rec) || !wrote && rec.Status != apply.StatusSatisfied || r.Saved && !b.Save {
+	if !matchesReceipt(a.ID, it, r, rec) || !wroteConfiguration(rec) && !runningSatisfied(rec) || r.Saved && !b.Save {
 		return review.ErrTampered
 	}
 	addr, err := netip.ParseAddr(it.Mgmt)
@@ -256,7 +337,9 @@ func verifySwitch(ctx context.Context, root string, b *review.Bundle, it *review
 	if err := verifyHealth(b, it, *before, after); err != nil {
 		return err
 	}
-	if b.Save && wrote && !r.Saved {
+	// A missing save ACK can only be resolved by fresh independent evidence.
+	// Never promote a past read-only comparison into a save receipt.
+	if b.Save && !r.Saved && !startupMatches(ctx, sw, rec.Observed, it.SaveProcedure) {
 		return fmt.Errorf("running configuration verified; startup save unconfirmed")
 	}
 	return nil
@@ -277,10 +360,18 @@ func verifyHealth(b *review.Bundle, it *review.Item, before, after rollout.Healt
 	return nil
 }
 
+// A failed read-only startup comparison still proves the running state
+// satisfied the plan. It authorizes no writes and can be rechecked later.
+func runningSatisfied(rec apply.Record) bool {
+	return !rec.Sent() && (rec.Status == apply.StatusSatisfied ||
+		rec.Status == apply.StatusFailed && rec.Stage == apply.StageSave && rec.Failure == failure.CodeUnconfirmed &&
+			rec.Observed.Valid() && rec.SaveReceipt != nil && *rec.SaveReceipt == (apply.SaveReceipt{}))
+}
+
 // verifiedBefore checks the current configuration and returns the health
 // baseline bound to the same execution. A no-op has no native checkpoint.
 func verifiedBefore(ctx context.Context, root string, a *journal.Attempt, it *review.Item, r SwitchResult, rec apply.Record, cfg *device.Config) (*rollout.Health, error) {
-	if rec.Status == apply.StatusSatisfied && !rec.Sent() {
+	if runningSatisfied(rec) {
 		if ready, err := it.Plan.Precheck(cfg); err != nil || ready != change.Satisfied {
 			return nil, change.ErrUnverified
 		}
