@@ -21,6 +21,17 @@ import (
 
 // StoredFleetReader binds an offline reader to one consistent database generation.
 func StoredFleetReader(ctx context.Context, layout nboot.Env, profile nboot.Environment, targets []nd.Device, dims []evidence.Dimension, legacy inventory.Collector) (inventory.Collector, error) {
+	boundaries, err := LoadBoundaries(ctx, layout, profile.Name)
+	if err != nil {
+		return nil, err
+	}
+	readLegacy := func(ctx context.Context, d nd.Device) (inventory.Observation, error) {
+		obs, err := legacy(ctx, d)
+		if invalid := boundaries.Check(d, obs.Capture); invalid != nil {
+			return inventory.Observation{}, invalid
+		}
+		return obs, err
+	}
 	path, err := environment.Path(layout.DatabaseTarget(profile.Name), layout.EnvironmentName(&profile))
 	if err != nil {
 		return nil, err
@@ -35,7 +46,7 @@ func StoredFleetReader(ctx context.Context, layout nboot.Env, profile nboot.Envi
 	}
 	members, err := environment.CurrentMembersFor(environment.WithPrivateEnvironment(ctx, layout.EnvironmentName(&profile)), path, "fabric", targets, dims, commands...)
 	if errors.Is(err, fs.ErrNotExist) {
-		return legacy, nil
+		return readLegacy, nil
 	}
 	if err != nil {
 		return nil, err
@@ -47,25 +58,40 @@ func StoredFleetReader(ctx context.Context, layout nboot.Env, profile nboot.Envi
 	return func(ctx context.Context, d nd.Device) (inventory.Observation, error) {
 		row, ok := byKey[cache.DeviceKey(d, d.Labels["view"])]
 		if !ok {
-			return legacy(ctx, d)
+			return readLegacy(ctx, d)
 		}
 		if row.Err != nil {
 			return inventory.Observation{}, row.Err
 		}
+		if invalid := boundaries.Check(d, row.Capture); invalid != nil {
+			return inventory.Observation{}, invalid
+		}
 		m := StoredMember{row.Member}
 		ob, err := inventory.ReadObservation(ctx, d, dims, m, nil, cache.Policy{Mode: cache.ModeOffline, DefaultTTL: profile.RuntimeTTL, TTL: map[evidence.Dimension]time.Duration{device.DimConfig: profile.ConfigTTL}})
-		// Refresh describes selected commands. Retain the original publication
-		// and merge outcomes, which a successful read alone cannot establish.
-		if r := ob.Freshness.Receipt; r != nil {
-			r.BatchStored, r.Stored = m.Receipt.BatchStored, m.Receipt.Stored
-			r.Snapshot = slices.Clone(m.Receipt.Snapshot)
-			r.CloseFailure, r.StorageFailure = m.Receipt.CloseFailure, m.Receipt.StorageFailure
-		}
-		if m.Receipt.Failure != "" {
-			ob.Freshness.Failure = m.Receipt.Failure
-		}
+		ob.BatchID = row.CollectionID
+		restoreReceipt(&ob.Freshness, m.Receipt)
 		return ob, err
 	}, nil
+}
+
+// restoreReceipt keeps publication failures distinct from replay failures.
+func restoreReceipt(f *cache.Freshness, published cache.Receipt) {
+	// Refresh describes selected commands. Retain the original publication
+	// and merge outcomes, which a successful read alone cannot establish.
+	if r := f.Receipt; r != nil {
+		r.BatchStored, r.Stored = published.BatchStored, published.Stored
+		r.Snapshot = slices.Clone(published.Snapshot)
+		r.CloseFailure, r.StorageFailure = published.CloseFailure, published.StorageFailure
+		if published.Source == cache.SourceFallback || published.Source == cache.SourceUnavailable {
+			r.Source = published.Source
+		}
+		if published.Identity == cache.IdentityMismatch {
+			r.Identity = cache.IdentityMismatch
+		}
+	}
+	if published.Failure != "" {
+		f.Failure = published.Failure
+	}
 }
 
 // StoredMember adapts one committed collection member for read-only replay.

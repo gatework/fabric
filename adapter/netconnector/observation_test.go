@@ -457,3 +457,12 @@ func TestManagedQueryPreservesVerifiedArchiveIdentity(t *testing.T) {
 		t.Fatalf("missing verified refresh: %v, %+v", err, saved.Proof())
 	}
 }
+
+func TestCollectDimensionsUsesOnlyPlannedCommands(t *testing.T) {
+	t.Parallel()
+	dialer, d := scriptedLeaf(t, reply(nxos.RunningConfig, "hostname leaf\r\n"), reply("show interface brief", "Ethernet VLAN Type Mode Status Reason Speed Port\r\n"))
+	c, err := netconnector.New(dialer, d).CollectDimensions(t.Context(), []evidence.Dimension{device.DimVPC, device.DimInterfaces}, false)
+	if err != nil || len(c.Outputs) != 2 || c.Outputs[0].Command != nxos.RunningConfig || c.Outputs[1].Command != "show interface brief" {
+		t.Fatalf("unexpected probe count %d: %v", len(c.Outputs), err)
+	}
+}

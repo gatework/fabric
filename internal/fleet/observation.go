@@ -19,8 +19,27 @@ import (
 
 // Observation carries only the evidence chosen for the requested dimensions.
 type Observation struct {
+	// BatchID names an immutable environment publication, not a device session.
+	BatchID   string
 	Capture   capture.Capture
 	Freshness cache.Freshness
+}
+
+// FailedReceipt reports gaps in the collection itself, even if a later
+// replay successfully decoded the selected command bodies. Individual
+// dimensions still require their own coverage and freshness checks.
+func FailedReceipt(r *cache.Receipt) bool {
+	if r == nil || r.Failure != "" || r.StorageFailure != "" || r.CloseFailure != "" {
+		return true
+	}
+	return r.Source == cache.SourceFallback || r.Source == cache.SourceUnavailable ||
+		r.Identity == cache.IdentityMismatch
+}
+
+// DegradedReceipt also rules out unverified identities for conclusions.
+// A standalone legacy read can display an unattested archived observation.
+func DegradedReceipt(r *cache.Receipt) bool {
+	return FailedReceipt(r) || r.Identity != "" && r.Identity != cache.IdentityMatched
 }
 
 // ReadObservation lets NetOps select the configuration first. Its answer
@@ -185,4 +204,32 @@ func oldestAnswer(c capture.Capture) time.Time {
 		}
 	}
 	return at
+}
+
+// RuntimeSkewed compares sampling times, never publication time. Configuration has a separate TTL.
+func (f *Fleet) RuntimeSkewed() bool {
+	var first, last time.Time
+	for _, m := range f.Freshness {
+		if m.Receipt == nil {
+			continue
+		}
+		for _, d := range m.Receipt.Dimensions {
+			if d.Dimension == device.DimConfig {
+				continue
+			}
+			for _, c := range d.Commands {
+				t := c.ObservedAt
+				if t.IsZero() || c.Failure != "" {
+					continue
+				}
+				if first.IsZero() || t.Before(first) {
+					first = t
+				}
+				if t.After(last) {
+					last = t
+				}
+			}
+		}
+	}
+	return last.Sub(first) > 5*time.Minute
 }

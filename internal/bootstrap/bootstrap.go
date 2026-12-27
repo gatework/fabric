@@ -151,13 +151,13 @@ func Switch(addr netip.Addr) ndevice.Device {
 }
 
 // Collector returns the collection dialer.
-func (s SSH) Collector(c Credentials) (inventory.Collector, error) {
+func (s SSH) Collector(c Credentials, dims []evidence.Dimension, includeVRF bool) (inventory.Collector, error) {
 	d, err := s.connector(c, true)
 	if err != nil {
 		return nil, err
 	}
 	return func(ctx context.Context, target ndevice.Device) (inventory.Observation, error) {
-		c, err := netconnector.New(d, target).CollectCapture(ctx)
+		c, err := netconnector.New(d, target).CollectDimensions(ctx, dims, includeVRF)
 		return inventory.Observation{Capture: c}, err
 	}, nil
 }

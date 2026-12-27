@@ -16,7 +16,7 @@
 
 | 能力 | 命令 | 说明 |
 |---|---|---|
-| 采集 | `fabric collect` | 逐台保存验证过的配置和按需读取的运行态回显，分别报告快照合并和批次发布结果 |
+| 采集 | `fabric collect --all` | 逐台保存验证过的配置和按需读取的运行态回显，分别报告快照合并和批次发布结果 |
 | 交换机详情 | `fabric switch show <名称>` | 健康评分、上行/下联与互联明细、OSPF 与 BGP EVPN 会话（按对端名称）、NVE、vPC、聚合、本机发现；长表只列异常，`-v` 显示全部 |
 | 变更对比 | `fabric diff --from <旧快照>` | 两次采集之间变了什么：逐台配置变更（按配置块，敏感值遮蔽）与运行状态变化（端口、OSPF、BGP EVPN、NVE、终端迁移） |
 | 路径追踪 | `fabric path <源> <目的>` | 两个终端（MAC/IP）间的转发路径：二层桥接 / 三层路由 / 跨 VRF；双向逐跳验证端口、VNI、网关、EVPN 路由与下一跳、NVE 对端、ECMP，指出断点 |
@@ -113,9 +113,21 @@ fabric change --apply ROLLBACK_PLAN_ID --confirm ROLLBACK_PLAN_ID
 
 固定快照支持按清单属性、意图中的 `labels` 和主机别名选择设备。例如，`fabric diff --from OLD_ID --snapshot NEW_ID --select label:rack=blue` 对两份快照使用同一选择条件。
 
-`check`、`backup` 和 `status` 可用 `--fail-on high` 在高危及以上发现时返回 3，证据不完整时优先返回 1。`--severity` 控制检查报告显示的级别。采集并发可在设置中填写 `parallel`，命令行 `--parallel` 优先。`fabric collect --max-age 5m` 可复用同一环境、设备和逻辑视图上完整且未超过五分钟的已存观测；缺少有效观测时才采集该设备。默认重新采集。`fabric diff --environment lab --from SNAPSHOT_ID` 用旧快照与环境已存观测比较，使用 `--snapshot CURRENT_ID` 可固定两端。联机检查的 `--region`、`--switch` 在建立会话前限制目标。每次采集的输出目录包含 `collection.json`，记录各目标的完成状态。
+### 按设备和维度采集
 
-`fabric collect --json` 返回 `result.collection_id`。私有环境库按设备保存 `gatework.observation.v2`，供 SWTele 按该 ID 读取。投影记录每个维度对应的原始命令序号和观察时间，保留缺失、失败以及配置已确认该功能未启用的区别。重复命令以最后一次响应为准。公开位置索引与私有投影复用同一次解码。
+先用 `--dry-run` 查看 `result.targets` 和 `result.plan`，再按已授权范围执行。只有确实要采集全部设备时才用 `--all`。省略 `--dimension` 会请求所有适用维度与可选 VRF 信息。
+
+```sh
+fabric collect --environment lab --all --dry-run --json
+fabric collect --environment lab --select 192.0.2.11 --select 192.0.2.12 --dimension bgp_evpn --dimension interfaces --dry-run --json
+fabric collect --environment lab --select 192.0.2.11 --dimension configuration --json
+```
+
+自动化脚本应同时检查 `committed`、`collection_id`、`failed` 和 `delivery_failures`。详见[采集与复验迁移说明](docs/observation-migration.md)和 [MCP 操作说明](docs/mcp-readiness.md)。
+
+`check`、`backup` 和 `status` 可用 `--fail-on high` 在高危及以上发现时返回 3，证据不完整时优先返回 1。`--severity` 控制检查报告显示的级别。采集并发可在设置中填写 `parallel`，命令行 `--parallel` 优先。`fabric collect --all --max-age 5m` 可复用同一环境、设备和逻辑视图上完整且未超过五分钟的已存观测；缺少有效观测时才采集该设备。默认重新采集。`fabric diff --environment lab --from SNAPSHOT_ID` 用旧快照与环境已存观测比较，使用 `--snapshot CURRENT_ID` 可固定两端。联机检查的 `--region`、`--switch` 在建立会话前限制目标。每次采集的输出目录包含 `collection.json`，记录各目标的完成状态。
+
+`fabric collect --all --json` 返回 `result.collection_id`。私有环境库按设备保存 `gatework.observation.v2`，供 SWTele 按该 ID 读取。投影记录每个维度对应的原始命令序号和观察时间，保留缺失、失败以及配置已确认该功能未启用的区别。重复命令以最后一次响应为准。公开位置索引与私有投影复用同一次解码。
 
 意图示例见 [testdata/intent.yaml](testdata/intent.yaml)，整体设计见 [docs/design.md](docs/design.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
 

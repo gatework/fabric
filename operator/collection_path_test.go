@@ -172,10 +172,14 @@ func TestCollectionSelectionInputs(t *testing.T) {
 			continue
 		}
 		fields := op.InputSchema["properties"].(map[string]any)
-		for _, key := range []string{"select", "exclude"} {
+		for _, key := range []string{"select", "exclude", "all", "dimension"} {
 			if _, ok := fields[key]; !ok {
 				t.Errorf("%s missing %q", op.ID, key)
 			}
+		}
+		dims, _ := fields["dimension"].(map[string]any)
+		if dims["type"] != "array" || dims["items"] == nil {
+			t.Fatalf("missing structured dimension schema %v", dims)
 		}
 		found++
 	}

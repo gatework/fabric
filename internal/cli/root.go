@@ -54,17 +54,20 @@ func exit(code int, format string, args ...any) error {
 
 // env abstracts process state for tests.
 type env struct {
-	delivery        *ncli.Delivery
-	linked          bool
-	operatorNetwork string
-	environmentName string
-	collectionID    string
-	sets            map[string]*snapshot.Set // bound immutable sets for this invocation
-	stdin           io.Reader
-	stdout          io.Writer
-	stderr          io.Writer
-	lookup          func(string) (string, bool)
-	credentials     func(context.Context) (bootstrap.Credentials, error)
+	delivery         *ncli.Delivery
+	linked           bool
+	operatorNetwork  string
+	environmentName  string
+	collectionID     string
+	collectionPlan   collectionPlan
+	latest           bool
+	deliveryFailures []string
+	sets             map[string]*snapshot.Set // bound immutable sets for this invocation
+	stdin            io.Reader
+	stdout           io.Writer
+	stderr           io.Writer
+	lookup           func(string) (string, bool)
+	credentials      func(context.Context) (bootstrap.Credentials, error)
 	// environ and home locate fabric.yml and the data directory; empty in
 	// tests, where flags carry everything.
 	environ map[string]string

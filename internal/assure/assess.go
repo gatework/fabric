@@ -74,7 +74,11 @@ func Check(ctx context.Context, req CheckRequest) (check.Report, error) {
 	if len(fabrics) == 0 {
 		return check.Report{}, fmt.Errorf("workflow: no region %q", req.Region)
 	}
-	return assessAll(ctx, a, fabrics)
+	rep, err := assessAll(ctx, a, fabrics)
+	if err == nil && req.Previous != nil {
+		rep.Transitions, err = compareObservations(ctx, a, req, rep)
+	}
+	return rep, err
 }
 
 // assessAll runs fabric and switch catalogs concurrently; rules are pure,

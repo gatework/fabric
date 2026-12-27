@@ -92,8 +92,9 @@ func fabricSubject(f *Fabric) assess.Subject { return assess.NewSubject("region"
 
 // Report is the assessment of every fabric and switch.
 type Report struct {
-	Fabrics  map[string]assess.Assessment `json:"fabrics"`
-	Switches map[string]assess.Assessment `json:"switches"`
+	Transitions []assess.Transition          `json:"transitions,omitempty"`
+	Fabrics     map[string]assess.Assessment `json:"fabrics"`
+	Switches    map[string]assess.Assessment `json:"switches"`
 }
 
 // Findings returns every finding, fabric findings first, in name order.

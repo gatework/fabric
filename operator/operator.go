@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/gatework/fabric/device"
 	domain "github.com/gatework/fabric/internal/cli"
 	"github.com/gatework/netops/v2/evidence"
 	op "github.com/gatework/netops/v2/operator"
@@ -60,8 +61,8 @@ func tasks() []task {
 		{path: "parse", direct: parseCapture, effect: "read", files: "file", required: "file", flags: "show"},
 		{path: "cache.import", effect: "collect", files: "file", required: "file"},
 		{path: "cache.import", action: "preview", effect: "read", files: "file", required: "file", fixed: []string{"--dry-run"}, description: "预览固定快照导入的成员、类型和摘要。"},
-		{path: "collect", effect: "collect", flags: "configured-members dry-run host max-age parallel", files: "intent"},
-		{path: "collect", action: "preview", effect: "read", flags: "configured-members host", files: "intent", fixed: []string{"--dry-run"}, description: "只列出本次采集的清单目标。"},
+		{path: "collect", effect: "collect", flags: "all configured-members dimension dry-run host max-age parallel", files: "intent"},
+		{path: "collect", action: "preview", effect: "read", flags: "all configured-members dimension host", files: "intent", fixed: []string{"--dry-run"}, description: "预览目标、配置依赖和条件采集维度。"},
 		{path: "settings.show", effect: "read"},
 		{path: "settings.validate", effect: "read", files: "file"},
 		{path: "settings.import", effect: "operator_cli", flags: "replace"},
@@ -149,6 +150,13 @@ func configure(item *op.Operation, s scope, t task) {
 		fields[name] = map[string]any{"type": "string", "minLength": 1, "description": "当前环境 artifacts 中的相对引用"}
 	}
 	maps.Copy(fields, t.fields)
+	if t.path == "collect" {
+		var names []string
+		for _, id := range device.Dimensions() {
+			names = append(names, string(id))
+		}
+		fields["dimension"] = map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": names}, "minItems": 1, "maxItems": len(names), "description": "采集维度。自动包含配置，省略时读取全部及可选 VRF 信息。"}
+	}
 	if t.path == "change" && t.action == "show" {
 		fields["format"] = map[string]any{"type": "string", "enum": []string{"json", "markdown"}, "description": "已执行回执支持原生 Markdown 复盘，计划摘要使用 JSON"}
 	}

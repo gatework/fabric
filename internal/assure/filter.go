@@ -6,6 +6,7 @@ import (
 	"github.com/gatework/fabric/internal/check"
 	inventory "github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/cache"
 )
 
 // FilterCheck keeps the findings about one switch and at or above a
@@ -58,5 +59,35 @@ func FilterCheck(rep check.Report, fleet *inventory.Fleet, only, minSeverity str
 		}
 		out.Switches[name] = keep(name, a, true)
 	}
+	out.Transitions = filterTransitions(rep.Transitions, fleet, key, floor)
 	return out, nil
+}
+
+func filterTransitions(rows []assess.Transition, fleet *inventory.Fleet, key string, floor assess.Severity) []assess.Transition {
+	var out []assess.Transition
+	var identity string
+	if key != "" {
+		for _, m := range fleet.Freshness {
+			if m.Device.Mgmt.String() == key {
+				identity = cache.DeviceKey(m.Device, m.Device.Labels["view"])
+				break
+			}
+		}
+	}
+	for _, t := range rows {
+		for _, v := range []*assess.Observation{t.Before, t.After} {
+			if v == nil || key != "" && v.DeviceKey != identity {
+				continue
+			}
+			if floor != assess.SeverityUnset {
+				severity, err := assess.ParseSeverity(v.Severity)
+				if err != nil || severity < floor {
+					continue
+				}
+			}
+			out = append(out, t)
+			break
+		}
+	}
+	return out
 }

@@ -91,10 +91,14 @@ func Capacity(sw *device.Switch) []Usage {
 }
 
 // Findings returns fabric and switch findings in stable order.
-func (r Report) Findings() []assess.Finding { return check.Report(r).Findings() }
+func (r Report) Findings() []assess.Finding {
+	return check.Report{Fabrics: r.Fabrics, Switches: r.Switches}.Findings()
+}
 
 // Incomplete reports a rule without sufficient evidence or a failed check.
-func (r Report) Incomplete() bool { return check.Report(r).Incomplete() }
+func (r Report) Incomplete() bool {
+	return check.Report{Fabrics: r.Fabrics, Switches: r.Switches}.Incomplete()
+}
 
 // AssessMembers checks the observations against the expected regional roster.
 // Missing members inhibit only the regional rules that depend on their roles.

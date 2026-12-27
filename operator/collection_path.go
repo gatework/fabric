@@ -67,7 +67,7 @@ func TraceCollection(ctx context.Context, req TraceCollectionRequest) (Collectio
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		if m.Receipt.Failure != "" || m.Capture.Empty() {
+		if inventory.DegradedReceipt(&m.Receipt) || m.Capture.Empty() {
 			result.Issues = append(result.Issues, evidence.CollectionGap{Code: "member_incomplete", DeviceKey: m.Receipt.DeviceKey()})
 		}
 		rows = append(rows, batch.Result[inventory.Observation]{Device: m.Device, Value: inventory.Observation{Capture: m.Capture}})

@@ -70,6 +70,13 @@ func Check(w io.Writer, rep check.Report, opt CheckOptions) error {
 	})
 	p := &printer{w: w}
 	p.line("检查结果：%d 条发现，%d 条规则命中", len(rep.Findings()), len(list))
+	if len(rep.Transitions) > 0 {
+		counts := map[string]int{}
+		for _, t := range rep.Transitions {
+			counts[t.State]++
+		}
+		p.line("运行状态对比：新增 %d，持续 %d，已恢复 %d，无法比较 %d", counts["new"], counts["persistent"], counts["resolved"], counts["incomparable"])
+	}
 	for _, g := range list {
 		p.line("")
 		p.line("[%s] %s（%s）%d 条", SeverityName(g.severity), g.title, g.rule, len(g.findings))

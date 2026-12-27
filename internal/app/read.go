@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
+	"slices"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/internal/bootstrap"
@@ -12,6 +14,7 @@ import (
 	"github.com/gatework/netops/v2/batch"
 	nboot "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/collection"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
 	ndinventory "github.com/gatework/netops/v2/inventory"
@@ -23,6 +26,7 @@ var ErrPartial = errors.New("fabric: incomplete device evidence")
 // ReadRequest scopes collection before opening a session or loading cached bodies.
 type ReadRequest struct {
 	Intent         *fabric.Intent
+	Scope          map[netip.Addr]bool
 	Mode           cache.Mode
 	Selector       device.Selector
 	Dimensions     []evidence.Dimension
@@ -43,6 +47,9 @@ func ReadEnvironment(ctx context.Context, layout nboot.Env, profile *nboot.Envir
 	}
 	region, name := q.Region, q.Switch
 	targets := inventory.ScopeInspection(inv.All(), intent, sel, region, name, q.Bits)
+	if q.Scope != nil {
+		targets = slices.DeleteFunc(targets, func(d device.Device) bool { return !q.Scope[d.Mgmt] })
+	}
 	if len(targets) == 0 {
 		empty := inventory.LiveFleet(ctx, intent, q.Bits, nil, false)
 		empty.ExpectDeclared(inv.All(), sel, region, name)
@@ -56,6 +63,13 @@ func ReadEnvironment(ctx context.Context, layout nboot.Env, profile *nboot.Envir
 			}
 		}
 		return nil, fmt.Errorf("所选环境没有匹配的 NX-OS 设备")
+	}
+	// Revalidate the final inventory scope before an online inspection can
+	// open a session, including when the caller did its own preview.
+	if q.Mode != cache.ModeOffline {
+		if err := collection.ValidateTargets(ctx, targets); err != nil {
+			return nil, err
+		}
 	}
 	readDevice := bootstrap.EnvironmentReader(ctx, layout, *profile, inv, q.Mode, dims)
 	if q.Mode == cache.ModeOffline {
@@ -71,10 +85,28 @@ func ReadEnvironment(ctx context.Context, layout nboot.Env, profile *nboot.Envir
 	f := inventory.LiveFleet(ctx, intent, q.Bits, report.Results, q.Compare)
 	f.SourceEnvironment = profile.Name
 	f.ExpectDeclared(inv.All(), sel, region, name)
-	for _, row := range report.Results {
-		if row.State != batch.StateSucceeded {
-			return f, ErrPartial
-		}
+	if incompleteRead(report.Results) || f.RuntimeSkewed() {
+		return f, ErrPartial
 	}
 	return f, nil
+}
+
+// A coordinated read may show every device's latest samples, but must not
+// present a mixture of independent publications as a complete assessment.
+// Live reads and legacy archives have no environment publication identifier.
+func incompleteRead(rows []batch.Result[inventory.Observation]) bool {
+	for _, row := range rows {
+		if row.State != batch.StateSucceeded || row.Value.BatchID != rows[0].Value.BatchID {
+			return true
+		}
+		f := row.Value.Freshness
+		if len(f.Stale) != 0 || f.Failure != "" || inventory.FailedReceipt(f.Receipt) {
+			return true
+		}
+		legacy := len(rows) == 1 && row.Value.BatchID == "" && f.Receipt.Source == cache.SourceStored
+		if !legacy && f.Receipt.Identity == cache.IdentityUnavailable {
+			return true
+		}
+	}
+	return false
 }

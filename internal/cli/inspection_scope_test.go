@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"testing"
 
 	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/collection"
+	"github.com/gatework/netops/v2/device"
 )
 
 func TestEnvironmentCheckScopesConnectionsBeforeCollection(t *testing.T) {
@@ -70,6 +73,18 @@ func TestEnvironmentCheckScopesConnectionsBeforeCollection(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		blocked := errors.New("selection changed")
+		cmd.SetContext(collection.WithTargetGuard(t.Context(), func(selected []device.Device) error {
+			if len(selected) != 1 || selected[0].Mgmt.String() != "127.0.0.1" {
+				t.Fatal("guard did not receive the final inspection scope")
+			}
+			return blocked
+		}))
+		_, denied := environmentFleet(cmd, e, fleetFlags{intent: tc.intent}, ncli.ReadOptions{Environment: "lab", Live: true}, nil)
+		if !errors.Is(denied, blocked) || connections.Load() != int32(i) {
+			t.Fatalf("denied inspection %d: connections %d, err %v", i, connections.Load(), denied)
+		}
+		cmd.SetContext(t.Context())
 		fleet, err := environmentFleet(cmd, e, fleetFlags{intent: tc.intent}, ncli.ReadOptions{Environment: "lab", Live: true}, nil)
 		if err == nil || fleet == nil || len(fleet.Freshness) != 1 || fleet.Freshness[0].Device.Mgmt.String() != "127.0.0.1" || connections.Load() != int32(i+1) {
 			t.Fatalf("query %d: selected %+v; connections %d; err %v", i, fleet, connections.Load(), err)
