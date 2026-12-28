@@ -6,9 +6,11 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/internal/capacity"
 	"github.com/gatework/fabric/internal/check"
 	"github.com/gatework/fabric/observation"
 	"github.com/gatework/netops/v2/assess"
@@ -38,7 +40,9 @@ func (w *indexWriter) control(ctx context.Context, root string, sw *device.Switc
 		}
 		sc := scopeKey{vni: int(v.VNI)}
 		kind := "l3_vni"
-		if v.Layer == "L2" {
+		if v.Layer == "L2" && v.Unconfigured {
+			kind = "l2_vni"
+		} else if v.Layer == "L2" {
 			vlan, err := fabric.ParseVLAN(v.Domain)
 			if err != nil {
 				continue
@@ -55,6 +59,9 @@ func (w *indexWriter) control(ctx context.Context, root string, sw *device.Switc
 		obj := w.object(ctx, d, kind, "", "", sc)
 		w.edge(ctx, d, obj, "placed_on", root)
 		w.fact(ctx, d, obj, "up", v.Up, "")
+		if v.Unconfigured {
+			w.fact(ctx, d, obj, "vlan_configured", false, "")
+		}
 		if v.State == "Up" || v.State == "Down" {
 			w.evaluate(ctx, d, obj, string(check.RuleNVEVNIDown), v.Up)
 		}
@@ -109,36 +116,95 @@ func (w *indexWriter) routing(ctx context.Context, sw *device.Switch, root strin
 
 }
 
+// The archived configuration catalog is immutable, uses only built-in
+// defaults and is shared by all workers. Runtime and scale rules have
+// per-object projections of their own.
+var configEngine = sync.OnceValues(func() (*assess.Engine[*device.Switch], error) {
+	var selected []assess.Rule[*device.Switch]
+	for _, rule := range check.SwitchRules() {
+		if ruleCatalog[string(rule.Meta().ID)].kind == "switch" {
+			selected = append(selected, rule)
+		}
+	}
+	catalog, err := assess.NewCatalog(selected...)
+	if err != nil {
+		return nil, err
+	}
+	return assess.NewEngine(catalog, assess.Policy{}, assess.Options{Partial: true})
+})
+
 func (w *indexWriter) configRules(ctx context.Context, sw *device.Switch, root string) {
 	if !sw.Configured() || w.err != nil {
 		return
 	}
-	a, err := check.NewAssessor(assess.Policy{}, nil)
+	engine, err := configEngine()
 	if err != nil {
 		w.err = err
 		return
 	}
-	// The original switch assessor owns configuration and capacity policy.
-	// Runtime rules below retain their per-peer or per-binding identity.
-	result, err := a.Switch(ctx, sw)
+	result, err := engine.Run(ctx, sw, sw.Coverage)
 	if err != nil {
 		w.err = err
 		return
 	}
-	failed := map[assess.RuleID]bool{}
-	for _, f := range result.Findings {
-		failed[f.Rule] = true
-	}
-	ran := map[assess.RuleID]bool{}
 	for _, r := range result.Rules {
-		ran[r.Rule] = r.State == assess.RuleRan
-	}
-	for _, rule := range check.SwitchRules() {
-		m := rule.Meta()
-		if ruleCatalog[string(m.ID)].kind == "switch" && ran[m.ID] {
-			w.evaluate(ctx, device.DimConfig, root, string(m.ID), !failed[m.ID])
+		if r.State == assess.RuleRan {
+			w.evaluate(ctx, device.DimConfig, root, string(r.Rule), r.Findings == 0)
 		}
 	}
+	scale := capacity.Compute("", nil, []*device.Switch{sw}, capacity.DefaultLimits()).Switches[0]
+	w.scale(ctx, root, "vlans", scale.VLANs)
+	w.scale(ctx, root, "port_channels", scale.PortChannels)
+	portID := w.scale(ctx, root, "ports", scale.Ports)
+	w.portUsage(ctx, portID, scale)
+	w.scale(ctx, root, "macs", scale.MACs)
+	if sw.Role.VTEP() {
+		w.scale(ctx, root, "nve_peers", scale.NVEPeers)
+	}
+}
+
+func (w *indexWriter) scale(ctx context.Context, root, name string, usage capacity.Usage) string {
+	const cfg = device.DimConfig
+	obj := w.object(ctx, cfg, "capacity", name, "", scopeKey{})
+	w.edge(ctx, cfg, obj, "placed_on", root)
+	w.fact(ctx, cfg, obj, "resource", name, "")
+	w.fact(ctx, cfg, obj, "total", usage.Total, "")
+	known := usage.Total > 0 && usage.Used >= 0 && w.refs[cfg].quality == "complete"
+	var proofs []assess.Proof
+	for _, dim := range check.ScaleEvidence(name) {
+		p := w.refs[dim]
+		known = known && p.quality == "complete"
+		proofs = append(proofs, assess.Proof{Dimension: string(dim), Quality: p.quality, ObservationID: p.id, ObservedAt: p.at})
+	}
+	verdict := "unknown"
+	if known {
+		verdict = "pass"
+		if usage.AtLeast(check.DefaultCapacityPercent) {
+			verdict = "fail"
+		}
+		w.fact(ctx, cfg, obj, "used", usage.Used, "")
+	}
+	w.record(ctx, cfg, obj, string(check.RuleSwitchScale), verdict, proofs...)
+	return obj
+}
+
+// Reservations consume allocatable capacity without proving link activity.
+// Never present missing interface or neighbor evidence as a zero count.
+func (w *indexWriter) portUsage(ctx context.Context, obj string, s capacity.Switch) {
+	const cfg = device.DimConfig
+	if w.refs[cfg].quality != "complete" {
+		return
+	}
+	w.fact(ctx, cfg, obj, "utilization_basis", "up_plus_reserved", "")
+	for _, dim := range check.ScaleEvidence("ports") {
+		if w.refs[dim].quality != "complete" {
+			return
+		}
+	}
+	w.fact(ctx, cfg, obj, "ports_up", s.PortsUp, "")
+	w.fact(ctx, cfg, obj, "ports_reserved", s.PortsReserved, "")
+	w.fact(ctx, cfg, obj, "ports_idle", s.PortsIdle, "")
+	w.fact(ctx, cfg, obj, "ports_unknown", s.PortsUnknown, "")
 }
 
 func (w *indexWriter) access(ctx context.Context, root string, sw *device.Switch, scope func(fabric.VLAN) scopeKey) {
@@ -227,7 +293,14 @@ func (w *indexWriter) vpc(ctx context.Context, root string, cfg *device.Config, 
 	w.fact(ctx, d, domain, "keepalive_ok", v.KeepaliveOK, "")
 	w.fact(ctx, d, domain, "virtual_peer_link", v.VirtualPeerLink, "")
 	w.fact(ctx, d, domain, "consistent", v.ConsistencyOK && v.PerVLANConsistent && v.Type2Consistent, "")
-	w.evaluate(ctx, d, domain, string(check.RuleVPCUnhealthy), v.ReadyForAccess(v.DomainID) && v.PeerLinkReady(cfg))
+	w.fact(ctx, d, domain, "per_vlan_consistent", v.PerVLANConsistent, "")
+	w.fact(ctx, d, domain, "type2_consistent", v.Type2Consistent, "")
+	health := v.DomainHealth(cfg)
+	if health == device.VPCUnknown {
+		w.record(ctx, d, domain, string(check.RuleVPCUnhealthy), "unknown")
+	} else {
+		w.evaluate(ctx, d, domain, string(check.RuleVPCUnhealthy), health == device.VPCReady)
+	}
 	active := func(id, raw string) {
 		if ids, ok := device.ActiveVLANs(raw); ok {
 			w.fact(ctx, d, id, "active_vlans", ids.Compact(), "")
@@ -249,9 +322,23 @@ func (w *indexWriter) vpc(ctx context.Context, root string, cfg *device.Config, 
 		w.edge(ctx, d, member, "participates_in", domain)
 		w.fact(ctx, d, member, "member_id", m.ID, "")
 		w.fact(ctx, d, member, "up", m.Up, "")
-		w.fact(ctx, d, member, "consistent", m.Consistent, "")
+		w.fact(ctx, d, member, "via_peer", m.ViaPeer, "")
+		w.fact(ctx, d, member, "consistency_applicable", !m.ConsistencyNA, "")
+		if !m.ConsistencyNA {
+			w.fact(ctx, d, member, "consistent", m.Consistent, "")
+		}
 		active(member, m.VLANs)
-		w.evaluate(ctx, d, member, "fabric.vpc_member_unhealthy", m.Up && m.Consistent)
+		// A change between fault and peer forwarding cannot close either
+		// incident. Record positive evidence only on a healthy local leg.
+		switch {
+		case m.Forwarding():
+			w.evaluate(ctx, d, member, string(check.RuleVPCMemberDegraded), true)
+			w.evaluate(ctx, d, member, string(check.RuleVPCMemberUnhealthy), true)
+		case m.Degraded():
+			w.evaluate(ctx, d, member, string(check.RuleVPCMemberDegraded), false)
+		default:
+			w.evaluate(ctx, d, member, string(check.RuleVPCMemberUnhealthy), false)
+		}
 	}
 }
 
@@ -276,4 +363,11 @@ func (w *indexWriter) aggregates(ctx context.Context, pcs []device.PortChannel) 
 			}
 		}
 	}
+}
+
+func capacityDimensions(subject ObjectRef) []evidence.Dimension {
+	if subject.Kind != "capacity" {
+		return nil
+	}
+	return check.ScaleEvidence(subject.Name)
 }

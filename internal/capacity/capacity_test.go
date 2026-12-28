@@ -111,3 +111,20 @@ func TestTopPreservesFullCoverageAndRanksByPeak(t *testing.T) {
 		t.Fatal(top)
 	}
 }
+
+func TestUsageThresholdUsesUnroundedRatio(t *testing.T) {
+	t.Parallel()
+	macs := capacity.Usage{Used: 71999, Total: 90000}
+	if macs.Percent() != 80 || macs.AtLeast(80) {
+		t.Fatal("rounded display value changed the verdict")
+	}
+	macs.Used++
+	if !macs.AtLeast(80) {
+		t.Fatal("threshold itself should be included")
+	}
+	for _, u := range []capacity.Usage{{Total: 0}, {Total: 100, Used: -1}} {
+		if u.AtLeast(0) {
+			t.Fatal("unknown utilization considered known")
+		}
+	}
+}

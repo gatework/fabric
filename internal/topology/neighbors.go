@@ -28,6 +28,8 @@ const (
 	NeighborFabric
 	// NeighborManagement is seen on mgmt0, the shared management segment.
 	NeighborManagement
+	// NeighborObserved is a CDP row with no intent to classify its purpose.
+	NeighborObserved
 )
 
 // String returns the Chinese label.
@@ -43,6 +45,8 @@ func (k NeighborKind) String() string {
 		return "fabric 内"
 	case NeighborManagement:
 		return "管理网"
+	case NeighborObserved:
+		return "CDP 实测"
 	case NeighborExternal:
 		return "外部设备"
 	default:
@@ -67,6 +71,9 @@ type Neighbor struct {
 	// Speed and Up are the local port's, from "show interface brief".
 	Speed string `json:"speed,omitempty"`
 	Up    bool   `json:"up"`
+	// An observation without a local interface sample must not imply down.
+	LocalState string `json:"local_state,omitempty"`
+	Redacted   bool   `json:"redacted,omitempty"`
 }
 
 // Session is a VTEP's BGP EVPN session to one spine.
@@ -100,6 +107,11 @@ func neighbors(r *fabric.Region, switches []*device.Switch, links []LinkCheck, e
 			if st, ok := e.ports[portKey{sw.Name, local}]; ok {
 				nb.Speed, nb.Up = st.Speed, st.Up
 			}
+			if r == nil {
+				nb.Kind = NeighborObserved
+				out = append(out, nb)
+				continue
+			}
 			_, inFabric := r.Switch(nb.Device)
 			k := portKey{sw.Name, local}
 			switch {
@@ -123,6 +135,43 @@ func neighbors(r *fabric.Region, switches []*device.Switch, links []LinkCheck, e
 		return cmp.Or(cmp.Compare(x.Switch, y.Switch), cmp.Compare(x.Kind, y.Kind), device.ComparePorts(x.Port, y.Port))
 	})
 	return out
+}
+
+// Observe returns reported adjacencies only. In a scoped query a CDP advertisement
+// cannot grant access to a remote device or extend the set of selected switches.
+func Observe(region string, switches []*device.Switch, restricted bool) Audit {
+	a := Audit{Region: region, Source: "cdp", Expectations: "unknown"}
+	counts := make(map[string]int, len(switches))
+	ev := &evidenceSet{ports: ports{}}
+	for _, sw := range switches {
+		counts[sw.Name]++
+		indexPorts(sw, ev.ports)
+		if sw.Has(device.DimCDP) {
+			a.Observed = append(a.Observed, sw.Name)
+		} else {
+			a.Unobserved = append(a.Unobserved, sw.Name)
+		}
+	}
+	a.Neighbors = neighbors(nil, switches, nil, ev)
+	for i := range a.Neighbors {
+		n := &a.Neighbors[i]
+		_, sampled := ev.ports[portKey{n.Switch, n.Port}]
+		switch {
+		case !sampled || counts[n.Switch] != 1:
+			n.LocalState, n.Speed, n.Up = "unknown", "", false
+		case n.Up:
+			n.LocalState = "up"
+		default:
+			n.LocalState = "down"
+		}
+		if restricted {
+			n.Address, n.Platform = "", ""
+			if n.Device == "" || n.Device == n.Switch || counts[n.Device] != 1 {
+				n.Device, n.RemotePort, n.Redacted = "", "", true
+			}
+		}
+	}
+	return a
 }
 
 // membership maps member ports to their port-channel and returns the

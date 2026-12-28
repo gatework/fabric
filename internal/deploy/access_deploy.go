@@ -176,8 +176,8 @@ var errPeerDrift = errors.New("workflow: vPC peer drift")
 
 func checkLiveDomain(sw *device.Switch, domain int) error {
 	v := sw.State.VPC
-	if !sw.Has(device.DimVPC) || !v.ReadyForAccess(domain) || !v.PeerLinkReady(sw.Config) {
-		return fmt.Errorf("%w: domain %d lacks healthy peer, peer-link, keepalive or consistency evidence", errPeerDrift, domain)
+	if !sw.Has(device.DimVPC) || !v.ReadyForChange(sw.Config) || v.DomainID != domain {
+		return fmt.Errorf("%w: domain %d lacks healthy peer, peer-link, keepalive, consistency or member evidence", errPeerDrift, domain)
 	}
 	return nil
 }

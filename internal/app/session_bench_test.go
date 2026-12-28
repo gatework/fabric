@@ -20,6 +20,11 @@ func BenchmarkManagedReaders1000(b *testing.B) {
 	at := time.Now().UTC().Add(-time.Minute)
 	path := publish(b, root, "down", "Down", at, 1000, true)
 	publish(b, root, "up", "Up", at.Add(time.Second), 1000, true)
+	benchmarkManagedReaders(b, path, "")
+}
+
+func benchmarkManagedReaders(b *testing.B, path, rule string) {
+	b.Helper()
 	const clients = 20
 	users := make([]context.Context, 0, clients)
 	user := func(c op.Caller) context.Context {
@@ -37,13 +42,20 @@ func BenchmarkManagedReaders1000(b *testing.B) {
 		name string
 		q    InsightRequest
 	}{
-		{"risk.list", InsightRequest{Environment: "lab", Collection: "down"}},
-		{"risk.compare", InsightRequest{Environment: "lab", Before: evaluationID("down", rules), After: evaluationID("up", rules)}},
+		{"risk.list", InsightRequest{Environment: "lab", Collection: "down", Rule: rule}},
+		{"risk.compare", InsightRequest{Environment: "lab", Before: evaluationID("down", rules), After: evaluationID("up", rules), Rule: rule}},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			var durations []time.Duration
 			var times [clients]time.Duration
 			var ids [clients]string
+			var size [clients]int
+			minimum := 20
+			if rule != "" {
+				// A pair of complete port assessments carries ten references.
+				// The 48 KiB response budget can shorten the default page.
+				minimum = 10
+			}
 			for b.Loop() {
 				var wg sync.WaitGroup
 				for i, ctx := range users {
@@ -51,9 +63,13 @@ func BenchmarkManagedReaders1000(b *testing.B) {
 						begin := time.Now()
 						page, err := ReadInsight(ctx, path, tc.name, tc.q)
 						times[i] = time.Since(begin)
-						if err != nil || len(page.Findings) != 20 || page.NextCursor == "" {
+						size[i] = len(page.Findings)
+						if err != nil || size[i] < minimum || size[i] > 20 || page.NextCursor == "" {
 							b.Errorf("invalid page, size=%d, err=%v", len(page.Findings), err)
 							return
+						}
+						if rule != "" {
+							checkCapacityFindings(b, tc.name, page)
 						}
 						ids[i] = page.Findings[0].Subject.ID
 					})
@@ -66,6 +82,7 @@ func BenchmarkManagedReaders1000(b *testing.B) {
 				durations = append(durations, times[:]...)
 			}
 			slices.Sort(durations)
+			b.ReportMetric(float64(slices.Min(size[:])), "rows/page")
 			b.ReportMetric(float64(durations[(95*len(durations)-1)/100])/float64(time.Millisecond), "ms/p95")
 		})
 	}

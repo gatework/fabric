@@ -210,6 +210,11 @@ func TestQuickVPCCrossChecksPeerIdentity(t *testing.T) {
 		t.Fatalf("unestablished peer accepted: %v", err)
 	}
 	a.State.VPC.PeerOK = true
+	a.State.VPC.Members = []device.VPCMember{{Port: "Po15", ID: 15, Consistent: true, ViaPeer: true}}
+	if _, _, err := provision.Apply(in, sheet, obs); !errors.Is(err, provision.ErrNotFound) {
+		t.Fatalf("peer-forwarded local leg admitted a new attachment: %v", err)
+	}
+	a.State.VPC.Members = nil
 	for _, flag := range []*bool{&b.State.VPC.ConsistencyOK, &b.State.VPC.PerVLANConsistent, &b.State.VPC.Type2Consistent} {
 		*flag = false
 		if _, _, err := provision.Apply(in, sheet, obs); !errors.Is(err, provision.ErrNotFound) {

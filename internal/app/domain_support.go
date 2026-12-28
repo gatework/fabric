@@ -8,7 +8,6 @@ import (
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
-	"github.com/gatework/netops/v2/store/environment"
 )
 
 // domainSupport preserves uncertainty before scope filters can discard an
@@ -135,40 +134,31 @@ func (r *reader) unknownDomain(ctx context.Context, db *sql.DB) error {
 
 // previewRuntime distinguishes a renderable configuration increment from
 // verified preconditions. A confirmed conflict outranks missing peer evidence.
-func (r *reader) previewRuntime(ctx context.Context, ref environment.CollectionRef, switches [2]*device.Switch, p *Preview) error {
+func (r *reader) previewRuntime(ctx context.Context, db *sql.DB, switches [2]*device.Switch, p *Preview) error {
 	if p.Disposition == "blocked" {
 		return nil
 	}
-	return environment.Read(ctx, r.path, func(db *sql.DB) error {
-		var digest string
-		if err := db.QueryRowContext(ctx, "SELECT digest FROM collection_hash WHERE collection_id=?", ref.ID).Scan(&digest); err != nil {
+	for i, id := range []string{r.q.Source, r.q.Target} {
+		key, err := r.deviceKey(id)
+		if err != nil {
 			return err
 		}
-		if digest != r.digest {
-			return environment.ErrGenerationChanged
+		proof, err := r.domainProof(ctx, db, key, "nve_vnis")
+		if err != nil {
+			return err
 		}
-		for i, id := range []string{r.q.Source, r.q.Target} {
-			key, err := r.deviceKey(id)
-			if err != nil {
-				return err
+		status := previewBinding(switches[i], fabric.VNI(r.q.VNI), fabric.VLAN(p.VLAN), i == 1 && p.Change == "vlan_vni_add")
+		switch {
+		case proof.Quality != "complete" || status == "unknown":
+			r.gap(Gap{Code: "runtime_unavailable", Subject: id, Dimension: "nve_vnis", Reason: proof.Quality})
+			if p.Disposition != "blocked" {
+				p.Disposition, p.Reason = "unverified", "runtime_unavailable"
 			}
-			proof, err := r.domainProof(ctx, db, key, "nve_vnis")
-			if err != nil {
-				return err
-			}
-			status := previewBinding(switches[i], fabric.VNI(r.q.VNI), fabric.VLAN(p.VLAN), i == 1 && p.Change == "vlan_vni_add")
-			switch {
-			case proof.Quality != "complete" || status == "unknown":
-				r.gap(Gap{Code: "runtime_unavailable", Subject: id, Dimension: "nve_vnis", Reason: proof.Quality})
-				if p.Disposition != "blocked" {
-					p.Disposition, p.Reason = "unverified", "runtime_unavailable"
-				}
-			case status != "":
-				p.Disposition, p.Reason = "blocked", status
-			}
+		case status != "":
+			p.Disposition, p.Reason = "blocked", status
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func previewBinding(sw *device.Switch, vni fabric.VNI, vlan fabric.VLAN, adding bool) string {

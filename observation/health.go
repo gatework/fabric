@@ -62,7 +62,7 @@ func checkHealthEvidence(sw *device.Switch) error {
 			return fmt.Errorf("observation: incomplete health dimension %s", dim)
 		}
 	}
-	if v := sw.Config.VPC; v != nil && (!sw.State.VPC.ReadyForAccess(v.ID) || !sw.State.VPC.PeerLinkReady(sw.Config) || !rollout.HealthOf(sw.State).ActiveVLANsKnown()) {
+	if sw.Config.VPC != nil && (!sw.State.VPC.ReadyForChange(sw.Config) || !rollout.HealthOf(sw.State).ActiveVLANsKnown()) {
 		return errors.New("observation: vPC domain or peer-link not ready")
 	}
 	return nil

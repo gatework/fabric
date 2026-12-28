@@ -9,12 +9,24 @@ import (
 	"testing"
 
 	"github.com/gatework/fabric"
+	"github.com/gatework/fabric/internal/status"
 	"github.com/gatework/fabric/internal/synth"
 	nboot "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
 )
 
 const testIntent = "../../testdata/intent.yaml"
+
+func TestVNIStatusShowsExtraDownOutsideConfiguredRatio(t *testing.T) {
+	t.Parallel()
+	r := status.Ratio{Known: true, Up: 2509, Total: 2510, Down: 1, OutsideConfigDown: 1}
+	if got := ratio(r); got != "2509/2510 (缺 0, Down 1) (配置外 Down 1)" {
+		t.Fatalf("configured denominator or additional Down lost: %s", got)
+	}
+	if got := ratio(status.Ratio{UnclassifiedDown: 1}); got != "? (配置未知 Down 1)" {
+		t.Fatalf("incomplete configuration misclassified: %s", got)
+	}
+}
 
 func runCLI(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()

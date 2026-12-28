@@ -61,13 +61,20 @@ func (c *Client) CollectCapture(ctx context.Context) (capture.Capture, error) {
 // CollectDimensions reads the verified configuration before resolving its
 // dependent probes, without starting another session for optional observations.
 func (c *Client) CollectDimensions(ctx context.Context, dims []evidence.Dimension, includeVRF bool) (capture.Capture, error) {
+	out, opErr, closeErr := c.CollectAttempt(ctx, dims, includeVRF)
+	return out, errors.Join(opErr, closeErr)
+}
+
+// CollectAttempt separates command and session-close errors, in the same
+// order as connector.Dialer.Open. Both may occur on an interrupted probe.
+func (c *Client) CollectAttempt(ctx context.Context, dims []evidence.Dimension, includeVRF bool) (capture.Capture, error, error) {
 	var out capture.Capture
 	for _, d := range dims {
 		if _, err := (nxos.Profile{}).Command(d); err != nil {
-			return out, err
+			return out, err, nil
 		}
 	}
-	err := c.with(ctx, func(ctx context.Context, s *connector.Session) error {
+	opErr, closeErr := c.d.Open(ctx, c.dev, func(ctx context.Context, s *connector.Session) error {
 		reader := &configReader{session: s}
 		config, err := ops.RunProbes(ctx, reader, c.dev, []ops.ProbeStage{{Commands: []string{nxos.RunningConfig}}})
 		out = config
@@ -85,7 +92,7 @@ func (c *Client) CollectDimensions(ctx context.Context, dims []evidence.Dimensio
 		}
 		return err
 	})
-	return out, err
+	return out, opErr, closeErr
 }
 
 // supplemental witnesses optional VRF probes without making a rejection

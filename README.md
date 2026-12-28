@@ -1,6 +1,6 @@
 # fabric
 
-[AI 原子查询、风险扫描与上线验收](docs/atomic-operations.md)
+固定批次的 AI 运维入口见[原子操作目录](docs/atomic-operations.md)与[审核登记、版本迁移及回退](docs/atomic-v3.md)。
 
 ## Gatework 目录布局 v3
 

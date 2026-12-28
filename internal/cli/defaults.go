@@ -92,7 +92,20 @@ func applyDefaults(ctx context.Context, c *cobra.Command, cfg bootstrap.Config) 
 			return err
 		}
 		if bootstrap.ValidateParallel(workers) == nil {
-			workers = operator.LimitParallel(ctx, workers, cfg.Parallel)
+			source := "default"
+			switch {
+			case c.Flags().Changed("parallel"):
+				source = "flag"
+			case cfg.Parallel != 0:
+				source = "settings"
+			}
+			if bounded := operator.LimitParallel(ctx, workers, cfg.Parallel); bounded < workers {
+				workers, source = bounded, "limit"
+			}
+			if c.Annotations == nil {
+				c.Annotations = make(map[string]string)
+			}
+			c.Annotations[parallelSource] = source
 			return c.Flag("parallel").Value.Set(strconv.Itoa(workers))
 		}
 	}

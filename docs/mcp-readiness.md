@@ -2,7 +2,7 @@
 
 AI 的字段授权、分页与固定批次风险查询见[原子运维指南](atomic-operations.md)。以下环境级入口保留给具备相应权限的工作流。设备范围受限的查询使用新版原子操作。
 
-需要检查一次采集中的单机 VNI、邻居或转发表时，使用 `fabric.model`。需要评估多个交换机之间的连通性时，使用 `locate`、`path` 或 `topology`。固定采集模型提供当时观测到的事实，不计算意图偏差，也不产生变更计划。
+需要检查一次采集中的单机 VNI、邻居或转发表时，使用 `fabric.model`。需要评估多个交换机之间的连通性时，使用 `locate`、`path` 或 `topology`。固定采集模型提供当时观测到的事实。核查已登记意图可用 `fabric_intent_drift`，按区域复验或排障可用 `fabric_region_evaluate`、`fabric_path_trace` 和 `fabric_maintenance_assess`。见[操作边界](atomic-v3.md)。
 
 ## 从采集到操作目录
 

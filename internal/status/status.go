@@ -65,6 +65,18 @@ type Ratio struct {
 	Up    int  `json:"up"`
 	Total int  `json:"total"`
 	Known bool `json:"known"`
+	// NVE only. Missing needs a complete table and expected set. Down is
+	// an explicit observation and remains useful in partial evidence.
+	Missing int `json:"missing,omitempty"`
+	Down    int `json:"down,omitempty"`
+	// VNI rows outside member vni and rows with unavailable configuration
+	// are independent of the configured denominator. Each Down counts once.
+	OutsideConfigDown int `json:"outside_config_down,omitempty"`
+	UnclassifiedDown  int `json:"unclassified_down,omitempty"`
+}
+
+func (r Ratio) hasFailures() bool {
+	return r.Missing+r.Down+r.OutsideConfigDown+r.UnclassifiedDown > 0
 }
 
 func (r Ratio) value() (float64, bool) {
@@ -76,22 +88,23 @@ func (r Ratio) value() (float64, bool) {
 
 // Switch is one switch's health.
 type Switch struct {
-	Name      string               `json:"name"`
-	Region    string               `json:"region"`
-	Role      fabric.Role          `json:"role,omitzero"`
-	NVEPeers  Ratio                `json:"nve_peers"`
-	Sessions  Ratio                `json:"evpn_sessions"`
-	OSPF      Ratio                `json:"ospf"`
-	VNIs      Ratio                `json:"vnis"`
-	VPC       Ratio                `json:"vpc"`
-	Bundles   Ratio                `json:"bundles"`
-	Findings  map[string]int       `json:"findings"`
-	Drift     int                  `json:"intent_drift"`
-	Baseline  int                  `json:"baseline_drift"`
-	Score     int                  `json:"score"`
-	Level     Level                `json:"level"`
-	LevelCode string               `json:"level_code"`
-	Missing   []evidence.Dimension `json:"missing,omitempty"`
+	Name       string               `json:"name"`
+	Region     string               `json:"region"`
+	Role       fabric.Role          `json:"role,omitzero"`
+	NVEPeers   Ratio                `json:"nve_peers"`
+	Sessions   Ratio                `json:"evpn_sessions"`
+	OSPF       Ratio                `json:"ospf"`
+	VNIs       Ratio                `json:"vnis"`
+	VPC        Ratio                `json:"vpc"`
+	VPCMembers VPCMemberSummary     `json:"vpc_members,omitzero"`
+	Bundles    Ratio                `json:"bundles"`
+	Findings   map[string]int       `json:"findings"`
+	Drift      int                  `json:"intent_drift"`
+	Baseline   int                  `json:"baseline_drift"`
+	Score      int                  `json:"score"`
+	Level      Level                `json:"level"`
+	LevelCode  string               `json:"level_code"`
+	Missing    []evidence.Dimension `json:"missing,omitempty"`
 }
 
 // Region aggregates its switches.
@@ -108,7 +121,35 @@ type Region struct {
 
 // Report is every region's health.
 type Report struct {
-	Regions []Region `json:"regions"`
+	Regions    []Region         `json:"regions"`
+	VPCMembers VPCMemberSummary `json:"vpc_members,omitzero"`
+}
+
+// VPCMemberSummary counts observed local legs, not services or vPC domains.
+// DegradedNA is the subset of degraded legs with no applicable consistency check.
+type VPCMemberSummary struct {
+	Degraded   int `json:"degraded"`
+	DegradedNA int `json:"degraded_consistency_na"`
+	Unhealthy  int `json:"unhealthy"`
+}
+
+func vpcMembers(sw *device.Switch) VPCMemberSummary {
+	var s VPCMemberSummary
+	if sw.State.VPC == nil || !sw.Has(device.DimVPC) {
+		return s
+	}
+	for _, m := range sw.State.VPC.Members {
+		switch {
+		case m.Degraded():
+			s.Degraded++
+			if m.ConsistencyNA {
+				s.DegradedNA++
+			}
+		case !m.Forwarding():
+			s.Unhealthy++
+		}
+	}
+	return s
 }
 
 // Incomplete checks the selected roster independently of the rule engine.
@@ -140,7 +181,13 @@ type Input struct {
 func Build(regions []Input) Report {
 	var rep Report
 	for _, in := range regions {
-		rep.Regions = append(rep.Regions, region(in))
+		r := region(in)
+		for _, sw := range r.Switches {
+			rep.VPCMembers.Degraded += sw.VPCMembers.Degraded
+			rep.VPCMembers.DegradedNA += sw.VPCMembers.DegradedNA
+			rep.VPCMembers.Unhealthy += sw.VPCMembers.Unhealthy
+		}
+		rep.Regions = append(rep.Regions, r)
 	}
 	return rep
 }
@@ -208,6 +255,7 @@ func expectedPeers(in Input) peers {
 	declaredIDs := p.declaredAddresses(in.Intent)
 	for _, sw := range in.Switches {
 		if sw.Config == nil {
+			p.missing(sw.Role, !declaredIDs[sw.Name], !p.vteps[sw.Name].IsValid())
 			continue
 		}
 		if !declaredIDs[sw.Name] && sw.Config.BGP != nil && sw.Config.BGP.RouterID != "" {
@@ -216,6 +264,8 @@ func expectedPeers(in Input) peers {
 		if sw.Role.VTEP() && !p.vteps[sw.Name].IsValid() {
 			if a, ok := sw.Config.VTEPAddress(); ok {
 				p.vteps[sw.Name] = a
+			} else {
+				p.unknownVTEPs = true
 			}
 		}
 	}
@@ -298,19 +348,22 @@ func health(in Input, sw *device.Switch, p peers, findings []assess.Finding) Swi
 	if sw.Role.VTEP() {
 		s.NVEPeers = nvePeers(sw, p.vteps, !p.unknownVTEPs && has(device.DimNVEPeers))
 		s.Sessions = sessionsTo(sw, p.spines, len(p.spines), !p.unknownSpines && has(device.DimBGP))
-		s.VNIs = vnis(sw, has(device.DimNVEVNIs))
 	} else {
-		// Spines and out-of-band switches carry no overlay. An unknown role
-		// has no evidence establishing that these dimensions are inapplicable.
-		s.NVEPeers, s.VNIs = Ratio{Known: sw.Role.Valid()}, Ratio{Known: sw.Role.Valid()}
+		s.NVEPeers = Ratio{Known: sw.Role.Valid()}
 		s.Sessions = Ratio{Known: sw.Role.Valid()}
 		if sw.Role == fabric.RoleSpine {
 			s.Sessions = sessionsTo(sw, p.vtepIDs, len(p.vtepIDs), !p.unknownVTEPIDs && has(device.DimBGP))
 		}
 	}
+	// Roles guide collection, but cannot invalidate an actual NVE row.
+	s.VNIs = vnis(sw, has(device.DimNVEVNIs))
 	s.OSPF = ospf(in.Intent, sw, has(device.DimOSPF))
 	s.VPC = vpc(sw, has(device.DimVPC))
+	if !s.VPC.Known && s.VPC.Total > 0 && !slices.Contains(s.Missing, device.DimVPC) {
+		s.Missing = append(s.Missing, device.DimVPC)
+	}
 	s.Bundles = bundles(sw, has(device.DimPortChannels))
+	s.VPCMembers = vpcMembers(sw)
 	for _, f := range findings {
 		s.Findings[f.Severity.String()]++
 		switch f.Rule {
@@ -321,6 +374,14 @@ func health(in Input, sw *device.Switch, p peers, findings []assess.Finding) Swi
 		}
 	}
 	s.Score, s.Level = score(s)
+	if s.Level == LevelHealthy {
+		switch {
+		case s.VPCMembers.Degraded+s.VPCMembers.Unhealthy > 0 || s.NVEPeers.hasFailures() || s.VNIs.hasFailures():
+			s.Level = LevelDegraded
+		case !s.VPC.Known && s.VPC.Total > 0 || sw.Role.VTEP() && !s.NVEPeers.Known:
+			s.Level = LevelUnknown
+		}
+	}
 	return s
 }
 
@@ -331,8 +392,10 @@ func neededForHealth(sw *device.Switch, d evidence.Dimension) bool {
 		return true
 	case device.DimInterfaces:
 		return sw.Role == fabric.RoleOOB
-	case device.DimNVEPeers, device.DimNVEVNIs:
+	case device.DimNVEPeers:
 		return sw.Role.VTEP()
+	case device.DimNVEVNIs:
+		return sw.Role.VTEP() || len(sw.State.NVEVNIs) > 0 || sw.Config != nil && sw.Config.NVE != nil && len(sw.Config.NVE.Members) > 0
 	case device.DimBGP:
 		return sw.Role == fabric.RoleSpine || sw.Role.VTEP()
 	case device.DimOSPF:
@@ -353,20 +416,36 @@ func neededForHealth(sw *device.Switch, d evidence.Dimension) bool {
 
 func nvePeers(sw *device.Switch, vteps map[string]netip.Addr, known bool) Ratio {
 	own := vteps[sw.Name]
-	want := map[netip.Addr]bool{}
+	want := make(map[netip.Addr]bool, len(vteps))
 	for _, a := range vteps {
-		if a != own {
+		if a.IsValid() && a != own {
 			want[a] = true
 		}
 	}
-	up := 0
+	r := Ratio{Total: len(want), Known: known}
 	for _, p := range sw.State.NVEPeers {
-		if a, err := netip.ParseAddr(p.Peer); err == nil && p.Up && want[a] {
-			want[a] = false
-			up++
+		a, err := netip.ParseAddr(p.Peer)
+		if err != nil {
+			r.Known = false
+			continue
+		}
+		if !want[a] {
+			continue
+		}
+		delete(want, a)
+		switch {
+		case p.Up:
+			r.Up++
+		case p.State == "Down":
+			r.Down++
+		default:
+			r.Known = false
 		}
 	}
-	return Ratio{Up: up, Total: len(want), Known: known}
+	if r.Known {
+		r.Missing = len(want)
+	}
+	return r
 }
 
 func sessionsTo(sw *device.Switch, peers map[string]bool, want int, known bool) Ratio {
@@ -380,21 +459,36 @@ func sessionsTo(sw *device.Switch, peers map[string]bool, want int, known bool) 
 }
 
 func vnis(sw *device.Switch, known bool) Ratio {
-	r := Ratio{Known: known && sw.Config != nil}
-	if sw.Config == nil || sw.Config.NVE == nil {
-		return r
+	if !neededForHealth(sw, device.DimNVEVNIs) {
+		return Ratio{Known: sw.Role.Valid()}
 	}
-	r.Total = len(sw.Config.NVE.Members)
-	up := map[fabric.VNI]bool{}
+	configured := sw.Configured()
+	var members map[fabric.VNI]device.NVEMember
+	if configured && sw.Config.NVE != nil {
+		members = sw.Config.NVE.Members
+	}
+	r := Ratio{Total: len(members), Known: known && configured}
+	// The NX-OS parser excludes duplicate VNIs. [UC] describes a missing
+	// VLAN binding and says nothing about membership under interface nve.
 	for _, v := range sw.State.NVEVNIs {
-		if v.Up {
-			up[v.VNI] = true
+		_, expected := members[v.VNI]
+		switch {
+		case v.Up:
+			if expected {
+				r.Up++
+			}
+		case v.State != "Down":
+			r.Known = false
+		case !configured:
+			r.UnclassifiedDown++
+		case expected:
+			r.Down++
+		default:
+			r.OutsideConfigDown++
 		}
 	}
-	for vni := range sw.Config.NVE.Members {
-		if up[vni] {
-			r.Up++
-		}
+	if r.Known {
+		r.Missing = r.Total - r.Up - r.Down
 	}
 	return r
 }
@@ -431,14 +525,18 @@ func ospf(intent *fabric.Region, sw *device.Switch, known bool) Ratio {
 
 func vpc(sw *device.Switch, known bool) Ratio {
 	v := sw.State.VPC
-	if v == nil {
+	if v == nil && (sw.Config == nil || sw.Config.VPC == nil) {
 		return Ratio{Known: known}
 	}
-	ok := 0
-	if v.PeerOK && v.KeepaliveOK && v.ConsistencyOK {
-		ok = 1
+	r := Ratio{Total: 1}
+	if known && sw.Configured() {
+		state := v.DomainHealth(sw.Config)
+		r.Known = state != device.VPCUnknown
+		if state == device.VPCReady {
+			r.Up = 1
+		}
 	}
-	return Ratio{Up: ok, Total: 1, Known: known}
+	return r
 }
 
 func bundles(sw *device.Switch, known bool) Ratio {

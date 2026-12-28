@@ -39,7 +39,7 @@ func riskStore(c *cobra.Command, e env) (string, string, error) {
 func newRisk(e env) *cobra.Command {
 	root := &cobra.Command{Use: "risk", Short: "从固定批次扫描、归档、查询和对比风险"}
 	root.AddCommand(scanCommand(e, false), scanCommand(e, true))
-	for _, action := range []string{"list", "evaluate", "compare"} {
+	for _, action := range []string{"list", "evaluate", "compare", "explain", "recheck"} {
 		root.AddCommand(insightCommand(e, action, "risk."+action))
 	}
 	return root
@@ -47,7 +47,7 @@ func newRisk(e env) *cobra.Command {
 
 func newEvidence(e env) *cobra.Command {
 	root := &cobra.Command{Use: "evidence", Short: "查询固定批次的对象、事实、关系与证据"}
-	for _, action := range []string{"object.resolve", "fact.list", "relation.list", "evidence.explain", "endpoint.attachments", "segment.inspect", "vpc.inspect", "evpn.route", "nve.peer", "diagnose", "change.preview"} {
+	for _, action := range []string{"reference.list", "baseline.evaluate", "baseline.explain", "intent.drift", "region.evaluate", "capacity.inspect", "bgp.peer", "ospf.neighbor", "interface.inspect", "portchannel.inspect", "path.trace", "maintenance.assess", "collection.quality", "retry.review", "evidence.gaps", "object.resolve", "fact.list", "relation.list", "evidence.explain", "endpoint.attachments", "segment.inspect", "vpc.inspect", "evpn.route", "nve.peer", "diagnose", "change.preview"} {
 		root.AddCommand(insightCommand(e, strings.TrimPrefix(action, "evidence."), action))
 	}
 	return root
@@ -57,8 +57,8 @@ func insightCommand(e env, name, action string) *cobra.Command {
 	var q app.InsightRequest
 	var key string
 	var fields []string
-	c := &cobra.Command{Use: name, Short: "离线查询 fabric." + action}
-	ncli.SetResultSchema(c, "fabric."+action+".v1")
+	c := &cobra.Command{Use: name, Short: "离线查询 fabric." + action, Args: cobra.NoArgs}
+	ncli.SetResultSchema(c, fmt.Sprintf("fabric.%s.v%d", action, app.InsightVersion(action)))
 	f := c.Flags()
 	f.StringVar(&key, "identity-key-file", "", "独立的私有身份密钥文件")
 	f.StringSliceVar(&fields, "allow-field", nil, "允许指定明文字段 ip、mac、hostname 或 interface_description")
@@ -105,53 +105,62 @@ func insightCommand(e env, name, action string) *cobra.Command {
 
 func bindInsightFlags(c *cobra.Command, action string, q *app.InsightRequest) {
 	f := c.Flags()
-	if action == "risk.compare" {
-		f.StringVar(&q.Before, "before", "", "变更前评估 ID")
-		f.StringVar(&q.After, "after", "", "变更后评估 ID")
-		_ = c.MarkFlagRequired("before")
-		_ = c.MarkFlagRequired("after")
-	} else {
-		f.StringVar(&q.Collection, "collection-id", "", "固定采集批次 ID")
-		_ = c.MarkFlagRequired("collection-id")
+	schema := app.InsightInput(action, true)
+	fields, _ := schema["properties"].(map[string]any)
+	options := map[string]struct {
+		dest *string
+		help string
+	}{
+		"after":                  {&q.After, "变更后评估 ID"},
+		"attribute":              {&q.Attribute, "基线或事实属性"},
+		"before":                 {&q.Before, "变更前评估 ID"},
+		"change":                 {&q.Change, "svi_gateway_add 或 vlan_vni_add"},
+		"collection_id":          {&q.Collection, "固定采集批次 ID"},
+		"cursor":                 {&q.Cursor, "上一页返回的继续标识"},
+		"evaluation_id":          {&q.Evaluation, "指定冻结评估"},
+		"evidence_id":            {&q.Evidence, "证据引用"},
+		"ip":                     {&q.IP, "授权查询的 IP"},
+		"kind":                   {&q.Kind, "对象种类"},
+		"mac":                    {&q.MAC, "授权查询的 MAC"},
+		"name":                   {&q.Name, "授权查询的主机名"},
+		"predicate":              {&q.Predicate, "关系种类"},
+		"previous_collection_id": {&q.Previous, "指定前次采集批次"},
+		"region":                 {&q.Region, "区域"},
+		"rule_id":                {&q.Rule, "规则 ID"},
+		"scenario":               {&q.Scenario, "endpoint、segment、overlay、connectivity、vpc 或 maintenance"},
+		"severity":               {&q.Severity, "风险级别"},
+		"source_id":              {&q.Source, "源对象 ID"},
+		"subject_id":             {&q.Subject, "已授权设备或对象 ID"},
+		"target_id":              {&q.Target, "目标对象 ID"},
+		"vrf":                    {&q.VRF, "VRF"},
 	}
-	if action != "evidence.explain" && action != "change.preview" {
-		f.StringVar(&q.Region, "region", "", "区域")
-		f.StringVar(&q.VRF, "vrf", "", "VRF")
-		f.IntVar(&q.VLAN, "vlan", 0, "VLAN")
-		f.IntVar(&q.VNI, "vni", 0, "VNI")
-		f.StringVar(&q.Subject, "subject-id", "", "已授权设备或对象 ID")
-		f.StringVar(&q.Cursor, "cursor", "", "上一页返回的继续标识")
-		f.IntVar(&q.Limit, "limit", 20, "每页条数，最多 100")
+	for field := range fields {
+		switch field {
+		case "fields":
+			f.StringSliceVar(&q.Fields, "fields", nil, "指定多个事实属性")
+		case "vlan":
+			f.IntVar(&q.VLAN, "vlan", 0, "VLAN")
+		case "vni":
+			f.IntVar(&q.VNI, "vni", 0, "VNI")
+		case "limit":
+			f.IntVar(&q.Limit, "limit", 20, "每页条数，最多 100")
+		default:
+			option := options[field]
+			f.StringVar(option.dest, strings.ReplaceAll(field, "_", "-"), "", option.help)
+		}
 	}
-	switch action {
-	case "risk.list", "risk.evaluate", "diagnose":
-		if action == "diagnose" {
-			f.StringVar(&q.Scenario, "scenario", "", "endpoint、segment、overlay、connectivity、vpc 或 maintenance")
-		}
-		f.StringVar(&q.Rule, "rule-id", "", "规则 ID")
-		f.StringVar(&q.Severity, "severity", "", "风险级别")
-		f.StringVar(&q.Evaluation, "evaluation-id", "", "指定冻结评估")
-	case "object.resolve":
-		f.StringVar(&q.IP, "ip", "", "授权查询的 IP")
-		f.StringVar(&q.MAC, "mac", "", "授权查询的 MAC")
-		f.StringVar(&q.Name, "name", "", "授权查询的主机名")
-		f.StringVar(&q.Kind, "kind", "", "对象种类")
-	case "fact.list":
-		f.StringSliceVar(&q.Fields, "fields", nil, "指定多个事实属性")
-		f.StringVar(&q.Attribute, "attribute", "", "事实属性")
-	case "relation.list":
-		f.StringVar(&q.Predicate, "predicate", "", "关系种类")
-	case "evidence.explain":
-		f.StringVar(&q.Evidence, "evidence-id", "", "证据引用")
-		_ = c.MarkFlagRequired("evidence-id")
-	case "change.preview":
-		f.IntVar(&q.VNI, "vni", 0, "VNI")
-		f.StringVar(&q.Source, "source-id", "", "参考设备 ID")
-		f.StringVar(&q.Target, "target-id", "", "目标设备 ID")
-		f.StringVar(&q.Change, "change", "", "svi_gateway_add 或 vlan_vni_add")
-		for _, name := range []string{"vni", "source-id", "target-id", "change"} {
-			_ = c.MarkFlagRequired(name)
-		}
+	required, _ := schema["required"].([]string)
+	for _, field := range required {
+		_ = c.MarkFlagRequired(strings.ReplaceAll(field, "_", "-"))
+	}
+	if action == "object.resolve" {
+		c.MarkFlagsMutuallyExclusive("ip", "mac", "name")
+	}
+	if action == "fact.list" {
+		c.MarkFlagsMutuallyExclusive("attribute", "fields")
+	}
+	if action == "diagnose" {
+		c.MarkFlagsMutuallyExclusive("scenario", "rule-id")
 	}
 }
 

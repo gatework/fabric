@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/internal/app"
 	domain "github.com/gatework/fabric/internal/cli"
 	"github.com/gatework/netops/v2/evidence"
 	op "github.com/gatework/netops/v2/operator"
@@ -110,6 +111,7 @@ func catalog(s scope) []op.Operation {
 	ops = append(ops, replay.Operations(ops, "fabric", s.environment, s.bound)...)
 	ops = append(ops, modelOperation(s), reprojectOperation(s))
 	ops = append(ops, atomicOperations(s)...)
+	ops = append(ops, refreshOne(s, ops))
 	for i := range ops {
 		ops[i] = ops[i].WithResultVersions(resultVersion(ops[i].ID))
 	}
@@ -117,6 +119,9 @@ func catalog(s scope) []op.Operation {
 }
 
 func resultVersion(id string) int {
+	if IsAtomic(id) {
+		return app.InsightVersion(id)
+	}
 	switch id {
 	case "fabric.locate", "fabric.path", "fabric.capacity":
 		return 2

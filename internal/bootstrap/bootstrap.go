@@ -157,8 +157,12 @@ func (s SSH) Collector(c Credentials, dims []evidence.Dimension, includeVRF bool
 		return nil, err
 	}
 	return func(ctx context.Context, target ndevice.Device) (inventory.Observation, error) {
-		c, err := netconnector.New(d, target).CollectDimensions(ctx, dims, includeVRF)
-		return inventory.Observation{Capture: c}, err
+		c, opErr, closeErr := netconnector.New(d, target).CollectAttempt(ctx, dims, includeVRF)
+		o := inventory.Observation{Capture: c}
+		if closeErr != nil {
+			o.Freshness.Attempt = &cache.Receipt{Device: target, CloseFailure: failure.Primary(closeErr)}
+		}
+		return o, errors.Join(opErr, closeErr)
 	}, nil
 }
 

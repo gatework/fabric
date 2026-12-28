@@ -11,6 +11,7 @@ import (
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/check"
 	"github.com/gatework/fabric/vendors/nxos"
+	"github.com/gatework/netops/v2/assess"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
 	nd "github.com/gatework/netops/v2/device"
@@ -29,6 +30,11 @@ func serviceCapture(t *testing.T, at time.Time, config, active, port string) env
 	vpc := strings.NewReplacer("Enabled", "Disabled", "Po100", port).Replace(string(template))
 	cfg := "hostname SECRET-HOST\nvpc domain 10\ninterface port-channel100\n  vpc peer-link\ninterface nve1\nvlan 100\n" + config
 	run := "Interface VNI Multicast-group State Mode Type [BD/VRF] Flags\nnve1 " + active + " UnicastBGP Up CP L2 [100] SA\n"
+	return serviceObservation(t, at, cfg, vpc, run)
+}
+
+func serviceObservation(t *testing.T, at time.Time, cfg, vpc, run string) environment.VerifiedMember {
+	t.Helper()
 	d := nd.Device{ID: "leaf-0", Name: "SECRET-HOST", Site: "dc1", Mgmt: netip.MustParseAddr("192.0.2.10"), Platform: nxos.Platform}
 	c := capture.Capture{Host: d.Mgmt}
 	commands := ops.CommandSet{}
@@ -48,6 +54,60 @@ func serviceCapture(t *testing.T, at time.Time, config, active, port string) env
 		t.Fatal(err)
 	}
 	return environment.VerifiedMember{Member: m, Proofs: proofs}
+}
+
+func TestVirtualPeerLinkProjectionAndRecovery(t *testing.T) {
+	t.Parallel()
+	ctx := testCaller(t, "owner", false)
+	root := t.TempDir()
+	path := filepath.Join(root, "lab.sqlite")
+	now := time.Now().UTC().Add(-5 * time.Minute)
+	template, err := os.ReadFile("../../vendors/nxos/testdata/vpc_ready.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const cfg = "hostname SECRET-HOST\nvpc domain 10\n" +
+		"  virtual peer-link destination 192.0.2.12 source 192.0.2.11 dscp 56\n" +
+		"interface port-channel100\n  vpc peer-link\n  no shutdown\n"
+	const run = "Interface VNI Multicast-group State Mode Type [BD/VRF] Flags\nnve1 10100 UnicastBGP Up CP L2 [100] SA\n"
+	publish := func(id, body string) string {
+		t.Helper()
+		now = now.Add(time.Minute)
+		m := serviceObservation(t, now, cfg, body, run)
+		IndexMember(&m.Member, rebuildSwitch(ctx, m), m.Proofs)
+		c := environment.Collection{Module: "fabric", ID: id, Started: now, Finished: now, Devices: []environment.Member{m.Member}}
+		if err := environment.Publish(ctx, root, "lab", c); err != nil {
+			t.Fatal(err)
+		}
+		return evaluationID(id, rules)
+	}
+	body := string(template)
+	before := publish("degraded", strings.Replace(body, "up     success", "down*  success", 1))
+	publish("fault", strings.Replace(body, "Per-vlan consistency status       : success", "Per-vlan consistency status       : failed", 1))
+	publish("unverified", strings.Replace(body, "1     Po100  up     1,100-101,999", "", 1))
+	after := publish("healthy", body)
+	for _, tc := range []struct {
+		id, verdict string
+		rule        assess.RuleID
+	}{
+		{"degraded", "pass", check.RuleVPCUnhealthy},
+		{"degraded", "fail", check.RuleVPCMemberDegraded},
+		{"fault", "fail", check.RuleVPCUnhealthy},
+		{"unverified", "unknown", check.RuleVPCUnhealthy},
+		{"healthy", "pass", check.RuleVPCUnhealthy},
+		{"healthy", "pass", check.RuleVPCMemberDegraded},
+	} {
+		q := InsightRequest{Collection: tc.id, Environment: "lab", Rule: string(tc.rule)}
+		page, err := ReadInsight(ctx, path, "risk.evaluate", q)
+		if err != nil || len(page.Findings) != 1 || page.Findings[0].Verdict != tc.verdict {
+			t.Fatalf("%s %s, got %+v, %v", tc.id, tc.rule, page.Findings, err)
+		}
+	}
+	q := InsightRequest{Environment: "lab", Before: before, After: after, Rule: string(check.RuleVPCMemberDegraded)}
+	page, err := ReadInsight(ctx, path, "risk.compare", q)
+	if err != nil || len(page.Findings) != 1 || page.Findings[0].Transition != "resolved" {
+		t.Fatalf("healthy local member failed to resolve the degradation: %+v, %v", page.Findings, err)
+	}
 }
 
 func TestProjectionChecksConfigurationAgainstRuntime(t *testing.T) {

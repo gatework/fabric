@@ -63,8 +63,40 @@ func TestObserveVPCWrappedRows(t *testing.T) {
 	if m := v.Members[0]; m.VLANs != "100-101,999" || !m.Consistent || !m.Up {
 		t.Errorf("wrapped vlans = %+v", m)
 	}
-	if m := v.Members[1]; m.Up || m.Consistent || m.Reason != "Consistency Check Not Performed" {
+	m := v.Members[1]
+	if m.Up || m.Consistent || !m.ConsistencyNA || !m.Degraded() || m.Reason != "Consistency Check Not Performed" {
 		t.Errorf("wrapped reason = %+v", m)
+	}
+}
+
+func TestVPCMemberForwardingAndIncompleteEvidence(t *testing.T) {
+	t.Parallel()
+	raw := readFixture(t, "vpc_ready.txt")
+	for _, tc := range []struct {
+		label, from, to string
+	}{
+		{"invalid consistency", "Per-vlan consistency status       : success", "Per-vlan consistency status       : ?"},
+		{"missing consistency", "Type-2 consistency status", "Other field"},
+		{"unknown mode", "Enabled", "Automatic"},
+		{"truncated Not Applicable", "up     success", "down*  Not    "},
+		{"invalid member", "up     success", "down*  bad    "},
+	} {
+		sw := &device.Switch{}
+		nxos.Observe(t.Context(), sw, device.DimVPC, strings.Replace(raw, tc.from, tc.to, 1))
+		if sw.Has(device.DimVPC) {
+			t.Fatalf("%s treated as complete", tc.label)
+		}
+	}
+	for _, state := range []string{"success", "failed "} {
+		sw := &device.Switch{}
+		nxos.Observe(t.Context(), sw, device.DimVPC, strings.Replace(raw, "up     success", "down*  "+state, 1))
+		if !sw.Has(device.DimVPC) || len(sw.State.VPC.Members) != 1 {
+			t.Fatalf("member failed to parse: %+v", sw.Issues)
+		}
+		m := sw.State.VPC.Members[0]
+		if !m.ViaPeer || m.Forwarding() || m.Degraded() != (state == "success") {
+			t.Fatalf("wrong verdict for %+v", m)
+		}
 	}
 }
 
@@ -204,8 +236,27 @@ func TestAssembleSkipsAbsentFeatures(t *testing.T) {
 }
 
 func FuzzObserve(f *testing.F) {
-	for _, name := range []string{"nve_peers.txt", "nve_vni.txt", "bgp.txt", "ospf.txt", "vpc.txt", "interfaces.txt", "port_channels.txt", "macs.txt", "l2routes.txt", "macip_new.txt", "cdp.txt"} {
-		f.Add(uint8(0), readFixture(f, name))
+	seeds := map[evidence.Dimension][]string{
+		device.DimConfig:       {"leaf.cfg", "spine.cfg"},
+		device.DimNVEPeers:     {"nve_peers.txt"},
+		device.DimNVEVNIs:      {"nve_vni.txt"},
+		device.DimBGP:          {"bgp.txt"},
+		device.DimOSPF:         {"ospf.txt"},
+		device.DimVPC:          {"vpc.txt", "vpc_ready.txt"},
+		device.DimInterfaces:   {"interfaces.txt"},
+		device.DimPortChannels: {"port_channels.txt"},
+		device.DimMACs:         {"macs.txt"},
+		device.DimL2Routes:     {"l2routes.txt"},
+		device.DimMACIPs:       {"macip_new.txt", "macip_old.txt"},
+		device.DimCDP:          {"cdp.txt"},
+	}
+	for i, p := range nxos.Probes() {
+		if len(seeds[p.Dimension]) == 0 || i > 255 {
+			f.Fatalf("missing seed for probe %s", p.Dimension)
+		}
+		for _, name := range seeds[p.Dimension] {
+			f.Add(uint8(i), readFixture(f, name))
+		}
 	}
 	f.Fuzz(func(t *testing.T, pick uint8, text string) {
 		probes := nxos.Probes()

@@ -73,6 +73,10 @@ type LinkCheck struct {
 type Audit struct {
 	Region string      `json:"region"`
 	Links  []LinkCheck `json:"links"`
+	// A CDP-only observation has no expected links or redundancy verdict.
+	Source       string   `json:"source,omitempty"`
+	Expectations string   `json:"expectations,omitempty"`
+	Observed     []string `json:"observed,omitempty"`
 	// Unmeshed lists VTEP–spine pairs without any link.
 	Unmeshed []string `json:"unmeshed,omitempty"`
 	VTEPs    []string `json:"vteps"`
@@ -83,7 +87,7 @@ type Audit struct {
 	// SpineLoads every spine's downlinks.
 	Uplinks    []Uplinks   `json:"uplinks"`
 	SpineLoads []SpineLoad `json:"spine_loads"`
-	// Unobserved lists intent switches the snapshot has no evidence for.
+	// Unobserved lists switches lacking evidence for this audit or observation.
 	Unobserved []string `json:"unobserved,omitempty"`
 	// Neighbors is every CDP adjacency of the region's switches,
 	// classified; VPCPairs pairs vPC peers by domain.

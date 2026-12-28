@@ -342,7 +342,7 @@ func health(ctx context.Context, sw Switch, cfg *device.Config, it *review.Item,
 	}
 	h := rollout.HealthOf(s.State)
 	if cfg.VPC != nil {
-		h.VPCPeerOK = s.State.VPC.ReadyForAccess(cfg.VPC.ID) && s.State.VPC.PeerLinkReady(cfg)
+		h.VPCPeerOK = s.State.VPC.ReadyForChange(cfg)
 		if !h.ActiveVLANsKnown() {
 			return rollout.Health{}, fmt.Errorf("%w: active vPC VLAN evidence missing", errPeerDrift)
 		}

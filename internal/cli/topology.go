@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	nboot "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/evidence"
@@ -23,7 +24,7 @@ import (
 )
 
 func topologyScope(cmd *cobra.Command, in *fabric.Intent) (map[netip.Addr]bool, error) {
-	if cmd.Name() != "topology" {
+	if cmd.Name() != "topology" || in == nil {
 		return nil, nil //nolint:nilnil // nil leaves other commands unrestricted, an empty scope would select no devices.
 	}
 	region, _ := cmd.Flags().GetString("region")
@@ -51,11 +52,15 @@ func newTopology(e env) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "topology",
 		Short: "fabric 拓扑：spine–VTEP 连线图与单机邻居树，逐层验证每条互联（物理/CDP/配置/OSPF）与上行冗余",
-		Long: "画出每个区域的 spine–VTEP 拓扑：两台 spine 为左右母线，每台 VTEP 一行，连线标出两端端口、速率与状态，故障处断开并注明最低失败层与原因；vPC 对用括号标出。\n" +
+		Long: "未提供意图时只展示 CDP 实测邻居和本地端口状态，预期连线与冗余未知。\n" +
+			"提供意图时，画出每个区域的 spine–VTEP 拓扑：两台 spine 为左右母线，每台 VTEP 一行，连线标出两端端口、速率与状态，故障处断开并注明最低失败层与原因；vPC 对用括号标出。\n" +
 			"--switch 以一台交换机为根画出全部邻居：fabric 互联、fabric 内其他交换机（如 border 对、vPC peer）、外部设备与管理网。\n" +
 			"每条互联按 端口状态 → CDP 邻居 → 两端配置 → OSPF 邻接 逐层验证；--detail 列出每个故障的两端详情、原因、影响与处置建议，--all 列出全部互联的逐层结果。",
 		Example: "  fabric topology\n  fabric topology --region sha2 --detail\n  fabric topology --switch SHA2-BDR02",
 		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimCDP, device.DimInterfaces, device.DimOSPF, device.DimBGP, device.DimPortChannels, device.DimVPC}, func(cmd *cobra.Command, _ []string, fleet *inventory.Fleet) error {
+			if fleet.Intent == nil {
+				return observedTopology(cmd, e, fleet, asJSON)
+			}
 			if view.sw != "" && region == "" {
 				if sw, err := fleet.Switch(view.sw); err == nil {
 					region = sw.Region
@@ -93,7 +98,7 @@ func newTopology(e env) *cobra.Command {
 			return nil
 		}),
 	}
-	ff.bindRead(c, true)
+	ff.bindRead(c, false)
 	c.Flags().StringVar(&region, "region", "", "只看一个区域")
 	c.Flags().StringVar(&view.sw, "switch", "", "以一台交换机为根画出它的全部邻居")
 	c.Flags().BoolVar(&view.detail, "detail", false, "列出每个故障的两端详情、原因、影响与处置建议")
@@ -104,6 +109,44 @@ func newTopology(e env) *cobra.Command {
 	completeSwitches(e, c, "switch")
 	completeRegions(e, c, "region")
 	return c
+}
+
+func observedTopology(cmd *cobra.Command, e env, f *inventory.Fleet, asJSON bool) error {
+	if len(f.Switches) == 0 {
+		return ncli.ErrNoData
+	}
+	root, _ := cmd.Flags().GetString("switch")
+	if root != "" && len(f.Switches) != 1 {
+		return exit(ExitError, "交换机名称不唯一，请进一步限定区域或设备范围")
+	}
+	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
+	restricted := e.linked || layout.Managed() || cmd.Flags().Changed("select") || cmd.Flags().Changed("exclude") ||
+		cmd.Flags().Changed("region") || root != ""
+	var audits []topology.Audit
+	for _, region := range f.Regions() {
+		audits = append(audits, topology.Observe(region, f.Members(region), restricted))
+	}
+	if asJSON {
+		if err := ncli.WriteCommandResult(cmd, audits, f.Freshness); err != nil {
+			return err
+		}
+	} else {
+		for _, a := range audits {
+			_ = term.Printf(e.stdout, "区域 %s  CDP 实测，预期连线与冗余未知\n", a.Region)
+			_ = term.Printf(e.stdout, "  有 CDP 证据 %d 台，邻接记录 %d 条\n", len(a.Observed), len(a.Neighbors))
+			for _, n := range a.Neighbors {
+				remote := n.Device + " " + n.RemotePort
+				if n.Redacted {
+					remote = "远端身份已隐藏"
+				}
+				_ = term.Printf(e.stdout, "  %s %s (%s) → %s\n", n.Switch, n.Port, n.LocalState, remote)
+			}
+			if len(a.Unobserved) > 0 {
+				_ = term.Printf(e.stdout, "  缺少 CDP 证据 %s\n", strings.Join(a.Unobserved, "、"))
+			}
+		}
+	}
+	return exit(ExitIncomplete, "缺少意图，仅展示 CDP 实测邻接，预期连线与冗余未知")
 }
 
 // onlySwitch keeps the links and uplinks of one switch.

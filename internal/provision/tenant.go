@@ -73,12 +73,36 @@ func usedVNIs(r *fabric.Region, obs *Observation) set.Set[uint32] {
 			add(v)
 		}
 	}
+	// Reserve every observed VNI, including incomplete and conflicting
+	// claims. Constructing full segment objects only to read their IDs
+	// duplicates the same SVI and routing tables on every leaf.
+	observed := make(map[fabric.VNI]struct{})
 	for _, sw := range r.Switches {
-		if cfg, ok := obs.config(sw.Name); ok {
-			for _, seg := range cfg.Segments() {
-				add(seg.VNI)
+		cfg, ok := obs.config(sw.Name)
+		if !ok {
+			continue
+		}
+		for _, v := range cfg.VLANs {
+			if v.VNI != 0 {
+				observed[v.VNI] = struct{}{}
 			}
 		}
+		for _, vrf := range cfg.VRFs {
+			if vrf.VNI != 0 {
+				observed[vrf.VNI] = struct{}{}
+			}
+		}
+		for vni := range cfg.EVPN {
+			observed[vni] = struct{}{}
+		}
+		if cfg.NVE != nil {
+			for vni := range cfg.NVE.Members {
+				observed[vni] = struct{}{}
+			}
+		}
+	}
+	for vni := range observed {
+		add(vni)
 	}
 	return used.Build()
 }

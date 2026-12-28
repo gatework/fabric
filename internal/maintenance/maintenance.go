@@ -251,6 +251,8 @@ func leaf(rep *Report, a topology.Audit, byName map[string]*device.Switch) {
 		}
 		peer = byName[rep.Peer]
 		rep.PeerIssues = peerIssues(a, peer, rep.Peer)
+		verifyDomain(rep, sw, pair.Domain)
+		verifyDomain(rep, peer, pair.Domain)
 	}
 	var standby device.Memberships
 	if peer != nil {
@@ -289,6 +291,25 @@ func leaf(rep *Report, a topology.Audit, byName map[string]*device.Switch) {
 	}
 }
 
+// verifyDomain checks both members of a pair even if the MAC table is empty.
+func verifyDomain(rep *Report, side *device.Switch, domain int) {
+	if side == nil || !side.Configured() || !side.Has(device.DimVPC) {
+		rep.Missing = append(rep.Missing, "双端 vPC 配置与运行证据")
+		return
+	}
+	v := side.State.VPC
+	switch v.DomainHealth(side.Config) {
+	case device.VPCUnknown:
+		rep.Missing = append(rep.Missing, side.Name+" 的 vPC peer-link 配置与运行证据")
+	case device.VPCFailed:
+		rep.Blockers = append(rep.Blockers, side.Name+" 的 vPC 域或 peer-link 异常")
+	case device.VPCReady:
+		if v.DomainID != domain || !v.ReadyForChange(side.Config) {
+			rep.Blockers = append(rep.Blockers, side.Name+" 的 vPC 域或本地成员冗余未通过复核")
+		}
+	}
+}
+
 // classifyHostPort counts a failed vPC as single-homed. Missing evidence
 // leaves the port unclassified until both peers have been observed.
 func classifyHostPort(rep *Report, sw, peer *device.Switch, domain int, p Port, standby device.Memberships) {
@@ -301,6 +322,10 @@ func classifyHostPort(rep *Report, sw, peer *device.Switch, domain int, p Port, 
 		rep.Missing = append(rep.Missing, fmt.Sprintf("%s 的双端 vPC 和聚合状态", p.Name))
 	case !sw.Configured() || !peer.Configured():
 		rep.Missing = append(rep.Missing, fmt.Sprintf("%s 的双端配置", p.Name))
+	case reliesOnPeer(sw.State.VPC, p.VPC) || reliesOnPeer(peer.State.VPC, p.VPC):
+		// A forwarded leg cannot prove takeover or a service outage. Avoid
+		// classifying these endpoints as confirmed single-homed interruptions.
+		rep.Blockers = append(rep.Blockers, fmt.Sprintf("%s 的 vPC %d 依赖对端转发，接管能力未证实", p.Name, p.VPC))
 	default:
 		active, known := canTakeOver(sw, peer, domain, p)
 		runtime, proven := rep.verifyStandby(sw, peer, p, standby)
@@ -322,6 +347,12 @@ func classifyHostPort(rep *Report, sw, peer *device.Switch, domain int, p Port, 
 		}
 		rep.DualHomed = append(rep.DualHomed, p)
 	}
+}
+
+func reliesOnPeer(v *device.VPCStatus, id int) bool {
+	return v != nil && slices.ContainsFunc(v.Members, func(m device.VPCMember) bool {
+		return m.ID == id && m.ViaPeer
+	})
 }
 
 // peerIssues lists what keeps the vPC peer from carrying the pair alone.

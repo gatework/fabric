@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS fabric_evaluations(
  UNIQUE(evaluation_id,subject,rule),
  FOREIGN KEY(collection_id,subject) REFERENCES fabric_objects(collection_id,subject) ON DELETE CASCADE
 );
+-- The cascading parent key differs from the evaluation lookup key. Without
+-- this index, retirement scans the whole batch for every deleted object.
+CREATE INDEX IF NOT EXISTS fabric_eval_subject ON fabric_evaluations(collection_id,subject);
 CREATE INDEX IF NOT EXISTS fabric_risk ON fabric_evaluations(evaluation_id,severity,status,seq);
 CREATE INDEX IF NOT EXISTS fabric_risk_page ON fabric_evaluations(collection_id,seq);
 CREATE INDEX IF NOT EXISTS fabric_eval_page ON fabric_evaluations(evaluation_id,seq);

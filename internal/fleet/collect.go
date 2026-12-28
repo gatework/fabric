@@ -8,6 +8,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gatework/fabric/vendors/nxos"
+
 	"github.com/gatework/netops/v2/batch"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
@@ -27,15 +29,27 @@ type CommandFailure struct {
 	Code    failure.Code `json:"code"`
 }
 
+// CommandCounts counts actual commands, not skipped conditional probes.
+// The parser reports coverage independently of transport success.
+type CommandCounts struct {
+	Attempted int `json:"attempted"`
+	Succeeded int `json:"succeeded"`
+	Failed    int `json:"failed"`
+}
+
 // CollectResult is one switch's collection outcome.
 type CollectResult struct {
-	Receipt   cache.Receipt    `json:"-"`
-	Mgmt      string           `json:"mgmt"`
-	Commands  int              `json:"commands"`
-	Succeeded int              `json:"succeeded"`
-	Rejected  int              `json:"rejected"`
-	Failures  []CommandFailure `json:"failures,omitempty"`
-	Error     string           `json:"error,omitempty"`
+	Core         CommandCounts    `json:"core"`
+	OptionalVRF  CommandCounts    `json:"optional_vrf"`
+	FailureStage string           `json:"failure_stage,omitempty"`
+	Retryable    bool             `json:"retryable"`
+	Receipt      cache.Receipt    `json:"-"`
+	Mgmt         string           `json:"mgmt"`
+	Commands     int              `json:"commands"`
+	Succeeded    int              `json:"succeeded"`
+	Rejected     int              `json:"rejected"`
+	Failures     []CommandFailure `json:"failures,omitempty"`
+	Error        string           `json:"error,omitempty"`
 }
 
 // ReusableCapture retains the actual device attempt independently of the
@@ -102,6 +116,7 @@ func Collect(ctx context.Context, targets []device.Device, root, environment str
 				row.Receipt.Failure = r.Codes[0]
 			}
 		}
+		row.FailureStage = row.failureStage()
 		results = append(results, row)
 	}
 	return results, err
@@ -112,10 +127,17 @@ func collectionResult(d device.Device, c capture.Capture, source cache.Source, m
 	commands := make([]string, 0, len(c.Outputs))
 	for _, o := range c.Outputs {
 		commands = append(commands, o.Command)
+		group := &row.Core
+		if slices.Contains(nxos.RawCaptures(), o.Command) {
+			group = &row.OptionalVRF
+		}
+		group.Attempted++
 		if o.OK() {
+			group.Succeeded++
 			row.Succeeded++
 			continue
 		}
+		group.Failed++
 		if o.Failure == failure.CodeRejected {
 			row.Rejected++
 		}
@@ -137,4 +159,36 @@ func collectionResult(d device.Device, c capture.Capture, source cache.Source, m
 		row.Receipt.StorageFailure = meta.StorageFailure
 	}
 	return row
+}
+
+// failureStage describes where the attempt stopped. Rejections that did
+// not stop the session remain visible in the per-phase command counters.
+func (r CollectResult) failureStage() string {
+	switch {
+	case r.Receipt.StorageFailure != "" || r.Receipt.Failure == failure.CodeStorage:
+		return "storage"
+	case r.Receipt.CloseFailure != "":
+		return "close"
+	case r.Receipt.IdentityConflict():
+		return "identity"
+	case r.Error == "":
+		return ""
+	}
+	for _, f := range r.Failures {
+		if f.Code != r.Receipt.Failure {
+			continue
+		}
+		switch {
+		case f.Command == nxos.RunningConfig:
+			return "configuration"
+		case slices.Contains(nxos.RawCaptures(), f.Command):
+			return "optional_vrf"
+		default:
+			return "runtime"
+		}
+	}
+	if r.Commands == 0 {
+		return "before_commands"
+	}
+	return "collection"
 }

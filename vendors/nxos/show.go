@@ -3,6 +3,7 @@ package nxos
 import (
 	"cmp"
 	"context"
+	"iter"
 	"strings"
 	"unicode/utf8"
 
@@ -23,9 +24,45 @@ const (
 	IssueConfigMalformed = "configuration_malformed"
 )
 
+const issueSamples = 20
+
+// Bound malformed output diagnostics while retaining a count of omitted rows.
+type showIssues struct {
+	parse.Scanner
+	count int
+}
+
+func (s *showIssues) Issue(code string, line int) {
+	s.count++
+	if s.count <= issueSamples {
+		s.Scanner.Issue(code, line)
+	}
+}
+
+func (s *showIssues) Issues() []evidence.Issue {
+	issues := s.Scanner.Issues()
+	if s.count > issueSamples {
+		issues = append(issues, evidence.Issue{Code: "issues_omitted", Count: s.count - issueSamples})
+	}
+	return issues
+}
+
+func showLines(ctx context.Context, text string) iter.Seq[parse.Line] {
+	return func(yield func(parse.Line) bool) {
+		for line := range parse.Lines(text) {
+			if line.Number%128 == 0 && ctx.Err() != nil {
+				return
+			}
+			if !yield(line) {
+				return
+			}
+		}
+	}
+}
+
 // result is what one show parser produced.
 type result struct {
-	scan parse.Scanner
+	scan showIssues
 	// header is set once a table header was recognized; a non-empty
 	// output without a header is not understood.
 	header bool
@@ -42,13 +79,43 @@ func (r *result) status() evidence.Status {
 
 // rejected reports output that says the command is unknown or the feature
 // is off.
-func rejected(text string) bool {
-	for line := range strings.SplitSeq(text, "\n") {
-		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "% Invalid") || strings.HasPrefix(t, "% Incomplete") ||
-			strings.Contains(t, "not enabled") || strings.HasPrefix(t, "Syntax error") {
-			return true
+func rejected(ctx context.Context, text string) (bool, error) {
+	if len(text) > parse.DefaultMaxBytes {
+		return false, parse.ErrLimit
+	}
+	// Most responses contain neither a command rejection nor enough
+	// separators to reach the limit. Skip the second line-by-line scan.
+	if (len(text) <= parse.DefaultMaxLines || strings.Count(text, "\n")+strings.Count(text, "\r") < parse.DefaultMaxLines) &&
+		!strings.Contains(text, "% Invalid") && !strings.Contains(text, "% Incomplete") &&
+		!strings.Contains(text, "Syntax error") && !strings.Contains(text, "not enabled") {
+		return false, ctx.Err()
+	}
+	for line := range showLines(ctx, text) {
+		if line.Number > parse.DefaultMaxLines {
+			return false, parse.ErrLimit
 		}
+		t := strings.TrimSpace(line.Text)
+		if strings.HasPrefix(t, "% Invalid") || strings.HasPrefix(t, "% Incomplete") ||
+			strings.HasPrefix(t, "Syntax error") || featureDisabled(t) {
+			return true, nil
+		}
+	}
+	return false, ctx.Err()
+}
+
+// Ordinary configuration and table rows can contain arbitrary descriptions.
+func featureDisabled(line string) bool {
+	if !strings.Contains(line, "not enabled") {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(line, "%"), strings.HasPrefix(line, "ERROR:"), strings.HasPrefix(line, "Error:"):
+		return true
+	}
+	first, _, _ := strings.Cut(line, " ")
+	switch strings.ToLower(first) {
+	case "vpc", "bgp", "nve", "ospf", "cdp", "evpn", "feature", "lacp":
+		return strings.HasSuffix(strings.TrimSuffix(line, "."), "not enabled")
 	}
 	return false
 }
@@ -114,7 +181,11 @@ func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, tex
 	if !utf8.ValidString(text) {
 		return evidence.StatusFailed, []evidence.Issue{{Code: IssueInvalidUTF8}}
 	}
-	if rejected(text) {
+	unsupported, err := rejected(ctx, text)
+	if err != nil {
+		return evidence.StatusFailed, []evidence.Issue{{Code: string(capture.ParseFailure(err))}}
+	}
+	if unsupported {
 		return evidence.StatusUnsupported, []evidence.Issue{{Code: IssueUnsupported}}
 	}
 	if dim == device.DimConfig {
@@ -129,16 +200,16 @@ func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, tex
 		return evidence.StatusComplete, nil
 	}
 	if blank(text) {
-		if sw.Configured() && Absent(sw.Config, dim) {
+		if sw.Configured() && (Absent(sw.Config, dim) || dim == device.DimPortChannels && EmptyPortChannelTable(sw.Config)) {
 			return evidence.StatusComplete, nil
 		}
 		return evidence.StatusPartial, []evidence.Issue{{Code: IssueHeaderMissing}}
 	}
-	parse, ok := showParser(ctx, dim)
+	parse, ok := showParser(dim)
 	if !ok {
 		return evidence.StatusUnsupported, []evidence.Issue{{Code: IssueUnsupported}}
 	}
-	r := parse(&sw.State, text)
+	r := parse(ctx, &sw.State, text)
 	if err := ctx.Err(); err != nil {
 		resetObservation(sw, dim)
 		return evidence.StatusFailed, []evidence.Issue{{Code: string(capture.ParseFailure(err))}}
@@ -146,7 +217,7 @@ func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, tex
 	return r.status(), r.scan.Issues()
 }
 
-func showParser(ctx context.Context, dim evidence.Dimension) (func(*device.State, string) *result, bool) {
+func showParser(dim evidence.Dimension) (func(context.Context, *device.State, string) *result, bool) {
 	switch dim {
 	case device.DimNVEPeers:
 		return parseNVEPeers, true
@@ -161,7 +232,7 @@ func showParser(ctx context.Context, dim evidence.Dimension) (func(*device.State
 	case device.DimInterfaces:
 		return parseInterfaces, true
 	case device.DimPortChannels:
-		return func(st *device.State, text string) *result { return parsePortChannels(ctx, st, text) }, true
+		return parsePortChannels, true
 	case device.DimMACs:
 		return parseMACs, true
 	case device.DimL2Routes:

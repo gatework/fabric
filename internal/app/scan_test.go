@@ -213,10 +213,19 @@ func TestHistoricalRecoveryAndRecurrence(t *testing.T) {
 
 func TestOlderProjectionRequiresExplicitRebuild(t *testing.T) {
 	t.Parallel()
+	for _, policy := range []string{"fabric.operational.v1", "fabric.operational.v2"} {
+		t.Run(policy, func(t *testing.T) {
+			t.Parallel()
+			testRebuildOldPolicy(t, policy)
+		})
+	}
+}
+
+func testRebuildOldPolicy(t *testing.T, oldPolicy string) {
+	t.Helper()
 	ctx := t.Context()
 	root := t.TempDir()
 	start := time.Now().UTC().Add(-time.Minute)
-	const oldPolicy = "fabric.operational.v1"
 	m := member(t, 0, "Down", start, false)
 	original, proofs, err := environment.AttestCommands(m.Receipt, m.Capture)
 	if err != nil {
@@ -231,9 +240,29 @@ func TestOlderProjectionRequiresExplicitRebuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(root, "lab.sqlite")
-	updateScanDB(t, path, `UPDATE fabric_batches SET version=1; DELETE FROM fabric_index_versions;`)
+	if oldPolicy == "fabric.operational.v1" {
+		updateScanDB(t, path, `UPDATE fabric_batches SET version=1; DELETE FROM fabric_index_versions;`)
+	} else {
+		// A v2 archive already has a binding but predates the evidence table.
+		updateScanDB(t, path, `UPDATE fabric_batches SET version=2;
+            DELETE FROM private_history_views WHERE name='fabric_scale_errors_v4';
+            DROP VIEW fabric_scale_errors_v4;
+            DROP VIEW private_evaluation_rows;
+            DROP TABLE private_evaluation_evidence;`)
+		updateScanDB(t, path, "UPDATE fabric_evaluations SET status='pass' WHERE status='fail'")
+		if _, err := RebuildRisk(ctx, path, "lab", "old", true); !errors.Is(err, errEvaluationMismatch) {
+			t.Fatalf("retired corrupt index: %v", err)
+		}
+		updateScanDB(t, path, `UPDATE fabric_evaluations AS f SET status=(
+            SELECT status FROM private_evaluations p WHERE p.evaluation_id=f.evaluation_id
+              AND p.subject=f.subject AND p.rule=f.rule)`)
+	}
 	if _, err := ScanRisk(ctx, path, "lab", "old", false); err == nil {
 		t.Fatal("implicit projection upgrade")
+	}
+	backup := filepath.Join(root, "rollback.sqlite")
+	if err := environment.BackupDatabase(ctx, path, backup); err != nil {
+		t.Fatal(err)
 	}
 	s, err := RebuildRisk(ctx, path, "lab", "old", true)
 	if err != nil || s.Evaluation != evaluationID("old", rules) || s.Failures != 1 {
@@ -243,6 +272,34 @@ func TestOlderProjectionRequiresExplicitRebuild(t *testing.T) {
 	old, err := environment.EvaluatedOutcomes(ctx, path, ref, evaluationID(c.ID, oldPolicy), nil)
 	if err != nil || len(old) != 2 {
 		t.Fatal("original assessment lost", err)
+	}
+	if replay, err := RebuildRisk(ctx, path, "lab", "old", true); err != nil || !replay.Reused || replay.Evaluation != s.Evaluation {
+		t.Fatalf("repeated rebuild: %+v, %v", replay, err)
+	}
+	verifyOldBackup(t, backup, ref, evaluationID(c.ID, oldPolicy))
+	updateScanDB(t, path, "UPDATE fabric_retired_versions SET outcomes=outcomes+1")
+	if err := environment.VerifyHistory(ctx, path, "lab"); err == nil {
+		t.Fatal("retired assessment missing or unverified")
+	}
+}
+
+func verifyOldBackup(t *testing.T, path string, ref environment.CollectionRef, evaluation string) {
+	t.Helper()
+	ctx := t.Context()
+	if err := environment.VerifyHistory(ctx, path, "lab"); err != nil {
+		t.Fatal(err)
+	}
+	if err := environment.Read(ctx, path, func(db *sql.DB) error {
+		var rollback bool
+		err := db.QueryRowContext(ctx, `SELECT EXISTS(
+            SELECT 1 FROM fabric_batches b JOIN fabric_evaluations f USING(collection_id,evaluation_id)
+            WHERE b.collection_id=? AND b.version IN (1,2) AND b.evaluation_id=? AND f.status='fail')`, ref.ID, evaluation).Scan(&rollback)
+		if err == nil && !rollback {
+			t.Error("old projection was not in the snapshot")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

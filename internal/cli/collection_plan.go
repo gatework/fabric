@@ -13,13 +13,17 @@ import (
 	"github.com/gatework/netops/v2/evidence"
 )
 
+const parallelSource = "fabric.parallel.source"
+
 // collectionPlan describes the exact upper bound of a session. Configuration
 // is always first. Only a complete configuration can suppress a feature probe.
 type collectionPlan struct {
-	Dimensions  []evidence.Dimension `json:"dimensions"`
-	Required    []evidence.Dimension `json:"required"`
-	Conditional []evidence.Dimension `json:"conditional"`
-	Optional    []string             `json:"optional"`
+	Parallel       int                  `json:"parallel"`
+	ParallelSource string               `json:"parallel_source"`
+	Dimensions     []evidence.Dimension `json:"dimensions"`
+	Required       []evidence.Dimension `json:"required"`
+	Conditional    []evidence.Dimension `json:"conditional"`
+	Optional       []string             `json:"optional"`
 }
 
 func planCollection(cmd *cobra.Command) (collectionPlan, error) {
@@ -50,6 +54,13 @@ func planCollection(cmd *cobra.Command) (collectionPlan, error) {
 		return collectionPlan{}, fmt.Errorf("%w: --dimension: %w", ncli.ErrUsage, err)
 	}
 	plan := collectionPlan{Conditional: []evidence.Dimension{}, Optional: []string{}}
+	if cmd.Flags().Lookup("parallel") != nil {
+		plan.Parallel, _ = cmd.Flags().GetInt("parallel")
+		plan.ParallelSource = cmd.Annotations[parallelSource]
+		if plan.ParallelSource == "" {
+			plan.ParallelSource = "caller"
+		}
+	}
 	for _, probe := range nxos.Probes() {
 		id := probe.Dimension
 		if !slices.Contains(dims, id) {

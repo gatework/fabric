@@ -28,8 +28,8 @@ import (
 //go:embed index.sql
 var indexDDL string
 
-const projectionVersion = 2
-const rules = "fabric.operational.v2"
+const projectionVersion = 4
+const rules = "fabric.operational.v4"
 
 type proof struct {
 	id, quality, identity, reason string
@@ -171,10 +171,10 @@ func (w *indexWriter) exec(ctx context.Context, query string, args ...any) {
 func (w *indexWriter) proofs(ctx context.Context, m *environment.Member, sw *device.Switch, commands []cache.CommandReceipt) {
 	gaps := 0
 	for _, d := range device.Dimensions() {
-		ref, i := commandProof(m, sw, commands, d)
+		ref, i := commandProofForRead(m, sw, commands, d, true)
 		if i >= 0 {
 			ref.id = environment.ObservationID(w.id, w.key, i)
-		} else if sw.Configured() && nxos.Absent(sw.Config, d) && w.refs[device.DimConfig].quality == "complete" {
+		} else if ref.reason == "dimension_missing" && sw.Configured() && nxos.Absent(sw.Config, d) && w.refs[device.DimConfig].quality == "complete" {
 			ref = w.refs[device.DimConfig]
 			ref.quality, ref.reason = "not_applicable", "configuration_absent"
 		}
@@ -198,7 +198,36 @@ func (w *indexWriter) proofs(ctx context.Context, m *environment.Member, sw *dev
 
 // Both replay and preview must use the same receipt as the decoded table.
 // Multiple responses to one probe are ambiguous even if the last one parsed.
+// correctedProjection replaces only decoder-derived partial coverage known to
+// prior NX-OS projections. The physical command, source, clock, and identity
+// must be precisely the ones that were re-attested and parsed successfully.
+func correctedProjection(m *environment.Member, sw *device.Switch, commands []cache.CommandReceipt, d cache.DimensionReceipt, c cache.CommandReceipt) bool {
+	if d.Status != evidence.StatusPartial || !sw.Has(d.Dimension) || !d.MatchesCommand(c.Command) ||
+		d.Identity != cache.IdentityMatched || c.Identity != cache.IdentityMatched || c.Source == cache.SourceFallback ||
+		c.Failure != "" || c.CollectionID == "" || d.Commands[0] != c {
+		return false
+	}
+	switch d.Dimension {
+	case device.DimNVEVNIs:
+		return slices.ContainsFunc(sw.State.NVEVNIs, func(v device.NVEVNI) bool { return v.Unconfigured })
+	case device.DimPortChannels:
+		if len(sw.State.PortChannels) != 0 || !nxos.EmptyPortChannelTable(sw.Config) || !sw.Config.MatchesIdentity(m.Device.Name, m.Device.Mgmt) {
+			return false
+		}
+		config, _ := commandProofForRead(m, sw, commands, device.DimConfig, true)
+		return config.quality == "complete"
+	default:
+		return false
+	}
+}
+
 func commandProof(m *environment.Member, sw *device.Switch, commands []cache.CommandReceipt, d evidence.Dimension) (proof, int) {
+	return commandProofForRead(m, sw, commands, d, false)
+}
+
+// Cross-device change and maintenance checks require the whole attempted
+// collection. Diagnostic reads may isolate a failed sibling probe.
+func commandProofForRead(m *environment.Member, sw *device.Switch, commands []cache.CommandReceipt, d evidence.Dimension, diagnostic bool) (proof, int) {
 	ref := proof{quality: "missing", identity: "unknown", reason: "dimension_missing"}
 	pos := -1
 	for i, o := range m.Capture.Outputs {
@@ -207,7 +236,7 @@ func commandProof(m *environment.Member, sw *device.Switch, commands []cache.Com
 		}
 		if pos >= 0 {
 			ref.reason = "ambiguous_observation"
-			return ref, i
+			return ref, -1
 		}
 		pos = i
 	}
@@ -219,7 +248,23 @@ func commandProof(m *environment.Member, sw *device.Switch, commands []cache.Com
 	if c.Identity == cache.IdentityMatched || c.Identity == cache.IdentityMismatch {
 		ref.identity = string(c.Identity)
 	}
+	status, independent := proofCoverage(m, sw, commands, d, c, diagnostic)
+	switch {
+	case !status.Usable() || c.Command != m.Capture.Outputs[pos].Command || !c.Source.Available() || c.Failure != "" || !c.Digest.Valid() || ref.at.IsZero():
+		ref.reason = "observation_unavailable"
+	case c.Identity != cache.IdentityMatched || c.CollectionID == "":
+		ref.quality, ref.reason = "partial", "identity_unconfirmed"
+	case !status.Complete() || c.Source == cache.SourceFallback || !independent && fleet.DegradedReceipt(&m.Receipt):
+		ref.quality, ref.reason = "partial", "observation_incomplete"
+	default:
+		ref.quality, ref.reason = "complete", ""
+	}
+	return ref, pos
+}
+
+func proofCoverage(m *environment.Member, sw *device.Switch, commands []cache.CommandReceipt, d evidence.Dimension, c cache.CommandReceipt, diagnostic bool) (evidence.Status, bool) {
 	status := sw.Coverage.Status(d)
+	var independent bool
 	for _, r := range m.Receipt.Dimensions {
 		if r.Dimension != d && r.Dimension != "commands" && !(d == device.DimConfig && r.Dimension == "config") {
 			continue
@@ -227,22 +272,19 @@ func commandProof(m *environment.Member, sw *device.Switch, commands []cache.Com
 		if r.Dimension == "commands" && !slices.ContainsFunc(r.Commands, func(other cache.CommandReceipt) bool { return c.Command == other.Command }) {
 			continue
 		}
+		if diagnostic && r.Dimension == "commands" && r.Status == evidence.StatusPartial && fleet.IndependentCommand(&m.Receipt, c) {
+			independent = true
+			continue
+		}
+		if diagnostic && r.Dimension == d && correctedProjection(m, sw, commands, r, c) {
+			continue
+		}
 		status = evidence.Worse(status, r.Status)
 		if !r.Source.Available() || r.HasFallback() || r.Identity != "" && r.Identity != cache.IdentityMatched {
 			status = evidence.Worse(status, evidence.StatusPartial)
 		}
 	}
-	switch {
-	case !status.Usable() || c.Command != m.Capture.Outputs[pos].Command || !c.Source.Available() || c.Failure != "" || !c.Digest.Valid() || ref.at.IsZero():
-		ref.reason = "observation_unavailable"
-	case c.Identity != cache.IdentityMatched || c.CollectionID == "":
-		ref.quality, ref.reason = "partial", "identity_unconfirmed"
-	case !status.Complete() || c.Source == cache.SourceFallback || fleet.DegradedReceipt(&m.Receipt):
-		ref.quality, ref.reason = "partial", "observation_incomplete"
-	default:
-		ref.quality, ref.reason = "complete", ""
-	}
-	return ref, pos
+	return status, independent
 }
 
 type scopeKey struct {
@@ -288,7 +330,7 @@ func (w *indexWriter) evaluate(ctx context.Context, d evidence.Dimension, id, ru
 	w.record(ctx, d, id, rule, status)
 }
 
-func (w *indexWriter) record(ctx context.Context, d evidence.Dimension, id, rule, status string) {
+func (w *indexWriter) record(ctx context.Context, d evidence.Dimension, id, rule, status string, proofs ...assess.Proof) {
 	severity := ruleCatalog[rule].meta.Severity.String()
 	p := w.refs[d]
 	key := [2]string{id, rule}
@@ -297,7 +339,7 @@ func (w *indexWriter) record(ctx context.Context, d evidence.Dimension, id, rule
 	if p.quality != "complete" || dup || extra != "" && w.refs[extra].quality != "complete" {
 		status = "unknown"
 	}
-	w.outcomes[key] = assess.Observation{DeviceKey: w.key, Subject: id, Rule: rule, Status: status, Severity: severity, Policy: w.policy, ObservedAt: p.at, SupportingAt: w.refs[extra].at, ObservationID: p.id}
+	w.outcomes[key] = assess.Observation{DeviceKey: w.key, Subject: id, Rule: rule, Status: status, Severity: severity, Policy: w.policy, ObservedAt: p.at, SupportingAt: w.refs[extra].at, ObservationID: p.id, Evidence: proofs}
 	w.exec(ctx, `INSERT INTO fabric_evaluations VALUES(NULL,?,?,?,?,?,?,?) ON CONFLICT(evaluation_id,subject,rule) DO UPDATE SET status='unknown'`, w.id, w.evaluation, id, d, rule, status, severity)
 }
 

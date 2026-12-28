@@ -252,7 +252,10 @@ func TestReadOnlyFleetFlags(t *testing.T) {
 			t.Fatalf("missing intent flag on %s", path)
 		}
 		required := cmd.Flags().Lookup("intent").Annotations[cobra.BashCompOneRequiredFlag]
-		if slices.Contains([]string{"topology", "impact", "port free"}, path) && len(required) == 0 {
+		if path == "topology" && len(required) != 0 {
+			t.Error("CDP observations should not require an intent")
+		}
+		if slices.Contains([]string{"impact", "port free"}, path) && len(required) == 0 {
 			t.Errorf("%s lost required intent", path)
 		}
 	}

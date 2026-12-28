@@ -86,7 +86,7 @@ func (p Profile) Commands(dim evidence.Dimension) []string {
 
 // Absent reports whether the configuration proves the dimension has
 // nothing to show, so it need not be collected: no vPC domain, no NVE
-// interface, no port-channel, no OSPF process.
+// interface, no OSPF process.
 func Absent(cfg *device.Config, dim evidence.Dimension) bool {
 	if cfg == nil {
 		return false
@@ -103,6 +103,22 @@ func Absent(cfg *device.Config, dim evidence.Dimension) bool {
 	default:
 		return false
 	}
+}
+
+// EmptyPortChannelTable reports whether a successful, empty response agrees
+// with a complete configuration. A missing or rejected probe is not an empty
+// response. Keep the probe mandatory even on switches without a bundle.
+func EmptyPortChannelTable(cfg *device.Config) bool {
+	if cfg == nil || len(cfg.Interfaces) == 0 || cfg.VPC != nil {
+		return false
+	}
+	for name, port := range cfg.Interfaces {
+		_, kind := device.CanonicalInterface(name)
+		if kind == device.KindPortChannel || port.ChannelGroup != 0 || port.PeerLink || port.VPC != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // Assemble builds a switch from command outputs keyed by command. A

@@ -192,7 +192,7 @@ func TestModelPinnedRegistryCall(t *testing.T) {
 
 func TestReviewedCatalog(t *testing.T) {
 	t.Parallel()
-	replaytest.Catalog(t, Operations(), OperationsForEnvironment("lab", t.TempDir()), 67)
+	replaytest.Catalog(t, Operations(), OperationsForEnvironment("lab", t.TempDir()), 85)
 }
 
 func TestModelConditionalReceipt(t *testing.T) {
@@ -246,5 +246,29 @@ func TestReprojectRejectsPrivateHopAndUnknownPeer(t *testing.T) {
 				t.Fatal("untrusted row escaped or verified sibling was lost")
 			}
 		})
+	}
+}
+
+func TestModelVerifiedEmptyPortChannels(t *testing.T) {
+	t.Parallel()
+	req := modelRequest(t, "port_channels", "port_channels", "\n")
+	d := req.Member.Device
+	d.Name = "leaf"
+	c := req.Member.Capture
+	c.Outputs[0].Raw = "hostname leaf\ninterface Ethernet1/1\n  switchport\n"
+	for i := range c.Outputs {
+		c.Outputs[i].Identity = cache.IdentityMatched
+		c.Outputs[i].CollectionID = "same-session"
+	}
+	rc := ops.Receipt(d, ops.CommandSet{"commands": {nxos.RunningConfig, c.Outputs[1].Command}}, []evidence.Dimension{"commands"}, c, cache.SourceCollected, nil)
+	req.DeviceKey = rc.DeviceKey()
+	var err error
+	req.Member, err = environment.AttestedMember(rc, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := decodeModel(t.Context(), req)
+	if err != nil || len(page.Gaps) > 0 || page.Total != 0 || len(page.Evidence) != 2 {
+		t.Fatalf("empty bundle proof: %+v %v", page, err)
 	}
 }

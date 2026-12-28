@@ -1,6 +1,7 @@
 package nxos
 
 import (
+	"context"
 	"strings"
 
 	"github.com/gatework/netops/v2/parse"
@@ -31,18 +32,38 @@ func nextHops(fields []string) []string {
 	return out
 }
 
-func parseL2Routes(st *device.State, text string) *result {
+func routeHeader(line string, withIP bool) (ipFirst, valid bool) {
+	cols := strings.Join(strings.Fields(strings.ToLower(line)), " ")
+	cols = strings.ReplaceAll(cols, "mac address", "mac")
+	cols = strings.ReplaceAll(cols, "seq no", "seq")
+	cols = strings.ReplaceAll(cols, "next-hops", "nexthop")
+	switch cols {
+	case "topology mac prod flags seq nexthop":
+		return false, !withIP
+	case "topology mac host ip prod flags seq nexthop":
+		return true, withIP
+	case "topology mac prod flags seq host ip nexthop":
+		return false, withIP
+	}
+	return false, false
+}
+
+func parseL2Routes(ctx context.Context, st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
 	st.L2Routes = make([]device.L2Route, 0, rowCapacity(text))
 	legend := true
 	var tok tokens
-	for line := range parse.Lines(text) {
+	for line := range showLines(ctx, text) {
 		t := strings.TrimSpace(line.Text)
 		switch {
 		case t == "" || dashes(t):
 			continue
 		case strings.HasPrefix(t, "Topology"):
-			r.header, legend = true, false
+			_, r.header = routeHeader(t, false)
+			legend = !r.header
+			if legend {
+				r.scan.Issue(IssueHeaderMissing, line.Number)
+			}
 			continue
 		case legend:
 			continue
@@ -50,9 +71,14 @@ func parseL2Routes(st *device.State, text string) *result {
 		f := tok.split(t)
 		switch {
 		case len(f) >= 6 && isMAC(f[1]):
+			seq := atoiStrict(f[4])
+			if _, err := fabric.ParseVLAN(f[0]); err != nil || seq < 0 {
+				r.scan.Issue(parse.IssueUnparsed, line.Number)
+				continue
+			}
 			st.L2Routes = append(st.L2Routes, device.L2Route{
 				Topology: f[0], MAC: fabric.MAC(strings.ToLower(f[1])), Producer: f[2], Flags: f[3],
-				Sequence: max(atoiStrict(f[4]), 0), NextHops: nextHops(f[5:]),
+				Sequence: seq, NextHops: nextHops(f[5:]),
 			})
 		default:
 			r.scan.Issue(parse.IssueUnparsed, line.Number)
@@ -63,19 +89,22 @@ func parseL2Routes(st *device.State, text string) *result {
 
 // parseMACIPs reads both column orders: newer releases put "Host IP" after
 // the MAC, 7.0(3)I7 puts it after "Seq No". The header decides.
-func parseMACIPs(st *device.State, text string) *result {
+func parseMACIPs(ctx context.Context, st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
 	st.MACIPs = make([]device.MACIPRoute, 0, rowCapacity(text))
 	legend, ipFirst := true, true
 	var tok tokens
-	for line := range parse.Lines(text) {
+	for line := range showLines(ctx, text) {
 		t := strings.TrimSpace(line.Text)
 		switch {
 		case t == "" || dashes(t):
 			continue
 		case strings.HasPrefix(t, "Topology"):
-			r.header, legend = true, false
-			ipFirst = strings.Index(t, "Host IP") < strings.Index(t, "Prod")
+			ipFirst, r.header = routeHeader(t, true)
+			legend = !r.header
+			if legend {
+				r.scan.Issue(IssueHeaderMissing, line.Number)
+			}
 			continue
 		case legend:
 			continue
@@ -85,12 +114,12 @@ func parseMACIPs(st *device.State, text string) *result {
 		case len(f) >= 7 && isMAC(f[1]):
 			e := device.MACIPRoute{Topology: f[0], MAC: fabric.MAC(strings.ToLower(f[1]))}
 			if ipFirst {
-				e.IP, e.Producer, e.Flags, e.Sequence = f[2], f[3], f[4], max(atoiStrict(f[5]), 0)
+				e.IP, e.Producer, e.Flags, e.Sequence = f[2], f[3], f[4], atoiStrict(f[5])
 			} else {
-				e.Producer, e.Flags, e.Sequence, e.IP = f[2], f[3], max(atoiStrict(f[4]), 0), f[5]
+				e.Producer, e.Flags, e.Sequence, e.IP = f[2], f[3], atoiStrict(f[4]), f[5]
 			}
 			ip, ok := endpointAddress(e.IP)
-			if !ok {
+			if _, err := fabric.ParseVLAN(f[0]); err != nil || !ok || e.Sequence < 0 {
 				r.scan.Issue(parse.IssueUnparsed, line.Number)
 				continue
 			}
@@ -104,7 +133,7 @@ func parseMACIPs(st *device.State, text string) *result {
 	return r
 }
 
-func parseCDP(st *device.State, text string) *result {
+func parseCDP(ctx context.Context, st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
 	st.Neighbors = []device.CDPNeighbor{}
 	var cur *device.CDPNeighbor
@@ -120,7 +149,7 @@ func parseCDP(st *device.State, text string) *result {
 		}
 		cur = nil
 	}
-	for line := range parse.Lines(text) {
+	for line := range showLines(ctx, text) {
 		t := strings.TrimSpace(line.Text)
 		switch {
 		case strings.HasPrefix(t, "Device ID:"):

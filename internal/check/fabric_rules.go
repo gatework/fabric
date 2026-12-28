@@ -77,16 +77,29 @@ func FabricRules() []assess.Rule[*Fabric] {
 	}
 }
 
+func unanimous[V comparable](values map[string]V) bool {
+	var first V
+	seen := false
+	for _, v := range values {
+		if seen && first != v {
+			return false
+		}
+		first, seen = v, true
+	}
+	return true
+}
+
 // outliers reports, for each key, the members that hold a minority value.
 func outliers[K comparable, V comparable](f *Fabric, sub func(K) assess.Subject, values map[K]map[string]V, describe func(K, V, []string) string) []assess.Finding {
 	var out []assess.Finding
 	for k, byMember := range values {
-		var members []drift.Member[V]
+		// For a unanimous group no tie-break, sorting or text conversion is needed.
+		if unanimous(byMember) {
+			continue
+		}
+		members := make([]drift.Member[V], 0, len(byMember))
 		for _, who := range slices.Sorted(maps.Keys(byMember)) {
 			members = append(members, drift.Member[V]{ID: who, Value: byMember[who]})
-		}
-		if len(members) < 2 {
-			continue
 		}
 		a := drift.Consensus(members, func(v V) string { return fmt.Sprintf("%#v", v) }, 0)
 		if len(a.Outliers) == 0 {
@@ -121,7 +134,7 @@ func vlanMapping(f *Fabric, sub assess.Subject) []assess.Finding {
 				continue
 			}
 			if values[v] == nil {
-				values[v] = map[string]fabric.VNI{}
+				values[v] = make(map[string]fabric.VNI)
 			}
 			values[v][sw.Name] = def.VNI
 		}
@@ -146,7 +159,7 @@ func vniGateway(f *Fabric, sub assess.Subject) []assess.Finding {
 			}
 			addr, _ := seg.SVI.Primary()
 			if values[seg.VNI] == nil {
-				values[seg.VNI] = map[string]gateway{}
+				values[seg.VNI] = make(map[string]gateway)
 			}
 			values[seg.VNI][sw.Name] = gateway{VRF: seg.SVI.VRF, Address: addr}
 		}

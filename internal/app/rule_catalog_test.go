@@ -29,49 +29,58 @@ type domainTable struct {
 	body string
 }
 
-func domainRead(t *testing.T, name string) string {
-	t.Helper()
+func domainRead(tb testing.TB, name string) string {
+	tb.Helper()
 	b, e := os.ReadFile("../../vendors/nxos/testdata/" + name)
 	if e != nil {
-		t.Fatal(e)
+		tb.Fatal(e)
 	}
 	return string(b)
 }
-func domainMember(t *testing.T, no int, at time.Time, tables ...domainTable) environment.Member {
-	t.Helper()
-	d := nd.Device{ID: fmt.Sprintf("leaf-%d", no), Name: fmt.Sprintf("DC1-LEF%02d", no), Site: "dc1", Role: "leaf", Mgmt: netip.MustParseAddr(fmt.Sprintf("198.51.100.%d", no+10)), Platform: nxos.Platform}
+func domainMember(tb testing.TB, no int, at time.Time, tables ...domainTable) environment.Member {
+	tb.Helper()
+	return domainMemberClocks(tb, no, at, nil, tables...)
+}
+
+func domainMemberClocks(tb testing.TB, no int, at time.Time, clocks map[evidence.Dimension]time.Time, tables ...domainTable) environment.Member {
+	tb.Helper()
+	d := nd.Device{ID: fmt.Sprintf("leaf-%d", no), Name: fmt.Sprintf("DC1-LEF%02d", no), Site: "dc1", Role: "leaf", Mgmt: netip.AddrFrom4([4]byte{198, 51, byte(100 + no/240), byte(no%240 + 10)}), Platform: nxos.Platform}
 	c := capture.Capture{Host: d.Mgmt}
 	cmd := ops.CommandSet{}
 	var dims []evidence.Dimension
 	for _, v := range tables {
 		k, err := (nxos.Profile{}).Command(v.dim)
 		if err != nil {
-			t.Fatal(err)
+			tb.Fatal(err)
 		}
 		dims = append(dims, v.dim)
 		cmd[v.dim] = []string{k}
-		c.Outputs = append(c.Outputs, capture.Output{Command: k, Raw: v.body, RecordedAt: at, Identity: cache.IdentityMatched, CollectionID: "physical"})
+		observed, ok := clocks[v.dim]
+		if !ok {
+			observed = at
+		}
+		c.Outputs = append(c.Outputs, capture.Output{Command: k, Raw: v.body, RecordedAt: observed, Identity: cache.IdentityMatched, CollectionID: "physical"})
 	}
 	rc := ops.Receipt(d, cmd, dims, c, cache.SourceCollected, nil)
 	rc.Stored = true
 	m, p, e := environment.AttestCommands(rc, c)
 	if e != nil {
-		t.Fatal(e)
+		tb.Fatal(e)
 	}
-	sw := rebuildSwitch(t.Context(), environment.VerifiedMember{Member: m, Proofs: p})
+	sw := rebuildSwitch(tb.Context(), environment.VerifiedMember{Member: m, Proofs: p})
 
 	for _, v := range dims {
 		if !sw.Has(v) {
-			t.Fatalf("%s %s incomplete", d.Name, v)
+			tb.Fatalf("%s %s incomplete", d.Name, v)
 		}
 	}
 	IndexMember(&m, sw, p)
 	return m
 }
-func domainPublish(t *testing.T, root, id string, at time.Time, ms ...environment.Member) string {
-	t.Helper()
-	if e := environment.Publish(t.Context(), root, "lab", environment.Collection{Module: "fabric", ID: id, Started: at, Finished: at, Devices: ms}); e != nil {
-		t.Fatal(e)
+func domainPublish(tb testing.TB, root, id string, at time.Time, ms ...environment.Member) string {
+	tb.Helper()
+	if e := environment.Publish(tb.Context(), root, "lab", environment.Collection{Module: "fabric", ID: id, Started: at, Finished: at, Devices: ms}); e != nil {
+		tb.Fatal(e)
 	}
 	return filepath.Join(root, "lab.sqlite")
 }
@@ -144,7 +153,11 @@ func TestFrozenRulesAgainstSwitchCatalog(t *testing.T) {
 			if f.Verdict == "fail" {
 				seen = true
 			}
-			if f.Severity != meta.Severity.String() || len(f.EvidenceIDs) < len(meta.Requires) {
+			required := len(meta.Requires)
+			if meta.ID == check.RuleSwitchScale {
+				required = 1 + len(check.ScaleEvidence(f.Subject.Name))
+			}
+			if f.Severity != meta.Severity.String() || len(f.EvidenceIDs) < required {
 				t.Errorf("missing support %s %+v", meta.ID, f)
 			}
 		}
@@ -200,7 +213,7 @@ func TestArchivedRulesCoverLegacyCatalog(t *testing.T) {
 	t.Parallel()
 	descriptors := ArchivedRules()
 	ids := check.RuleIDs()
-	if len(descriptors) != len(ids)+2 {
+	if len(descriptors) != len(ids)+1 {
 		t.Fatalf("%d rules for %d legacy IDs", len(descriptors), len(ids))
 	}
 	for i, d := range descriptors {
