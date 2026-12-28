@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/parse"
 	"github.com/gatework/netops/v2/set"
@@ -30,13 +31,16 @@ func ParseConfig(ctx context.Context, text string) (*device.Config, error) {
 	}
 	content, err := parse.New(ctx, text, configLimits)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrMalformed, err)
+		return nil, capture.ParseError("nxos: configuration", err)
 	}
 	cfg := device.NewConfig()
 	cfg.Fingerprint = string(evidence.DigestString(fingerprintText(text)))
 	cfg.Management.DomainLookup = true
 	p := configParser{cfg: cfg}
 	p.parse(content)
+	if err := ctx.Err(); err != nil {
+		return nil, capture.ParseError("nxos: configuration", err)
+	}
 	if p.malformed {
 		return nil, fmt.Errorf("%w: invalid overlay configuration", ErrMalformed)
 	}

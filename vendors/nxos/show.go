@@ -1,10 +1,12 @@
 package nxos
 
 import (
+	"cmp"
 	"context"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/parse"
 
@@ -106,6 +108,9 @@ func resetObservation(sw *device.Switch, dim evidence.Dimension) {
 }
 
 func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, text string) (evidence.Status, []evidence.Issue) {
+	if err := ctx.Err(); err != nil {
+		return evidence.StatusFailed, []evidence.Issue{{Code: string(capture.ParseFailure(err))}}
+	}
 	if !utf8.ValidString(text) {
 		return evidence.StatusFailed, []evidence.Issue{{Code: IssueInvalidUTF8}}
 	}
@@ -115,7 +120,7 @@ func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, tex
 	if dim == device.DimConfig {
 		cfg, err := ParseConfig(ctx, text)
 		if err != nil || cfg.Fingerprint == string(evidence.DigestString("")) {
-			return evidence.StatusFailed, []evidence.Issue{{Code: IssueConfigMalformed}}
+			return evidence.StatusFailed, []evidence.Issue{{Code: cmp.Or(string(capture.ParseFailure(err)), IssueConfigMalformed)}}
 		}
 		sw.Config = cfg
 		if sw.Name == "" {
@@ -134,6 +139,10 @@ func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, tex
 		return evidence.StatusUnsupported, []evidence.Issue{{Code: IssueUnsupported}}
 	}
 	r := parse(&sw.State, text)
+	if err := ctx.Err(); err != nil {
+		resetObservation(sw, dim)
+		return evidence.StatusFailed, []evidence.Issue{{Code: string(capture.ParseFailure(err))}}
+	}
 	return r.status(), r.scan.Issues()
 }
 

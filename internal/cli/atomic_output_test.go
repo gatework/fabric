@@ -36,16 +36,22 @@ func TestExportReplacesOnlyCompletedRegularFile(t *testing.T) {
 		t.Fatal("cancelled export succeeded")
 	}
 	same, err := os.Stat(dest)
-	if err != nil || !os.SameFile(info, same) {
+	if err != nil || !os.SameFile(info, same) || same.Mode().Perm() != 0640 {
 		t.Fatal("interrupted export replaced the original")
 	}
 	cmd.SetContext(t.Context())
 	if err := writeOutput(cmd, dest, []byte("second")); err != nil {
 		t.Fatal(err)
 	}
+	// disk.WriteFile stages a private replacement even if the previous
+	// export was explicitly shared. Its other hard links must stay intact.
 	next, err := os.Stat(dest)
-	if err != nil || os.SameFile(info, next) || next.Mode().Perm() != 0640 {
+	if err != nil || os.SameFile(info, next) || next.Mode().Perm() != 0600 {
 		t.Fatalf("replacement mode/inode: %v, %v", next, err)
+	}
+	old, err := os.Stat(link)
+	if err != nil || !os.SameFile(info, old) || old.Mode().Perm() != 0640 {
+		t.Fatalf("changed old hard link: %v, %v", old, err)
 	}
 	sym := filepath.Join(dir, "symlink")
 	if err := os.Symlink(dest, sym); err != nil {

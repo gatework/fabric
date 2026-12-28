@@ -228,7 +228,7 @@ func commandProof(m *environment.Member, sw *device.Switch, commands []cache.Com
 			continue
 		}
 		status = evidence.Worse(status, r.Status)
-		if !r.Source.Available() || r.Source == cache.SourceFallback || r.Identity != "" && r.Identity != cache.IdentityMatched {
+		if !r.Source.Available() || r.HasFallback() || r.Identity != "" && r.Identity != cache.IdentityMatched {
 			status = evidence.Worse(status, evidence.StatusPartial)
 		}
 	}

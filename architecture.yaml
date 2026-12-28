@@ -160,3 +160,11 @@ rules:
   - name: commands only wire the cli package
     packages: [./cmd/...]
     only_local: [./internal/cli]
+
+  - name: CLI delegates connections to adapters
+    packages: [./internal/cli]
+    deny: [./cmd/..., ./operator, github.com/gatework/net-connector/connector]
+
+  - name: fixtures cannot reach live devices
+    packages: [./internal/corpus, ./internal/synth]
+    deny: [./cmd/..., ./operator, ./internal/cli, ./adapter/netconnector, github.com/gatework/net-connector/...]

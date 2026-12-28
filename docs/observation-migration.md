@@ -2,10 +2,13 @@
 
 ## 先迁移脚本
 
+- 原生 `fabric collect --dry-run --json` 的操作名改为 `fabric.collect.preview`，结果版本保持 1。有效选择器未匹配设备时会得到 `ok` 和空的 `result.targets`，提交前仍应确认目标非空。托管入口保留授权设备引用，不能用原生清单替代授权范围。
 - 将依赖默认清单的全量调用改为 `fabric collect --all`。小范围调用用 `--host` 或重复 `--select`。它们与 `--all` 互斥。显式 `--intent` 和 `--configured-members` 继续支持。`--exclude` 单独使用不能确认采集范围。预览可省略确认参数。
 - `--dimension` 可重复，接受 `configuration`、`cdp`、`nve_peers`、`nve_vnis`、`bgp_evpn`、`ospf`、`vpc`、`interfaces`、`port_channels`、`macs`、`l2routes`、`mac_ips`。配置始终先读，预览中的 `required` 和 `conditional` 列出必要维度和按配置决定是否执行的维度。省略维度时还会请求 `optional` 中的两条 VRF 补充命令。单条可选命令遭拒会保留回执，连接或预算中断仍会中止采集。
 - 默认刷新，`--max-age 5m` 允许复用同一环境、设备、逻辑视图上五分钟内身份已核实的完整命令。只校验所选范围及依赖。沿用原采样时间，失败、缺项和受变更影响的设备需要重新采集。不会把旧批次的成功答案拼到新批次缺失的维度中。
 - CLI 和 MCP 复用同一规划器。先检查 `--dry-run --json` 的 `result.targets` 和 `result.plan`，再提交同一范围。MCP 的 `dimension` 是字符串数组。详见 [MCP 操作](mcp-readiness.md)。
+
+Fabric 使用共享文件写入接口导出的计划等文件，首次写入和覆盖时权限均为 `0600`。以前对旧文件授予的组读取权限只对旧副本有效。需要共享时，先核对内容，再通过授权的交付流程提供副本。取消操作保留原文件和原权限。
 
 ## 确认提交和交付
 
@@ -30,3 +33,9 @@
 用 `netops evidence fabric.current --environment lab --dimension cdp --dimension configuration --json` 逐设备查看各维度最近尝试和可用证据。仅刷新配置后，CDP 仍显示原批次及采样时间。遇到失败要同时查看 `attempt_id`、`member_failure` 和 `fallback`。需要明细时按该维度的 `collection_id` 回放。
 
 环境诊断和 `--max-age` 复用按每台设备最后一次采集检查所需命令。联合读取多台交换机时，不同环境批次、运行态采样相差超过五分钟、过期或失败的证据会使结果标为不完整。仍可单独查看各设备。需要作出联合判断时，在同一批次补采有关设备和维度。相同设备会话名不能替代同一环境批次。回退、设备身份无法核实、会话关闭失败或持久化失败均不能证明问题已恢复。
+
+复验时，单条命令沿用旧值就足以使所属维度的比较结果为 `unknown`。同一设备任一命令出现身份冲突时，其他维度也不能证明问题已恢复。`fabric diff` 在所选范围任一侧有身份冲突时返回 `drifted`，避免把冲突报告成设备新增或移除。仍可用 `--switch` 单查其他可信设备。
+
+分页读取 `fabric.current` 时先省略偏移，后续保持交换机和维度筛选条件不变。将 `result.next_offset` 与 `result.revision` 一并传给下次调用的 `offset` 和 `revision`。遇到 `revision_changed` 时丢弃先前分页，从头读取。固定批次回放不受该分页规则影响。
+
+托管采集的并发数受宿主和配置上限约束。NX-OS 配置和聚合口解析区分 `timeout`、`cancelled` 和 `limit_exceeded`。出现这些问题时，禁止把空表解读为没有邻居、链路或配置。核实原始采样的覆盖范围后再复验。
