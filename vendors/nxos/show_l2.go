@@ -1,10 +1,12 @@
 package nxos
 
 import (
+	"cmp"
 	"context"
 	"regexp"
 	"strings"
 
+	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/parse"
 	nxparse "github.com/gatework/netparse/nxos"
 
@@ -202,7 +204,7 @@ func parsePortChannels(ctx context.Context, st *device.State, text string) *resu
 	summary, err := nxparse.DecodePortChannels(ctx, parse.Lines(text), parse.Limits{})
 	if err != nil {
 		r := &result{header: true}
-		r.scan.Fail("port_channel_input_failed")
+		r.scan.Fail(cmp.Or(string(capture.ParseFailure(err)), "port_channel_input_failed"))
 		return r
 	}
 	r := &result{header: summary.Header}

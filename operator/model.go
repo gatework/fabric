@@ -11,6 +11,7 @@ import (
 	"github.com/gatework/fabric/vendors/nxos"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 	op "github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/operator/replay"
 )
@@ -92,6 +93,12 @@ func decodeModel(ctx context.Context, req replay.Request) (replay.Page[modelRow]
 	}
 	decoded := sw.Coverage.Status(dim)
 	if !decoded.Usable() {
+		for _, issue := range sw.Issues[dim] {
+			if issue.Code == string(failure.CodeLimit) {
+				page.Gaps = append(page.Gaps, issue.Code)
+				return page, nil
+			}
+		}
 		page.Gaps = append(page.Gaps, "table_unavailable")
 		return page, nil
 	}

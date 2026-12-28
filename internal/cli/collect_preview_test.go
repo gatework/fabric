@@ -15,6 +15,7 @@ import (
 
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/collection"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/store/snapshot"
 )
@@ -56,6 +57,17 @@ func TestCollectPreviewIntersectsConfiguredIntent(t *testing.T) {
 			t.Fatal(err)
 		}
 		rows := got.Result.Targets
+		var doc map[string]any
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc["operation"] != "fabric.collect.preview" || doc["result_version"] != float64(1) {
+			t.Fatalf("wrong preview operation: %s", &out)
+		}
+		preview, err := collection.DecodePreview(doc)
+		if (err == nil) != (tc.name != "") || len(preview.Targets) != len(rows) {
+			t.Fatalf("admission for %v: %+v, %v", tc.args, preview, err)
+		}
 		if tc.name == "" {
 			if rows == nil || len(rows) != 0 {
 				t.Fatalf("outside intent: %+v", rows)

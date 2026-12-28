@@ -228,7 +228,7 @@ func storedFreshness(c capture.Capture) cache.Freshness {
 	r := ops.Receipt(nd.Device{Mgmt: c.Host}, table, dims, c, cache.SourceStored, nil)
 	// The fixed export says nothing about the current cache or the publication
 	// of a batch. Preserve an identity conflict even when all reads succeeded.
-	if r.Identity == cache.IdentityMismatch {
+	if r.IdentityConflict() {
 		r.Failure = failure.CodeDrifted
 	}
 	return cache.Freshness{Receipt: &r, Failure: r.Failure, Oldest: oldestAnswer(c)}

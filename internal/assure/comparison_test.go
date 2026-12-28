@@ -41,6 +41,12 @@ func TestCompareRequiresPositiveNewerEvidence(t *testing.T) {
 		{"missing object", "incomparable", nil},
 		{"not newer", "incomparable", sample(now, true, cache.SourceStored)},
 		{"fallback", "incomparable", sample(now.Add(time.Second), true, cache.SourceFallback)},
+		{"sibling command drift", "incomparable", sample(now.Add(time.Second), true, cache.SourceCollected, func(r *cache.Receipt) {
+			r.Dimensions = append(r.Dimensions, cache.DimensionReceipt{Dimension: device.DimBGP, Commands: []cache.CommandReceipt{{Failure: "drifted"}}})
+		})},
+		{"mixed commands", "incomparable", sample(now.Add(time.Second), true, cache.SourceCollected, func(r *cache.Receipt) {
+			r.Dimensions[0].Commands = []cache.CommandReceipt{{Source: cache.SourceCollected}, {Source: cache.SourceFallback}}
+		})},
 		{"failed receipt", "incomparable", sample(now.Add(time.Second), true, cache.SourceStored, func(r *cache.Receipt) { r.Failure = "timeout" })},
 		{"fallback receipt", "incomparable", sample(now.Add(time.Second), true, cache.SourceStored, func(r *cache.Receipt) { r.Source = cache.SourceFallback })},
 		{"unknown identity", "incomparable", sample(now.Add(time.Second), true, cache.SourceStored, func(r *cache.Receipt) { r.Identity = cache.IdentityUnavailable })},

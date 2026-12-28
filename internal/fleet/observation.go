@@ -36,7 +36,7 @@ func FailedReceipt(r *cache.Receipt) bool {
 		return true
 	}
 	return r.Source == cache.SourceFallback || r.Source == cache.SourceUnavailable ||
-		r.Identity == cache.IdentityMismatch
+		r.IdentityConflict()
 }
 
 // DegradedReceipt also rules out unverified identities for conclusions.
@@ -91,7 +91,7 @@ func (o *Observation) read(ctx context.Context, req ops.RefreshRequest, probes [
 		return errors.Join(err, failure.New(failure.CodeIncomplete, "fabric: no device result"))
 	}
 	meta := result.Freshness[0]
-	if r := meta.Receipt; r != nil && r.Identity == cache.IdentityMismatch {
+	if r := meta.Receipt; r != nil && r.IdentityConflict() {
 		meta.Failure, r.Failure = failure.CodeDrifted, failure.CodeDrifted
 	}
 	var chosen capture.Capture

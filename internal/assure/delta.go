@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"path/filepath"
 
 	"github.com/gatework/net-connector/profiles"
 	"github.com/gatework/netops/v2/cache"
 	nd "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/fabric"
@@ -49,6 +51,9 @@ func Diff(ctx context.Context, req DiffRequest) (delta.Report, error) {
 	} else {
 		textB = after.RunningConfigs()
 	}
+	if diffConflict(before, after, req.Switch) {
+		return delta.Report{}, failure.New(failure.CodeDrifted, "fabric: snapshot comparison").Because("identity_mismatch")
+	}
 	byKey, order := pairSwitches(before, after)
 	var pairs []delta.Pair
 	for _, k := range order {
@@ -88,13 +93,42 @@ func Diff(ctx context.Context, req DiffRequest) (delta.Report, error) {
 	return delta.Compare(from, to, pairs), nil
 }
 
+func drifted(fr cache.Freshness) bool {
+	return fr.Failure == failure.CodeDrifted || fr.Receipt != nil && fr.Receipt.IdentityConflict()
+}
+
+// A conflicted pair would otherwise look like a removal and an addition.
+// Match both names of a renamed switch, leaving unrelated switches selectable.
+func diffConflict(before, after *inventory.Fleet, name string) bool {
+	fleets := []*inventory.Fleet{before, after}
+	var selected map[netip.Addr]bool
+	if name != "" {
+		selected = make(map[netip.Addr]bool)
+		for _, f := range fleets {
+			for _, sw := range f.Switches {
+				if sw.Name == name {
+					selected[sw.Mgmt] = true
+				}
+			}
+		}
+	}
+	for _, f := range fleets {
+		for _, fr := range f.Freshness {
+			if (name == "" || selected[fr.Device.Mgmt]) && drifted(fr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // identityKeys excludes display names. Renames are comparable, while a
 // replacement switch or a changed logical view starts a separate history.
 func identityKeys(f *inventory.Fleet) map[string]string {
 	keys := make(map[string]string, len(f.Freshness))
 	for _, fr := range f.Freshness {
 		d := fr.Device
-		if d.ID == "" || !d.Mgmt.IsValid() || d.Platform == "" || fr.Receipt != nil && fr.Receipt.Identity == cache.IdentityMismatch {
+		if d.ID == "" || !d.Mgmt.IsValid() || d.Platform == "" || drifted(fr) {
 			continue
 		}
 		keys[d.Mgmt.String()] = f.SourceEnvironment + "\x00" + cache.DeviceKey(d, d.Labels["view"])

@@ -89,6 +89,7 @@ func switchObservations(sw *device.Switch, m cache.Freshness, a assess.Assessmen
 	for _, d := range m.Receipt.Dimensions {
 		proofs[d.Dimension] = d
 	}
+	degraded := m.Failure != "" || fleet.DegradedReceipt(m.Receipt)
 	root := assess.NewSubject("device", key)
 	if sw.Region != "" {
 		root = root.Child("region", sw.Region)
@@ -103,7 +104,7 @@ func switchObservations(sw *device.Switch, m cache.Freshness, a assess.Assessmen
 		if failed {
 			status = "fail"
 		}
-		if !identified || !d.Status.Complete() || d.Identity != cache.IdentityMatched || !d.Source.Available() || d.Source == cache.SourceFallback || m.Failure != "" || slices.Contains(m.Stale, dim) || fleet.DegradedReceipt(m.Receipt) {
+		if !identified || !d.Status.Complete() || d.Identity != cache.IdentityMatched || !d.Source.Available() || d.HasFallback() || degraded || slices.Contains(m.Stale, dim) {
 			status = "unknown"
 		}
 		row := assess.Observation{DeviceKey: key, Rule: string(id), Subject: subject.ObjectKey("device"), Policy: policy, Status: status, ObservedAt: d.ObservedAt}

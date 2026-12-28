@@ -158,6 +158,7 @@ func newCollect(e env) *cobra.Command {
 	c.Flags().StringSliceVar(&hosts, "host", nil, "交换机管理地址，可重复")
 	c.Flags().StringVarP(&output, "output", "o", "", "另存采集批次的导出目录")
 	c.Flags().Bool("dry-run", false, "预览设备和采集维度，不连接设备")
+	ncli.SetPreviewSchema(c, "fabric.collect.preview.v1")
 	c.Flags().Duration("max-age", 0, "仅复用指定时长内完整、同身份的采集证据；0 表示重新采集")
 	c.Flags().Bool("quiet", false, "隐藏采集进度")
 	c.Flags().IntVarP(&parallel, "parallel", "p", 8, "并发数")
