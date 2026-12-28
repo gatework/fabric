@@ -124,6 +124,18 @@ func TestLeafWhosePeerCannotCarryIsBlocked(t *testing.T) {
 	}
 }
 
+func TestForwardedMemberCannotProveTakeoverOrInterruption(t *testing.T) {
+	t.Parallel()
+	r, a, sws := pairWithVNI(true)
+	m := &sws[1].State.VPC.Members[0]
+	m.Up, m.ViaPeer = false, true
+	rep, err := maintenance.Assess(r, a, sws, "L1")
+	single, dual := rep.Endpoints()
+	if err != nil || rep.Verdict != maintenance.VerdictBlocked || single != 1 || dual != 0 {
+		t.Fatalf("forwarded leg classified incorrectly: %+v %v", rep, err)
+	}
+}
+
 func TestMissingEvidenceIsNotReady(t *testing.T) {
 	t.Parallel()
 	r, a, sws := pairWithVNI(true)

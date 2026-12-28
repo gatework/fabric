@@ -108,6 +108,10 @@ func TestEffectiveRouteTargets(t *testing.T) {
 	if ops := plan.Diff(d, base(), plan.Options{}); len(ops) != 0 {
 		t.Errorf("both auto should satisfy import/export auto: %s", refs(ops))
 	}
+	d.EVPN[10150] = device.EVPNVNI{RD: plan.RDAuto, RouteTargets: []string{plan.RTBothAuto}}
+	if ops := plan.Diff(d, base(), plan.Options{}); len(ops) != 0 {
+		t.Errorf("unchanged both auto should not be duplicated: %s", refs(ops))
+	}
 }
 
 func TestChangesetChecks(t *testing.T) {

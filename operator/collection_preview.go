@@ -34,12 +34,8 @@ func ScopedCollectionPreview(native op.Operation) op.Operation {
 		return native
 	}
 	ref := obj{"type": "string", "minLength": 1, "maxLength": 160, "pattern": "^[a-zA-Z0-9_.:-]+$"}
-	names := []string{}
-	for _, dim := range device.Dimensions() {
-		names = append(names, string(dim))
-	}
 	sel := obj{"type": "array", "minItems": 1, "maxItems": 64, "items": obj{"type": "string", "minLength": 1, "maxLength": 4096}}
-	fields := obj{"collection_id": ref, "subject_id": ref, "select": sel, "exclude": sel, "dimension": obj{"type": "array", "items": obj{"type": "string", "enum": names}, "minItems": 1, "maxItems": len(names), "uniqueItems": true}}
+	fields := obj{"collection_id": ref, "subject_id": ref, "select": sel, "exclude": sel, "dimension": collectionDimensionSchema()}
 	if env, ok := props["environment"]; ok {
 		fields["environment"] = env
 	}
@@ -75,6 +71,26 @@ func ScopedCollectionPreview(native op.Operation) op.Operation {
 	return item.WithResultVersions(1)
 }
 
+func collectionDimensionSchema() map[string]any {
+	names := collectionDimensions(nil)
+	return map[string]any{
+		"type": "array", "items": map[string]any{"type": "string", "enum": names},
+		"minItems": 1, "maxItems": len(names), "uniqueItems": true,
+	}
+}
+
+// Preview and refresh use identical ordering and mandatory dependencies.
+func collectionDimensions(requested []string) []string {
+	dims := device.Dimensions()
+	names := make([]string, 0, len(dims))
+	for _, dim := range dims {
+		if dim == device.DimConfig || len(requested) == 0 || slices.Contains(requested, string(dim)) {
+			names = append(names, string(dim))
+		}
+	}
+	return names
+}
+
 func previewTargets(ctx context.Context, native op.Operation, caller op.Caller, args map[string]any) (targetPreview, error) {
 	var input struct {
 		Collection string   `json:"collection_id"`
@@ -85,12 +101,7 @@ func previewTargets(ctx context.Context, native op.Operation, caller op.Caller, 
 	if err != nil || json.Unmarshal(body, &input) != nil {
 		return targetPreview{}, op.ErrArguments
 	}
-	out := targetPreview{Collection: input.Collection, Targets: []string{}, Dimensions: []string{}}
-	for _, dim := range device.Dimensions() {
-		if dim == device.DimConfig || len(input.Dims) == 0 || slices.Contains(input.Dims, string(dim)) {
-			out.Dimensions = append(out.Dimensions, string(dim))
-		}
-	}
+	out := targetPreview{Collection: input.Collection, Targets: []string{}, Dimensions: collectionDimensions(input.Dims)}
 	if input.Collection != "" {
 		q := app.InsightRequest{Collection: input.Collection, Subject: input.Subject, Kind: "switch", Limit: 1}
 		path, err := insightPath(ctx, scope{bound: true, environment: caller.Environment}, &q)

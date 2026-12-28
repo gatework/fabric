@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/gatework/netops/v2/capture"
@@ -16,14 +17,16 @@ import (
 
 var vpcField = regexp.MustCompile(`^([A-Za-z][\w ./()-]*?)\s*:\s*(.*)$`)
 
-func parseVPC(st *device.State, text string) *result {
+func parseVPC(ctx context.Context, st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
 	v := &device.VPCStatus{PeerLinks: []device.VPCLink{}, Members: []device.VPCMember{}}
 	section := "head"
+	seen := map[string]bool{}
+	var pendingNA bool
 	expected := -1
 	st.VPC = nil
 	var cols columns
-	for line := range parse.Lines(text) {
+	for line := range showLines(ctx, text) {
 		raw := strings.TrimRight(line.Text, " ")
 		t := strings.TrimSpace(raw)
 		switch {
@@ -38,6 +41,11 @@ func parseVPC(st *device.State, text string) *result {
 		case section == "head" && vpcField.MatchString(t):
 			m := vpcField.FindStringSubmatch(t)
 			key, value := strings.ToLower(m[1]), strings.TrimSpace(m[2])
+			if seen[key] || !validVPCField(key, value) {
+				r.scan.Issue(parse.IssueUnparsed, line.Number)
+				continue
+			}
+			seen[key] = true
 			if key == "number of vpcs configured" {
 				expected = atoiStrict(value)
 			}
@@ -48,9 +56,11 @@ func parseVPC(st *device.State, text string) *result {
 		case section == "members" && strings.HasPrefix(t, "Id"):
 			cols, _ = newColumns(raw, "Id", "Port", "Status", "Consistency", "Reason", "Active vlans")
 		case section == "peer" && len(cols.starts) == 4:
-			vpcPeerRow(v, cols.cells(raw))
+			if !vpcPeerRow(v, cols.cells(raw)) {
+				r.scan.Issue(parse.IssueUnparsed, line.Number)
+			}
 		case section == "members" && len(cols.starts) == 6:
-			if !vpcMemberRow(v, cols.cells(raw)) {
+			if !vpcMemberRow(v, cols.cells(raw), &pendingNA) {
 				r.scan.Issue(parse.IssueUnparsed, line.Number)
 			}
 		default:
@@ -58,48 +68,100 @@ func parseVPC(st *device.State, text string) *result {
 		}
 	}
 	if r.header {
-		if v.PeerStatus == "" || v.KeepaliveStatus == "" {
-			r.scan.Issue(IssueHeaderMissing, 0)
+		if pendingNA {
+			r.scan.Issue(parse.IssueUnparsed, 0)
 		}
-		ids := map[int]bool{}
-		for _, m := range v.Members {
-			ids[m.ID] = true
-		}
-		if len(ids) != len(v.Members) || expected != len(ids) {
-			r.scan.Issue(IssueCountMismatch, 0)
-		}
+		validateVPC(r, v, expected, seen)
 		st.VPC = v
 	}
 	return r
 }
 
-func vpcPeerRow(v *device.VPCStatus, c []string) {
-	if c[0] == "" && len(v.PeerLinks) > 0 {
+func validVPCField(key, value string) bool {
+	switch key {
+	case "configuration consistency status", "per-vlan consistency status", "type-2 consistency status":
+		return strings.EqualFold(value, "success") || strings.EqualFold(value, "failed")
+	case "virtual-peerlink mode":
+		return strings.EqualFold(value, "enabled") || strings.EqualFold(value, "disabled")
+	default:
+		return true
+	}
+}
+
+func validateVPC(r *result, v *device.VPCStatus, expected int, seen map[string]bool) {
+	for _, key := range []string{"configuration consistency status", "per-vlan consistency status",
+		"type-2 consistency status", "virtual-peerlink mode"} {
+		if !seen[key] {
+			r.scan.Issue(IssueHeaderMissing, 0)
+		}
+	}
+	if v.PeerStatus == "" || v.KeepaliveStatus == "" {
+		r.scan.Issue(IssueHeaderMissing, 0)
+	}
+	ids := map[int]bool{}
+	for _, m := range v.Members {
+		ids[m.ID] = true
+	}
+	if len(ids) != len(v.Members) || expected != len(ids) {
+		r.scan.Issue(IssueCountMismatch, 0)
+	}
+}
+
+func validVPCRow(c []string) bool {
+	_, kind := device.CanonicalInterface(c[1])
+	return atoiStrict(c[0]) > 0 && kind == device.KindPortChannel &&
+		(c[2] == "up" || c[2] == "down" || c[2] == "down*")
+}
+
+func vpcPeerRow(v *device.VPCStatus, c []string) bool {
+	if c[0] == "" && c[1] == "" && c[2] == "" && len(v.PeerLinks) > 0 {
 		v.PeerLinks[len(v.PeerLinks)-1].VLANs += c[3]
-		return
+		return true
+	}
+	if !validVPCRow(c) || len(v.PeerLinks) != 0 {
+		return false
 	}
 	l := device.VPCLink{ID: atoi(c[0]), Up: c[2] == "up", VLANs: c[3]}
 	l.Port, _ = device.CanonicalInterface(c[1])
 	v.PeerLinks = append(v.PeerLinks, l)
+	return true
 }
 
-func vpcMemberRow(v *device.VPCStatus, c []string) bool {
+func vpcMemberRow(v *device.VPCStatus, c []string, pendingNA *bool) bool {
 	if c[0] == "" {
-		if len(v.Members) == 0 {
+		if len(v.Members) == 0 || c[1] != "" || c[2] != "" {
 			return false
 		}
 		last := &v.Members[len(v.Members)-1]
+		if *pendingNA {
+			if !strings.EqualFold(c[3], "Applicable") {
+				return false
+			}
+			last.ConsistencyNA = true
+			*pendingNA = false
+		} else if c[3] != "" {
+			return false
+		}
 		last.Reason = strings.TrimSpace(last.Reason + " " + c[4])
 		last.VLANs += c[5]
-		if c[3] != "" {
-			last.Consistent = false
-		}
 		return true
 	}
-	if atoiStrict(c[0]) <= 0 || c[1] == "" || c[2] == "" || c[3] == "" {
+	if *pendingNA || !validVPCRow(c) {
 		return false
 	}
-	m := device.VPCMember{ID: atoi(c[0]), Up: c[2] == "up", Consistent: c[3] == "success", Reason: c[4], VLANs: c[5]}
+	m := device.VPCMember{ID: atoi(c[0]), Up: c[2] == "up", ViaPeer: c[2] == "down*", Reason: c[4], VLANs: c[5]}
+	switch strings.ToLower(c[3]) {
+	case "success":
+		m.Consistent = true
+	case "failed":
+	case "not":
+		// Narrow NX-OS columns wrap "Not Applicable" across two rows.
+		*pendingNA = true
+	case "not applicable":
+		m.ConsistencyNA = true
+	default:
+		return false
+	}
 	m.Port, _ = device.CanonicalInterface(c[1])
 	v.Members = append(v.Members, m)
 	return true
@@ -127,11 +189,11 @@ func vpcHead(v *device.VPCStatus, key, val string) {
 	}
 }
 
-func parseInterfaces(st *device.State, text string) *result {
+func parseInterfaces(ctx context.Context, st *device.State, text string) *result {
 	r := &result{}
 	st.Interfaces = []device.InterfaceStatus{}
-	seen := map[string]bool{}
-	for line := range parse.Lines(text) {
+	counts := map[string]int{}
+	for line := range showLines(ctx, text) {
 		t := strings.TrimSpace(line.Text)
 		f := strings.Fields(t)
 		if t == "" || dashes(t) {
@@ -147,13 +209,14 @@ func parseInterfaces(st *device.State, text string) *result {
 			continue
 		}
 		s, ok := interfaceRow(name, kind, f)
-		if !ok || seen[name] {
+		counts[name]++
+		if !ok || counts[name] > 1 {
 			r.scan.Issue(parse.IssueUnparsed, line.Number)
 			continue
 		}
-		seen[name] = true
 		st.Interfaces = append(st.Interfaces, s)
 	}
+	st.Interfaces = slices.DeleteFunc(st.Interfaces, func(s device.InterfaceStatus) bool { return counts[s.Name] > 1 })
 	return r
 }
 
@@ -173,6 +236,11 @@ func interfaceRow(name string, kind device.InterfaceKind, f []string) (device.In
 		device.KindLoopback: 1, device.KindSVI: 2, device.KindNVE: 1,
 	}[kind]
 	if at >= len(f) {
+		return device.InterfaceStatus{}, false
+	}
+	switch f[at] {
+	case "up", "down", "admin-down", "suspended", "err-disabled", "disabled", "inactive":
+	default:
 		return device.InterfaceStatus{}, false
 	}
 	s := device.InterfaceStatus{Name: name, Status: f[at], Up: f[at] == "up"}
@@ -224,12 +292,12 @@ func parsePortChannels(ctx context.Context, st *device.State, text string) *resu
 	return r
 }
 
-func parseMACs(st *device.State, text string) *result {
+func parseMACs(ctx context.Context, st *device.State, text string) *result {
 	r := &result{}
 	st.MACs = make([]device.MACEntry, 0, rowCapacity(text))
 	legend := true
 	var tok tokens
-	for line := range parse.Lines(text) {
+	for line := range showLines(ctx, text) {
 		t := strings.TrimSpace(line.Text)
 		switch {
 		case t == "" || dashes(t):

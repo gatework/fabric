@@ -35,6 +35,8 @@ const (
 	RuleBGPNoPrefixes       assess.RuleID = "fabric.bgp_no_prefixes"
 	RuleOSPFNotFull         assess.RuleID = "fabric.ospf_not_full"
 	RuleVPCUnhealthy        assess.RuleID = "fabric.vpc_unhealthy"
+	RuleVPCMemberUnhealthy  assess.RuleID = "fabric.vpc_member_unhealthy"
+	RuleVPCMemberDegraded   assess.RuleID = "fabric.vpc_member_degraded"
 	RulePortChannelDown     assess.RuleID = "fabric.port_channel_member_down"
 	RuleDuplicateMAC        assess.RuleID = "fabric.duplicate_mac"
 	RuleEvidence            assess.RuleID = "fabric.evidence_incomplete"
@@ -88,6 +90,10 @@ func SwitchRules() []assess.Rule[*device.Switch] {
 		switchRule(RuleBGPNoPrefixes, "BGP EVPN 会话未收到前缀", med, rt, []evidence.Dimension{device.DimBGP}, bgpNoPrefixes),
 		switchRule(RuleOSPFNotFull, "OSPF 邻居未达到 FULL", high, rt, []evidence.Dimension{device.DimOSPF}, ospfNotFull),
 		switchRule(RuleVPCUnhealthy, "vPC 对端或一致性异常", crit, rt, []evidence.Dimension{device.DimConfig, device.DimVPC}, vpcUnhealthy),
+		switchRule(RuleVPCMemberUnhealthy, "vPC 成员不可用或一致性检查失败", high, rt,
+			[]evidence.Dimension{device.DimVPC}, vpcMembers(false)),
+		switchRule(RuleVPCMemberDegraded, "vPC 本地成员冗余降级", med, rt,
+			[]evidence.Dimension{device.DimVPC}, vpcMembers(true)),
 		switchRule(RulePortChannelDown, "Port-channel 成员未捆绑", med, rt, []evidence.Dimension{device.DimPortChannels}, portChannelDown),
 		switchRule(RuleDuplicateMAC, "EVPN 检测到重复或冻结的 MAC", high, rt, []evidence.Dimension{device.DimL2Routes}, duplicateMACs),
 		scaleRule(),
@@ -96,6 +102,10 @@ func SwitchRules() []assess.Rule[*device.Switch] {
 
 func evidenceGaps(sw *device.Switch, sub assess.Subject) []assess.Finding {
 	var out []assess.Finding
+	if vpcEvidenceMissing(sw) {
+		out = append(out, found(sub.Child("dimension", string(device.DimVPC)),
+			"vPC peer-link 缺少可核验的配置或运行证据", "verified", "unknown"))
+	}
 	for _, d := range device.Dimensions() {
 		s := sw.Coverage.Status(d)
 		if s.Complete() || s == evidence.StatusNotRequested {
@@ -464,6 +474,11 @@ func ospfNotFull(sw *device.Switch, sub assess.Subject) []assess.Finding {
 	return out
 }
 
+func vpcEvidenceMissing(sw *device.Switch) bool {
+	return sw.Configured() && sw.Has(device.DimVPC) && (sw.Config.VPC != nil || sw.State.VPC != nil) &&
+		sw.State.VPC.DomainHealth(sw.Config) == device.VPCUnknown
+}
+
 func vpcUnhealthy(sw *device.Switch, sub assess.Subject) []assess.Finding {
 	v := sw.State.VPC
 	if v == nil {
@@ -474,8 +489,8 @@ func vpcUnhealthy(sw *device.Switch, sub assess.Subject) []assess.Finding {
 	if !v.PeerOK {
 		out = append(out, found(dom, "vPC 对端状态："+v.PeerStatus, "peer adjacency formed ok", v.PeerStatus))
 	}
-	if sw.Configured() && sw.Config.VPC != nil && !v.PeerLinkReady(sw.Config) {
-		out = append(out, found(dom.Child("peer_link", "sync"), "vPC peer-link 未证实符合配置且处于运行状态", "up", "unverified"))
+	if v.PeerLinkHealth(sw.Config) == device.VPCFailed {
+		out = append(out, found(dom.Child("peer_link", "sync"), "vPC peer-link 已关闭或配置与运行状态冲突", "up", "failed"))
 	}
 	if !v.KeepaliveOK {
 		out = append(out, found(dom, "vPC keepalive："+v.KeepaliveStatus, "peer is alive", v.KeepaliveStatus))
@@ -483,12 +498,30 @@ func vpcUnhealthy(sw *device.Switch, sub assess.Subject) []assess.Finding {
 	if !v.ConsistencyOK || !v.PerVLANConsistent || !v.Type2Consistent {
 		out = append(out, found(dom, fmt.Sprintf("vPC 一致性：全局 %v / per-vlan %v / type-2 %v", v.ConsistencyOK, v.PerVLANConsistent, v.Type2Consistent), "success", "failed"))
 	}
-	for _, m := range v.Members {
-		if !m.Consistent && m.Up {
-			out = append(out, found(dom.Child("vpc", fmt.Sprint(m.ID)), fmt.Sprintf("vPC %d (%s) 一致性检查未通过：%s", m.ID, m.Port, m.Reason), "success", m.Reason))
-		}
-	}
 	return out
+}
+
+func vpcMembers(degraded bool) switchEval {
+	return func(sw *device.Switch, sub assess.Subject) []assess.Finding {
+		v := sw.State.VPC
+		if v == nil {
+			return nil
+		}
+		dom := sub.Child("vpc_domain", fmt.Sprint(v.DomainID))
+		var out []assess.Finding
+		for _, m := range v.Members {
+			if m.Forwarding() || m.Degraded() != degraded {
+				continue
+			}
+			detail, actual := "本地成员不可用或一致性检查失败", "failed"
+			if degraded {
+				detail, actual = "本地成员降级，设备报告经对端转发，需核实业务冗余", "via_peer"
+			}
+			obj := dom.Child("vpc", fmt.Sprint(m.ID)).Child("port", m.Port)
+			out = append(out, found(obj, fmt.Sprintf("vPC %d (%s) %s", m.ID, m.Port, detail), "up", actual))
+		}
+		return out
+	}
 }
 
 func portChannelDown(sw *device.Switch, sub assess.Subject) []assess.Finding {

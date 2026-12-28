@@ -17,8 +17,8 @@ type atomicRoute struct{ action, description string }
 
 // Atomic operations consume typed, fixed evidence. They deliberately have no
 // CLI runner, implicit refresh, output path, or device command parameter.
-func atomicOperations(s scope) []op.Operation {
-	routes := []atomicRoute{
+func insightRoutes() []atomicRoute {
+	return []atomicRoute{
 		{"object.resolve", "按对象种类、区域或转发域解析批次内的授权对象，返回稳定关联 ID。"},
 		{"fact.list", "读取对象的单项观测事实与证据引用。"},
 		{"relation.list", "读取对象之间的有向关系和原始观测引用。"},
@@ -33,11 +33,46 @@ func atomicOperations(s scope) []op.Operation {
 		{"risk.compare", "对比两个评估 ID，仅以更新且可比的正面观测确认恢复。"},
 		{"diagnose", "综合固定证据的风险和缺口，建议最小补采范围。"},
 		{"change.preview", "从同批次两台设备的固定配置预览 VNI 映射或网关增量，不保存或执行。"},
+		{"reference.list", "读取本批次采集前固定的已审核基线和意图版本、摘要。"},
+		{"baseline.evaluate", "检查批次内指定设备对已审核分层基线的偏离。"},
+		{"baseline.explain", "按设备解释基线偏离，可用 attribute 选择配置项。"},
+		{"intent.drift", "比较设备配置与该批次绑定的已审核网络意图。"},
+		{"region.evaluate", "核查完整区域的固定批次，缺少成员、授权或审核依据时保留未知。"},
+		{"capacity.inspect", "读取单项资源用量、上限及证据。未观测的用量不是零。"},
+		{"bgp.peer", "按设备或邻居对象核实 EVPN 会话、AS 及前缀数。"},
+		{"ospf.neighbor", "按设备或邻接对象核实 OSPF 邻居状态。"},
+		{"interface.inspect", "读取接口对象的运行状态。"},
+		{"portchannel.inspect", "读取聚合口和物理成员的捆绑状态。"},
+		{"path.trace", "用同一批次两个已消歧的 endpoint 或 ip_binding 对象核查路径。"},
+		{"maintenance.assess", "核查一个授权设备的维护影响、双归属及备侧接管。"},
+		{"risk.explain", "按规则及对象解释固定评估和证明引用。"},
+		{"risk.recheck", "按规则、对象和两个评估 ID 复核风险，禁止以缺证销项。"},
+		{"collection.quality", "按授权设备查看固定批次的命令完成度、采样跨度与中断。"},
+		{"retry.review", "复核补采批次与原批次的关系及命令恢复情况，保留历史风险。"},
+		{"evidence.gaps", "按授权设备分页读取缺证明细，补采前先预览。"},
 	}
+}
+
+// IsAtomic identifies the directly callable Fabric operations. Permission
+// projection still takes place independently for every caller.
+func IsAtomic(id string) bool {
+	if id == "fabric.refresh.one" {
+		return true
+	}
+	for _, route := range insightRoutes() {
+		if "fabric."+route.action == id {
+			return true
+		}
+	}
+	return false
+}
+
+func atomicOperations(s scope) []op.Operation {
+	routes := insightRoutes()
 	out := make([]op.Operation, 0, len(routes))
 	output := op.ResultSchemaFor[app.Insight]()
 	for _, route := range routes {
-		schema := atomicInput(route.action, s.bound)
+		schema := app.InsightInput(route.action, s.bound)
 		validate := op.InputValidator(schema)
 		id := "fabric." + route.action
 		item := op.Operation{ID: id, Description: route.description, Effect: "read", InputSchema: schema, OutputSchema: output}
@@ -86,44 +121,4 @@ func insightPath(ctx context.Context, s scope, q *app.InsightRequest) (string, e
 		}
 	}
 	return environment.Path(layout.DatabaseTarget(q.Environment), q.Environment)
-}
-
-func atomicInput(action string, bound bool) map[string]any {
-	type obj = map[string]any
-	identifier := obj{"type": "string", "minLength": 1, "maxLength": 160, "pattern": "^[a-zA-Z0-9_.:-]+$"}
-	fields := obj{"collection_id": identifier, "limit": obj{"type": "integer", "minimum": 1, "maximum": 100}, "cursor": identifier, "subject_id": identifier, "region": identifier, "vrf": identifier, "vlan": obj{"type": "integer", "minimum": 1, "maximum": 4094}, "vni": obj{"type": "integer", "minimum": 1, "maximum": 16777214}}
-	required := []string{"collection_id"}
-	switch action {
-	case "object.resolve":
-		fields["kind"] = identifier
-		for _, k := range []string{"ip", "mac", "name"} {
-			fields[k] = obj{"type": "string", "minLength": 1, "maxLength": 253}
-		}
-	case "fact.list":
-		fields["attribute"] = identifier
-		fields["fields"] = obj{"type": "array", "items": identifier, "minItems": 1, "maxItems": 16, "uniqueItems": true}
-	case "relation.list":
-		fields["predicate"] = identifier
-	case "risk.list", "risk.evaluate", "diagnose":
-		fields["evaluation_id"] = identifier
-		fields["rule_id"] = identifier
-		if action == "diagnose" {
-			fields["scenario"] = obj{"type": "string", "enum": []string{"endpoint", "segment", "overlay", "connectivity", "vpc", "maintenance"}}
-		}
-		fields["severity"] = obj{"type": "string", "enum": []string{"low", "medium", "high", "critical"}}
-	case "evidence.explain":
-		fields = obj{"collection_id": identifier, "evidence_id": identifier}
-		required = append(required, "evidence_id")
-	case "risk.compare":
-		delete(fields, "collection_id")
-		fields["before"], fields["after"] = identifier, identifier
-		required = []string{"before", "after"}
-	case "change.preview":
-		fields = obj{"collection_id": identifier, "source_id": identifier, "target_id": identifier, "change": obj{"type": "string", "enum": []string{"svi_gateway_add", "vlan_vni_add"}}, "vni": fields["vni"]}
-		required = append(required, "source_id", "target_id", "change", "vni")
-	}
-	if !bound {
-		fields["environment"] = obj{"type": "string", "pattern": bootstrap.EnvironmentNamePattern}
-	}
-	return obj{"type": "object", "properties": fields, "required": required, "additionalProperties": false}
 }

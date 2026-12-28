@@ -98,6 +98,10 @@ func (r *reader) diagnose() {
 	p := &r.page
 	d := &Diagnosis{Scenario: cmp.Or(r.q.Scenario, r.q.Rule, "health"), More: p.NextCursor != "", EvidenceNeeded: []string{}}
 	seen := map[string]bool{}
+	for _, dim := range r.missing {
+		seen[dim] = true
+		d.EvidenceNeeded = append(d.EvidenceNeeded, dim)
+	}
 	for _, g := range p.Gaps {
 		if g.Dimension != "" && !seen[g.Dimension] {
 			seen[g.Dimension] = true

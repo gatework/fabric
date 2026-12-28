@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/fabric/internal/fleet"
 	op "github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/store/environment"
 	"github.com/gatework/netops/v2/term"
@@ -22,6 +23,7 @@ import (
 // InsightRequest selects one immutable acquisition or a pair of evaluations.
 // Subject and evidence IDs are issued by a prior response to the same caller.
 type InsightRequest struct {
+	Previous    string   `json:"previous_collection_id,omitempty"`
 	Environment string   `json:"environment,omitempty"`
 	Collection  string   `json:"collection_id,omitempty"`
 	Subject     string   `json:"subject_id,omitempty"`
@@ -137,6 +139,11 @@ type Preview struct {
 
 // Insight is a bounded page. Coverage and gap count describe the full selection.
 type Insight struct {
+	Quality     *CollectionQuality `json:"quality,omitempty"`
+	References  []ReferenceInfo    `json:"references,omitempty"`
+	Review      *ReviewSummary     `json:"review,omitempty"`
+	Explanation *RuleDescriptor    `json:"explanation,omitempty"`
+
 	Policy       string        `json:"policy_digest,omitempty"`
 	BeforePolicy string        `json:"before_policy_digest,omitempty"`
 	Diagnosis    *Diagnosis    `json:"diagnosis,omitempty"`
@@ -163,7 +170,7 @@ func (p Insight) Document(id, request string) map[string]any {
 		refs = append(refs, ref.ID)
 	}
 	return term.OperationDocument(id, request, map[string]any{
-		"schema": id + ".v1", "generated": time.Now().UTC(), "status": p.Status(),
+		"schema": id + ".v" + strconv.Itoa(InsightVersion(id)), "generated": time.Now().UTC(), "status": p.Status(),
 		"result": p, "evidence": refs, "issues": p.Gaps, "next_actions": p.Actions,
 	})
 }
@@ -171,6 +178,14 @@ func (p Insight) Document(id, request string) map[string]any {
 // Status keeps confirmed failures visible even if other evidence is missing.
 func (p Insight) Status() string {
 	unknown := false
+	if p.Review != nil {
+		switch p.Review.Verdict {
+		case "fail", "blocked", "risky":
+			return "findings"
+		case "unknown":
+			unknown = true
+		}
+	}
 	for _, f := range p.Findings {
 		unknown = unknown || f.Verdict == "unknown"
 		if f.Verdict == "fail" && f.Transition != "incomparable" {
@@ -191,6 +206,7 @@ func emptyPage(id string) Insight {
 }
 
 type reader struct {
+	runtimeWindow         fleet.RuntimeWindow
 	digest                string
 	memberCount, gapCount int
 
@@ -201,9 +217,12 @@ type reader struct {
 	path, action string
 	caller       op.Caller
 	page         Insight
+	members      []indexedMember
 	keys         []string
 	devices      map[string]string
 	subject      string
+	operation    string
+	missing      []string
 	now          time.Time
 }
 
@@ -224,6 +243,18 @@ func validSelection(action string, q InsightRequest) bool {
 		return false
 	}
 	switch action {
+	case "baseline.evaluate", "baseline.explain", "intent.drift", "maintenance.assess":
+		return q.Collection != "" && q.Subject != "" && !strings.Contains(q.Subject, ".")
+	case "region.evaluate":
+		return q.Collection != "" && q.Region != "" && (q.Rule == "" || ruleCatalog[q.Rule].kind == "region") && (q.Previous == "" || q.Rule == "" || q.Rule == "fabric.regression")
+	case "path.trace":
+		return q.Collection != "" && q.Source != "" && q.Target != "" && q.Source != q.Target
+	case "risk.explain":
+		return q.Collection != "" && q.Subject != "" && q.Rule != ""
+	case "retry.review":
+		return q.Collection != "" && q.Previous != "" && q.Collection != q.Previous
+	case "risk.recheck":
+		return q.Subject != "" && q.Rule != "" && q.Before != "" && q.After != "" && q.Before != q.After
 	case "risk.compare":
 		return q.Before != "" && q.After != "" && q.Before != q.After
 	case "change.preview":
@@ -261,9 +292,15 @@ func ReadInsight(ctx context.Context, path, action string, q InsightRequest) (In
 	if err := normalizeSelection(action, &q, caller); err != nil {
 		return Insight{}, err
 	}
-	r := reader{path: path, action: action, caller: caller, q: q, limit: q.Limit, now: time.Now().UTC()}
+	r := reader{path: path, operation: action, action: action, caller: caller, q: q, limit: q.Limit, now: time.Now().UTC()}
+	switch action {
+	case "risk.explain":
+		r.action = "risk.evaluate"
+	case "risk.recheck":
+		r.action = "risk.compare"
+	}
 	ctx = environment.WithPrivateEnvironment(ctx, q.Environment)
-	err := r.boundedRead(ctx)
+	err := r.read(ctx)
 	if ctx.Err() != nil {
 		return Insight{}, ctx.Err()
 	}
@@ -290,12 +327,25 @@ func ReadInsight(ctx context.Context, path, action string, q InsightRequest) (In
 // Keep headroom for the envelope, evidence references and next actions.
 // On unusually long records, retry with a shorter page without changing the
 // original request bound into its cursor. Never return truncated JSON.
-func (r *reader) boundedRead(ctx context.Context) error {
+func (r *reader) fitPage(ctx context.Context, read func() error) error {
+	initial, digest := r.page, r.digest
 	for attempt := 1; ; attempt++ {
 		start := time.Now()
-		r.page = emptyPage(r.q.Collection)
-		if err := r.read(ctx); err != nil {
+		r.page, r.digest = initial, digest
+		r.missing = nil
+		if err := read(); err != nil {
 			return err
+		}
+		if r.operation == "risk.explain" || r.operation == "risk.recheck" {
+			for _, rule := range ArchivedRules() {
+				if rule.ID == r.q.Rule {
+					r.page.Explanation = &rule
+					break
+				}
+			}
+			if r.operation == "risk.recheck" && len(r.page.Findings) == 0 {
+				r.gap(Gap{Code: "no_comparable_finding", Subject: r.q.Subject})
+			}
 		}
 		readTime := time.Since(start)
 		encode := time.Now()
@@ -345,7 +395,7 @@ func (r *reader) cursor(seq int64) string {
 	q.Cursor = ""
 	b, _ := json.Marshal(q)
 	n := strconv.FormatInt(seq, 10)
-	return n + "." + r.token("cursor", strconv.Itoa(projectionVersion)+"\x00"+r.page.Evaluation+"\x00"+r.action+"\x00"+string(b)+"\x00"+r.cursorScope()+"\x00"+n)
+	return n + "." + r.token("cursor", strconv.Itoa(projectionVersion)+"\x00"+r.page.Evaluation+"\x00"+r.operation+"\x00"+string(b)+"\x00"+r.cursorScope()+"\x00"+n)
 }
 
 func (r *reader) position() (int64, error) {

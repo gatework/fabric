@@ -8,8 +8,8 @@ import (
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/internal/app"
 	"github.com/gatework/fabric/vendors/nxos"
-	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/failure"
 	op "github.com/gatework/netops/v2/operator"
@@ -19,36 +19,39 @@ import (
 // modelRow is a public projection, independent of the private switch and its
 // configuration. Optional zero counts and negative states must survive JSON.
 type modelRow struct {
-	Interface       string `json:"interface,omitempty"`
-	VNI             uint32 `json:"vni,omitempty"`
-	Layer           string `json:"layer,omitempty"`
-	VLAN            uint16 `json:"vlan,omitempty"`
-	Up              *bool  `json:"up,omitempty"`
-	Peer            string `json:"peer,omitempty"`
-	ASN             uint32 `json:"asn,omitempty"`
-	Established     *bool  `json:"established,omitempty"`
-	Prefixes        *int   `json:"prefixes,omitempty"`
-	Members         *int   `json:"members,omitempty"`
-	Bundled         *int   `json:"bundled,omitempty"`
-	MAC             string `json:"mac,omitempty"`
-	PeerLearned     *bool  `json:"peer_learned,omitempty"`
-	RemoteVTEP      string `json:"remote_vtep,omitempty"`
-	IP              string `json:"ip,omitempty"`
-	NextHops        *int   `json:"next_hops,omitempty"`
-	Full            *bool  `json:"full,omitempty"`
-	RemotePort      string `json:"remote_port,omitempty"`
-	DomainID        int    `json:"domain_id,omitempty"`
-	PeerOK          *bool  `json:"peer_ok,omitempty"`
-	KeepaliveOK     *bool  `json:"keepalive_ok,omitempty"`
-	VirtualPeerLink *bool  `json:"virtual_peer_link,omitempty"`
-	PeerLink        *bool  `json:"peer_link,omitempty"`
-	MemberID        int    `json:"member_id,omitempty"`
-	Consistent      *bool  `json:"consistent,omitempty"`
-	ActiveVLANs     string `json:"active_vlans,omitempty"`
-	VLANs           *int   `json:"vlans,omitempty"`
-	VRFs            *int   `json:"vrfs,omitempty"`
-	Interfaces      *int   `json:"interfaces,omitempty"`
-	EVPNVNIs        *int   `json:"evpn_vnis,omitempty"`
+	VLANConfigured        *bool  `json:"vlan_configured,omitempty"`
+	Interface             string `json:"interface,omitempty"`
+	VNI                   uint32 `json:"vni,omitempty"`
+	Layer                 string `json:"layer,omitempty"`
+	VLAN                  uint16 `json:"vlan,omitempty"`
+	Up                    *bool  `json:"up,omitempty"`
+	Peer                  string `json:"peer,omitempty"`
+	ASN                   uint32 `json:"asn,omitempty"`
+	Established           *bool  `json:"established,omitempty"`
+	Prefixes              *int   `json:"prefixes,omitempty"`
+	Members               *int   `json:"members,omitempty"`
+	Bundled               *int   `json:"bundled,omitempty"`
+	MAC                   string `json:"mac,omitempty"`
+	PeerLearned           *bool  `json:"peer_learned,omitempty"`
+	RemoteVTEP            string `json:"remote_vtep,omitempty"`
+	IP                    string `json:"ip,omitempty"`
+	NextHops              *int   `json:"next_hops,omitempty"`
+	Full                  *bool  `json:"full,omitempty"`
+	RemotePort            string `json:"remote_port,omitempty"`
+	DomainID              int    `json:"domain_id,omitempty"`
+	PeerOK                *bool  `json:"peer_ok,omitempty"`
+	KeepaliveOK           *bool  `json:"keepalive_ok,omitempty"`
+	VirtualPeerLink       *bool  `json:"virtual_peer_link,omitempty"`
+	PeerLink              *bool  `json:"peer_link,omitempty"`
+	MemberID              int    `json:"member_id,omitempty"`
+	Consistent            *bool  `json:"consistent,omitempty"`
+	ViaPeer               *bool  `json:"via_peer,omitempty"`
+	ConsistencyApplicable *bool  `json:"consistency_applicable,omitempty"`
+	ActiveVLANs           string `json:"active_vlans,omitempty"`
+	VLANs                 *int   `json:"vlans,omitempty"`
+	VRFs                  *int   `json:"vrfs,omitempty"`
+	Interfaces            *int   `json:"interfaces,omitempty"`
+	EVPNVNIs              *int   `json:"evpn_vnis,omitempty"`
 }
 
 func modelOperation(s scope) op.Operation {
@@ -76,7 +79,7 @@ func decodeModel(ctx context.Context, req replay.Request) (replay.Page[modelRow]
 	if err != nil {
 		return page, op.ErrArguments
 	}
-	status := modelCoverage(req.Member.Receipt, dim, command)
+	status := app.ModelCoverage(req.Member.Receipt, dim, command)
 	if !status.Usable() {
 		page.Gaps = []string{"table_unavailable"}
 		return page, nil
@@ -87,7 +90,13 @@ func decodeModel(ctx context.Context, req replay.Request) (replay.Page[modelRow]
 		return page, ctx.Err()
 	}
 	var sw device.Switch
-	nxos.Observe(ctx, &sw, dim, nxos.Text(ctx, raw.Outputs[0]))
+	body := nxos.Text(ctx, raw.Outputs[0])
+	if dim == device.DimPortChannels && strings.TrimSpace(body) == "" {
+		if extra := decodeEmptyBundleConfig(ctx, req, &sw); len(extra) > 0 {
+			page.Evidence = append(page.Evidence, extra...)
+		}
+	}
+	nxos.Observe(ctx, &sw, dim, body)
 	if err := ctx.Err(); err != nil {
 		return replay.Page[modelRow]{}, err
 	}
@@ -102,7 +111,7 @@ func decodeModel(ctx context.Context, req replay.Request) (replay.Page[modelRow]
 		page.Gaps = append(page.Gaps, "table_unavailable")
 		return page, nil
 	}
-	if !status.Complete() || !decoded.Complete() {
+	if !decoded.Complete() || !status.Complete() && !app.VerifiedDimension(&req.Member, &sw, req.Proofs(), dim) {
 		page.Gaps = append(page.Gaps, "table_partial")
 	}
 	if err := projectState(ctx, &sw, dim, req, &page); err != nil {
@@ -111,44 +120,20 @@ func decodeModel(ctx context.Context, req replay.Request) (replay.Page[modelRow]
 	return page, nil
 }
 
-// Conditional runs attest issued probes under "commands". Newer producers
-// also attest some tables separately. Both must agree on the selected probe.
-func modelCoverage(receipt cache.Receipt, dim evidence.Dimension, command string) evidence.Status {
-	seen := make(map[evidence.Dimension]bool)
-	status := evidence.StatusComplete
-	for _, d := range receipt.Dimensions {
-		if d.Dimension != dim && d.Dimension != "commands" {
-			continue
-		}
-		if seen[d.Dimension] || !d.Status.Usable() || !d.Source.Available() {
-			return evidence.StatusFailed
-		}
-		seen[d.Dimension] = true
-		status = evidence.Worse(status, d.Status)
-		if d.Dimension == dim || len(d.Commands) == 1 {
-			if !d.MatchesCommand(command) {
-				return evidence.StatusFailed
-			}
-			continue
-		}
-		found := false
-		for _, c := range d.Commands {
-			if c.Command != command {
-				continue
-			}
-			if found || c.Digest == "" {
-				return evidence.StatusFailed
-			}
-			found = true
-		}
-		if !found {
-			return evidence.StatusNotRequested
-		}
+// A blank response is conclusive only when a second attested observation
+// rules out configured bundles. Keep both references in the result.
+func decodeEmptyBundleConfig(ctx context.Context, req replay.Request, sw *device.Switch) []string {
+	cfg, ids, gaps := req.Select([]string{nxos.RunningConfig})
+	if len(gaps) != 0 || len(cfg.Outputs) != 1 {
+		return nil
 	}
-	if len(seen) == 0 {
-		return evidence.StatusNotRequested
+	var witness device.Switch
+	nxos.Observe(ctx, &witness, device.DimConfig, nxos.Text(ctx, cfg.Outputs[0]))
+	if !witness.Configured() || !nxos.EmptyPortChannelTable(witness.Config) || !witness.Config.MatchesIdentity(req.Member.Device.Name, req.Member.Device.Mgmt) || !app.VerifiedDimension(&req.Member, &witness, req.Proofs(), device.DimConfig) {
+		return nil
 	}
-	return status
+	*sw = witness
+	return ids
 }
 
 // Keep the page bounded even for large forwarding tables. Rejected rows
@@ -210,6 +195,11 @@ func vniRow(v device.NVEVNI) (modelRow, bool) {
 		return modelRow{}, false
 	}
 	if v.Layer == "L2" {
+		configured := !v.Unconfigured
+		row.VLANConfigured = &configured
+		if !configured {
+			return row, v.Domain == "UC" && v.State == "Down" && !v.Up
+		}
 		vlan, err := fabric.ParseVLAN(v.Domain)
 		row.VLAN = uint16(vlan)
 		return row, err == nil

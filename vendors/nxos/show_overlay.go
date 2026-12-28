@@ -1,6 +1,7 @@
 package nxos
 
 import (
+	"context"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -29,11 +30,11 @@ func endpointAddress(text string) (string, bool) {
 	return addr.String(), true
 }
 
-func parseNVEPeers(st *device.State, text string) *result {
+func parseNVEPeers(ctx context.Context, st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
 	st.NVEPeers = []device.NVEPeer{}
 	counts := map[string]int{}
-	for line := range parse.Lines(text) {
+	for line := range showLines(ctx, text) {
 		t := strings.TrimSpace(line.Text)
 		f := strings.Fields(t)
 		switch {
@@ -74,12 +75,12 @@ func parseNVEPeers(st *device.State, text string) *result {
 
 var nveVNIRow = regexp.MustCompile(`^(nve\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(L[23])\s+\[([^\]]*)\]\s*(\S*)`)
 
-func parseNVEVNIs(st *device.State, text string) *result {
+func parseNVEVNIs(ctx context.Context, st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
 	st.NVEVNIs = []device.NVEVNI{}
 	counts := map[fabric.VNI]int{}
 	legend := true
-	for line := range parse.Lines(text) {
+	for line := range showLines(ctx, text) {
 		t := strings.TrimSpace(line.Text)
 		switch {
 		case t == "" || dashes(t):
@@ -103,7 +104,10 @@ func parseNVEVNIs(st *device.State, text string) *result {
 				r.scan.Issue(parse.IssueUnparsed, line.Number)
 				continue
 			}
-			if m[6] == "L2" {
+			// NX-OS uses [UC] for a down L2 VNI with no configured VLAN.
+			// Keep its operational state without manufacturing a VLAN binding.
+			unconfigured := m[6] == "L2" && m[4] == "Down" && m[7] == "UC"
+			if m[6] == "L2" && !unconfigured {
 				if _, err := fabric.ParseVLAN(m[7]); err != nil {
 					r.scan.Issue(parse.IssueUnparsed, line.Number)
 					continue
@@ -111,7 +115,7 @@ func parseNVEVNIs(st *device.State, text string) *result {
 			}
 			st.NVEVNIs = append(st.NVEVNIs, device.NVEVNI{
 				Interface: m[1], VNI: vni, McastGroup: m[3], State: m[4], Up: m[4] == "Up",
-				Mode: m[5], Layer: m[6], Domain: m[7], Flags: m[8],
+				Mode: m[5], Layer: m[6], Domain: m[7], Unconfigured: unconfigured, Flags: m[8],
 			})
 		default:
 			r.scan.Issue(parse.IssueUnparsed, line.Number)
@@ -126,11 +130,12 @@ var (
 	bgpPeers    = regexp.MustCompile(`config peers (\d+), capable peers (\d+)`)
 )
 
-func parseBGPSummary(st *device.State, text string) *result {
+func parseBGPSummary(ctx context.Context, st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
 	st.BGP = device.BGPSummary{Neighbors: []device.BGPNeighbor{}}
+	counts := map[string]int{}
 	table := ""
-	for line := range parse.Lines(text) {
+	for line := range showLines(ctx, text) {
 		t := strings.TrimSpace(line.Text)
 		f := strings.Fields(t)
 		switch {
@@ -138,25 +143,47 @@ func parseBGPSummary(st *device.State, text string) *result {
 			table = ""
 		case bgpRouterID.MatchString(t):
 			m := bgpRouterID.FindStringSubmatch(t)
-			st.BGP.RouterID = m[1]
-			st.BGP.LocalAS, _ = fabric.ParseASN(m[2])
+			id, err := netip.ParseAddr(m[1])
+			asn, asnErr := fabric.ParseASN(m[2])
+			if err != nil || !id.Is4() || asnErr != nil || asn == 0 {
+				r.scan.Issue(parse.IssueUnparsed, line.Number)
+				continue
+			}
+			st.BGP.RouterID, st.BGP.LocalAS = m[1], asn
 		case bgpPeers.MatchString(t):
 			m := bgpPeers.FindStringSubmatch(t)
-			st.BGP.ConfigPeers, st.BGP.CapablePeers = atoi(m[1]), atoi(m[2])
+			st.BGP.ConfigPeers, st.BGP.CapablePeers = atoiStrict(m[1]), atoiStrict(m[2])
+			if st.BGP.ConfigPeers < 0 || st.BGP.CapablePeers < 0 {
+				r.scan.Issue(parse.IssueUnparsed, line.Number)
+			}
 			r.header = true
 		case strings.HasPrefix(t, "Neighbor") && strings.Contains(t, "State/PfxRcd"):
 			table, r.header = "sessions", true
 		case strings.HasPrefix(t, "Neighbor") && strings.Contains(t, "Type-2"):
 			table = "types"
 		case strings.HasPrefix(t, "BGP ") || strings.Contains(t, "network entries"):
-		case table == "sessions" && len(f) >= 10:
-			st.BGP.Neighbors = append(st.BGP.Neighbors, bgpNeighbor(f))
+		case table == "sessions":
+			address, ok := endpointAddress(f[0])
+			if ok {
+				counts[address]++
+			}
+			if !ok || counts[address] > 1 || len(f) < 10 {
+				r.scan.Issue(parse.IssueUnparsed, line.Number)
+				continue
+			}
+			n, ok := bgpNeighbor(address, f)
+			if !ok {
+				r.scan.Issue(parse.IssueUnparsed, line.Number)
+				continue
+			}
+			st.BGP.Neighbors = append(st.BGP.Neighbors, n)
 		case table == "types":
 			// The per-route-type breakdown repeats the prefix count.
 		default:
 			r.scan.Issue(parse.IssueUnparsed, line.Number)
 		}
 	}
+	st.BGP.Neighbors = slices.DeleteFunc(st.BGP.Neighbors, func(n device.BGPNeighbor) bool { return counts[n.Address] > 1 })
 	// Dynamic (prefix) neighbors make "config peers" exceed the listed
 	// sessions, but every capable peer must be listed.
 	if len(st.BGP.Neighbors) < st.BGP.CapablePeers {
@@ -165,16 +192,24 @@ func parseBGPSummary(st *device.State, text string) *result {
 	return r
 }
 
-func bgpNeighbor(f []string) device.BGPNeighbor {
-	n := device.BGPNeighbor{Address: f[0], UpDown: f[8]}
-	n.AS, _ = fabric.ParseASN(f[2])
+func bgpNeighbor(address string, f []string) (device.BGPNeighbor, bool) {
+	asn, err := fabric.ParseASN(f[2])
+	if err != nil || asn == 0 {
+		return device.BGPNeighbor{}, false
+	}
+	n := device.BGPNeighbor{Address: address, AS: asn, UpDown: f[8]}
 	last := strings.Join(f[9:], " ")
 	if pfx := atoiStrict(last); pfx >= 0 {
 		n.Established, n.Prefixes = true, pfx
 	} else {
-		n.State = last
+		switch strings.ToLower(last) {
+		case "idle", "active", "connect", "opensent", "openconfirm", "idle (admin)", "idle(admin)", "idle (pfxct)", "shutdown":
+			n.State = last
+		default:
+			return device.BGPNeighbor{}, false
+		}
 	}
-	return n
+	return n, true
 }
 
 // atoiStrict returns the number or -1.
@@ -194,18 +229,18 @@ var (
 	ospfRow     = regexp.MustCompile(`^(\S+)\s+(\d+)\s+(\S+(?:/\s*\S+)?)\s+(\S+)\s+(\S+)\s+(\S+)$`)
 )
 
-func parseOSPF(st *device.State, text string) *result {
+func parseOSPF(ctx context.Context, st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
 	st.OSPF = []device.OSPFNeighbor{}
 	process, vrf := "", ""
 	start, expected := 0, -1
-	seen := map[string]bool{}
+	counts := map[string]int{}
 	finish := func() {
 		if process != "" && expected != len(st.OSPF)-start {
 			r.scan.Issue(IssueCountMismatch, 0)
 		}
 	}
-	for line := range parse.Lines(text) {
+	for line := range showLines(ctx, text) {
 		t := strings.TrimSpace(line.Text)
 		switch {
 		case t == "":
@@ -224,21 +259,35 @@ func parseOSPF(st *device.State, text string) *result {
 		case process != "" && strings.HasPrefix(t, "Neighbor ID"):
 		case process != "" && ospfRow.MatchString(t):
 			m := ospfRow.FindStringSubmatch(t)
-			name, _ := device.CanonicalInterface(m[6])
+			name, kind := device.CanonicalInterface(m[6])
+			state, _, _ := strings.Cut(m[3], "/")
 			n := device.OSPFNeighbor{
 				Process: process, VRF: vrf, RouterID: m[1], State: m[3],
-				Full: strings.HasPrefix(m[3], "FULL"), Address: m[5], Interface: name,
+				Full: state == "FULL", Address: m[5], Interface: name,
 			}
-			if _, err := netip.ParseAddr(n.RouterID); err != nil || seen[n.Key()] {
+			key := n.Key()
+			counts[key]++
+			id, err := netip.ParseAddr(n.RouterID)
+			addr, valid := endpointAddress(n.Address)
+			if err != nil || !id.Is4() || !valid || kind == device.KindOther || counts[key] > 1 || !knownOSPFState(state) {
 				r.scan.Issue(parse.IssueUnparsed, line.Number)
 				continue
 			}
-			seen[n.Key()] = true
+			n.Address = addr
 			st.OSPF = append(st.OSPF, n)
 		default:
 			r.scan.Issue(parse.IssueUnparsed, line.Number)
 		}
 	}
 	finish()
+	st.OSPF = slices.DeleteFunc(st.OSPF, func(n device.OSPFNeighbor) bool { return counts[n.Key()] > 1 })
 	return r
+}
+
+func knownOSPFState(state string) bool {
+	switch state {
+	case "DOWN", "ATTEMPT", "INIT", "2WAY", "2-WAY", "EXSTART", "EXCHANGE", "LOADING", "FULL":
+		return true
+	}
+	return false
 }

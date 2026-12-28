@@ -48,6 +48,9 @@ func DegradedReceipt(r *cache.Receipt) bool {
 // ReadObservation lets NetOps select the configuration first. Its answer
 // determines which of the requested runtime dimensions apply to this switch.
 func ReadObservation(ctx context.Context, d nd.Device, dims []evidence.Dimension, raw ops.Snapshots, dial ops.Dialer, policy cache.Policy) (Observation, error) {
+	if err := ctx.Err(); err != nil {
+		return Observation{}, err
+	}
 	// Both phases must use the same device and view. An unbound config
 	// refresh would replace the bound runtime history before it can be read.
 	req := ops.RefreshRequest{Devices: []nd.Device{d}, Snapshots: raw, Dialer: dial, Policy: policy, RequireIdentity: policy.Mode != cache.ModeOffline}
@@ -55,12 +58,18 @@ func ReadObservation(ctx context.Context, d nd.Device, dims []evidence.Dimension
 	config := probes[0]
 	var o Observation
 	err := o.read(ctx, req, probes)
+	if ctx.Err() != nil {
+		return o, errors.Join(ctx.Err(), err)
+	}
 	answer, ok := o.Capture.Answer(config.Command)
 	if !ok || !nxos.UsableOutput(answer) {
 		return o, err
 	}
 	sw := &device.Switch{}
 	nxos.Observe(ctx, sw, config.Dimension, nxos.Text(ctx, answer))
+	if ctx.Err() != nil {
+		return o, errors.Join(ctx.Err(), err)
+	}
 	if sw.Config == nil {
 		return o, errors.Join(err, failure.New(failure.CodeIncomplete, "fabric: configuration"))
 	}
@@ -68,7 +77,7 @@ func ReadObservation(ctx context.Context, d nd.Device, dims []evidence.Dimension
 	if len(runtime) != 0 {
 		err = errors.Join(err, o.read(ctx, req, runtime))
 	}
-	return o, err
+	return o, errors.Join(err, ctx.Err())
 }
 
 // read appends one phase's chosen command answers and the shared receipt.
@@ -209,9 +218,32 @@ func oldestAnswer(c capture.Capture) time.Time {
 	return at
 }
 
+// RuntimeWindow tracks the observation span across runtime tables.
+// Configuration has its own freshness policy.
+type RuntimeWindow struct{ first, last time.Time }
+
+// Add records a successful command clock.
+func (w *RuntimeWindow) Add(at time.Time) {
+	if at.IsZero() {
+		return
+	}
+	if w.first.IsZero() || at.Before(w.first) {
+		w.first = at
+	}
+	if at.After(w.last) {
+		w.last = at
+	}
+}
+
+// Span returns the interval between the first and last observed samples.
+func (w *RuntimeWindow) Span() time.Duration { return w.last.Sub(w.first) }
+
+// Skewed reports whether the observations exceed the correlation window.
+func (w *RuntimeWindow) Skewed() bool { return w.Span() > 5*time.Minute }
+
 // RuntimeSkewed compares sampling times, never publication time. Configuration has a separate TTL.
 func (f *Fleet) RuntimeSkewed() bool {
-	var first, last time.Time
+	var window RuntimeWindow
 	for _, m := range f.Freshness {
 		if m.Receipt == nil {
 			continue
@@ -221,18 +253,11 @@ func (f *Fleet) RuntimeSkewed() bool {
 				continue
 			}
 			for _, c := range d.Commands {
-				t := c.ObservedAt
-				if t.IsZero() || c.Failure != "" {
-					continue
-				}
-				if first.IsZero() || t.Before(first) {
-					first = t
-				}
-				if t.After(last) {
-					last = t
+				if c.Failure == "" {
+					window.Add(c.ObservedAt)
 				}
 			}
 		}
 	}
-	return last.Sub(first) > 5*time.Minute
+	return window.Skewed()
 }

@@ -45,7 +45,9 @@ type NVEVNI struct {
 	Layer string `json:"layer"`
 	// Domain is the bridge domain (VLAN) or VRF name in brackets.
 	Domain string `json:"domain,omitempty"`
-	Flags  string `json:"flags,omitempty"`
+	// Unconfigured is an explicit L2 VNI without a bridge-domain assignment.
+	Unconfigured bool   `json:"unconfigured,omitempty"`
+	Flags        string `json:"flags,omitempty"`
 }
 
 // BGPSummary is "show bgp l2vpn evpn summary".
@@ -119,12 +121,14 @@ type VPCLink struct {
 
 // VPCMember is one vPC row.
 type VPCMember struct {
-	ID         int    `json:"id"`
-	Port       string `json:"port"`
-	Up         bool   `json:"up"`
-	Consistent bool   `json:"consistent"`
-	Reason     string `json:"reason,omitempty"`
-	VLANs      string `json:"vlans,omitempty"`
+	ID            int    `json:"id"`
+	Port          string `json:"port"`
+	Up            bool   `json:"up"`
+	ViaPeer       bool   `json:"via_peer,omitempty"`
+	Consistent    bool   `json:"consistent"`
+	ConsistencyNA bool   `json:"consistency_not_applicable,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	VLANs         string `json:"vlans,omitempty"`
 }
 
 // InterfaceStatus is one row of "show interface brief".

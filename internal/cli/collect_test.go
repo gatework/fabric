@@ -19,6 +19,7 @@ import (
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/failure"
 
+	"github.com/gatework/fabric/adapter/snapshot"
 	inventory "github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/vendors/nxos"
 )
@@ -54,7 +55,10 @@ func TestCollectBatchInterrupted(t *testing.T) {
 			return inventory.Observation{}, failure.New(failure.CodeUnreachable, "unreachable")
 		default:
 			cancel()
-			return inventory.Observation{}, context.Canceled
+			return inventory.Observation{Capture: capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{
+				{Command: nxos.RunningConfig, Raw: "hostname leaf3", RecordedAt: time.Now()},
+				{Command: vrf[0], Failure: failure.CodeCancelled, RecordedAt: time.Now()},
+			}}}, context.Canceled
 		}
 	})
 	if !errors.Is(err, context.Canceled) || calls != 3 || !strings.Contains(diag.String(), "已成功 1 台，未成功完成 3 台（执行中 1，未开始 1，此前失败 1）") {
@@ -72,6 +76,10 @@ func TestCollectBatchInterrupted(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(report.Result.Path, "collection.json"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	interrupted, err := snapshot.ReadCapture(t.Context(), filepath.Join(report.Result.Path, targets[2].Mgmt.String()), nil)
+	if err != nil || len(interrupted.Outputs) != 2 || interrupted.Outputs[0].Raw != "hostname leaf3" || interrupted.Outputs[1].Failure != failure.CodeCancelled {
+		t.Fatalf("lost interrupted capture: %d outputs, error %v", len(interrupted.Outputs), err)
 	}
 	var saved struct{ Devices []inventory.CollectResult }
 	if err := json.Unmarshal(data, &saved); err != nil || !reflect.DeepEqual(saved.Devices, report.Result.Devices) {

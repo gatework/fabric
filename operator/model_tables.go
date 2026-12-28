@@ -95,18 +95,25 @@ func projectVPC(v *device.VPCStatus, add func(modelRow, bool)) {
 	}
 	add(modelRow{DomainID: v.DomainID, PeerOK: &v.PeerOK, KeepaliveOK: &v.KeepaliveOK, VirtualPeerLink: &v.VirtualPeerLink,
 		Consistent: new(v.ConsistencyOK && v.PerVLANConsistent && v.Type2Consistent), Members: new(len(v.Members))}, true)
-	link := func(id int, port, vlans string, up, peer bool, consistent *bool) {
-		row := modelRow{DomainID: v.DomainID, MemberID: id, Interface: modelPort(port), Up: &up, PeerLink: &peer, Consistent: consistent}
+	link := func(row modelRow, vlans string) {
+		row.DomainID = v.DomainID
 		ids, ok := device.ActiveVLANs(vlans)
 		if ok {
 			row.ActiveVLANs = ids.Compact()
 		}
-		add(row, id > 0 && row.Interface != "" && (ok || !up))
+		add(row, row.MemberID > 0 && row.Interface != "" && (ok || !*row.Up))
 	}
 	for _, p := range v.PeerLinks {
-		link(p.ID, p.Port, p.VLANs, p.Up, true, nil)
+		link(modelRow{MemberID: p.ID, Interface: modelPort(p.Port), Up: &p.Up, PeerLink: new(true)}, p.VLANs)
 	}
 	for _, m := range v.Members {
-		link(m.ID, m.Port, m.VLANs, m.Up, false, &m.Consistent)
+		row := modelRow{
+			MemberID: m.ID, Interface: modelPort(m.Port), Up: &m.Up, PeerLink: new(false),
+			ViaPeer: &m.ViaPeer, ConsistencyApplicable: new(!m.ConsistencyNA),
+		}
+		if !m.ConsistencyNA {
+			row.Consistent = &m.Consistent
+		}
+		link(row, m.VLANs)
 	}
 }

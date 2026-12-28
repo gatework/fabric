@@ -47,13 +47,16 @@ const evaluationChecks = `
  WHERE f.evaluation_id IS NULL;`
 
 func registerIndexChecks(ctx context.Context, tx *sql.Tx, collection, evaluation, policy string) error {
-	if _, err := tx.ExecContext(ctx, evaluationChecks); err != nil {
+	if _, err := tx.ExecContext(ctx, evaluationChecks+scaleChecks); err != nil {
 		return fmt.Errorf("fabric: install evaluation checks: %w", err)
 	}
 	if err := environment.RegisterPrivateIndexes(ctx, tx, "fabric_index_versions"); err != nil {
 		return err
 	}
 	if err := environment.RegisterHistoryView(ctx, tx, "fabric_index_errors"); err != nil {
+		return err
+	}
+	if err := environment.RegisterHistoryView(ctx, tx, "fabric_scale_errors_v4"); err != nil {
 		return err
 	}
 	if err := installInvalidation(ctx, tx); err != nil {
@@ -72,7 +75,7 @@ func installInvalidation(ctx context.Context, tx *sql.Tx) error {
 	const template = `CREATE TRIGGER IF NOT EXISTS invalidate_{table}_{op} AFTER {op} ON {table}
  WHEN EXISTS(SELECT 1 FROM collection_hash WHERE collection_id IN ({keys}))
  BEGIN UPDATE fabric_index_versions SET dirty=1 WHERE collection_id IN ({keys}) AND dirty=0; END`
-	for _, table := range []string{"fabric_evaluations", "private_evaluations", "fabric_evidence_refs", "fabric_objects", "private_evaluation_headers"} {
+	for _, table := range []string{"fabric_evaluations", "private_evaluations", "fabric_evidence_refs", "fabric_objects", "private_evaluation_headers", "private_evaluation_evidence"} {
 		for _, op := range []struct{ event, keys string }{
 			{"INSERT", "NEW.collection_id"}, {"DELETE", "OLD.collection_id"}, {"UPDATE", "OLD.collection_id,NEW.collection_id"},
 		} {
@@ -107,7 +110,7 @@ func verifyEvaluation(ctx context.Context, q evaluationReader, collection, evalu
 
 func checkEvaluationRows(ctx context.Context, q evaluationReader, collection string) error {
 	var invalid bool
-	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM fabric_index_errors WHERE collection_id=?)`, collection).Scan(&invalid); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM fabric_index_errors WHERE collection_id=?1 UNION ALL SELECT 1 FROM fabric_scale_errors_v4 WHERE collection_id=?1)`, collection).Scan(&invalid); err != nil {
 		return err
 	}
 	if invalid {
@@ -125,6 +128,12 @@ func sealRebuiltIndex(ctx context.Context, tx *sql.Tx, collection string) error 
 }
 
 func rebuildIndex(ctx context.Context, tx *sql.Tx, id string) error {
+	// Rebuilding touches several secondary indexes for every row. Give this
+	// dedicated writer a bounded 128 MiB page cache until it closes. This is
+	// connection-local and does not change durability or other readers.
+	if _, err := tx.ExecContext(ctx, "PRAGMA cache_size=-131072"); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, indexDDL); err != nil {
 		return err
 	}
@@ -138,16 +147,8 @@ func rebuildIndex(ctx context.Context, tx *sql.Tx, id string) error {
 		return err
 	}
 	if version < projectionVersion {
-		// The format changed. Leave old immutable assessments in the
-		// environment store. The new rules publish a distinct evaluation.
-		for _, stmt := range []string{
-			"DELETE FROM fabric_objects WHERE collection_id=?",
-			"DELETE FROM fabric_evidence_refs WHERE collection_id=?",
-			"DELETE FROM fabric_batches WHERE collection_id=?",
-		} {
-			if _, err := tx.ExecContext(ctx, stmt, id); err != nil {
-				return err
-			}
+		if err := retireProjection(ctx, tx, id, version); err != nil {
+			return err
 		}
 		return ensureIndex(ctx, tx, id, evaluationID(id, rules))
 	}

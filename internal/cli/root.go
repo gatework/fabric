@@ -60,6 +60,7 @@ type env struct {
 	environmentName  string
 	collectionID     string
 	collectionPlan   collectionPlan
+	execution        collectionExecution
 	latest           bool
 	deliveryFailures []string
 	sets             map[string]*snapshot.Set // bound immutable sets for this invocation
@@ -220,12 +221,12 @@ func newRoot(e env) *cobra.Command {
 		newParse(e), newCollect(e), newCache(e, cachecmd.Command), newCache(e, cachecmd.Snapshots), newCheck(e), newBackup(e), newBaseline(e),
 		newAdopt(e), newIntent(e), newChange(e),
 		newNetwork(e), newTenant(e), newSwitch(e), newPort(e), newAssign(e), newTemplate(e),
-		newRisk(e), newEvidence(e), newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e),
+		newReference(e), newRisk(e), newEvidence(e), newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e),
 	)
 	ncli.ApplySections(root,
 		ncli.Section{ID: "topology", Title: "拓扑与终端定位：", Commands: []string{"topology", "locate", "path"}},
 		ncli.Section{ID: "assurance", Title: "健康与变更影响：", Commands: []string{"status", "check", "diff", "impact", "capacity", "backup", "risk"}},
-		ncli.Section{ID: "intent", Title: "意图与资源管理：", Commands: []string{"adopt", "intent", "baseline", "network", "tenant", "switch", "port", "assign", "template"}},
+		ncli.Section{ID: "intent", Title: "意图与资源管理：", Commands: []string{"reference", "adopt", "intent", "baseline", "network", "tenant", "switch", "port", "assign", "template"}},
 		ncli.Section{ID: "changes", Title: "变更与执行复盘：", Commands: []string{"change"}},
 		ncli.Section{ID: "evidence", Title: "采集与快照：", Commands: []string{"collect", "cache", "snapshot", "parse", "evidence"}},
 		ncli.Section{ID: "settings", Title: "工具设置：", Commands: []string{"settings"}},

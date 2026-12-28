@@ -20,16 +20,26 @@ func Map[T, R any](ctx context.Context, workers int, items []T, fn func(context.
 	workers = min(workers, len(items))
 	out := make([]R, len(items))
 	errs := make([]error, len(items))
+	run := func(i int) {
+		if err := ctx.Err(); err != nil {
+			errs[i] = err
+			return
+		}
+		out[i], errs[i] = call(ctx, items[i], fn)
+	}
+	// Serial and singleton groups need no queue or extra goroutine.
+	if workers <= 1 {
+		for i := range items {
+			run(i)
+		}
+		return out, errs
+	}
 	next := make(chan int)
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
 			for i := range next {
-				if err := ctx.Err(); err != nil {
-					errs[i] = err
-					continue
-				}
-				out[i], errs[i] = call(ctx, items[i], fn)
+				run(i)
 			}
 		})
 	}

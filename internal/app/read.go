@@ -83,6 +83,9 @@ func ReadEnvironment(ctx context.Context, layout nboot.Env, profile *nboot.Envir
 		return nil, err
 	}
 	f := inventory.LiveFleet(ctx, intent, q.Bits, report.Results, q.Compare)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f.SourceEnvironment = profile.Name
 	f.ExpectDeclared(inv.All(), sel, region, name)
 	if incompleteRead(report.Results) || f.RuntimeSkewed() {

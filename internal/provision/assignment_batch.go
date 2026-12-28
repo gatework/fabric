@@ -239,8 +239,8 @@ func VerifyAccessPair(r *fabric.Region, obs *Observation, first string) error {
 		if d == nil || d.ID != pair.Domain {
 			return fmt.Errorf("%w: %s lacks configured vPC domain %d", ErrConflict, name, pair.Domain)
 		}
-		if !status.PeerLinkReady(cfg) {
-			return fmt.Errorf("%w: %s cannot prove the configured peer-link is up", ErrNotFound, name)
+		if !status.ReadyForChange(cfg) {
+			return fmt.Errorf("%w: %s cannot prove peer-link and local member readiness", ErrNotFound, name)
 		}
 		me, them := pair.Member(name)
 		self, _ := r.Switch(me.Switch)

@@ -210,7 +210,9 @@ func printVPC(w io.Writer, sw *device.Switch) {
 	}
 	var bad []string
 	for _, m := range v.Members {
-		if !m.Up || !m.Consistent {
+		if m.Degraded() {
+			bad = append(bad, fmt.Sprintf("vPC %d %s 本地降级，经对端转发", m.ID, m.Port))
+		} else if !m.Forwarding() {
 			s := fmt.Sprintf("vPC %d %s %s", m.ID, m.Port, upDown(m.Up))
 			if m.Reason != "" && m.Reason != "success" {
 				s += "（" + m.Reason + "）"

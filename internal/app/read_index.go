@@ -18,50 +18,61 @@ import (
 
 var errNotIndexed = errors.New("fabric: projection unavailable")
 
+// Keep the inventory, device bodies and preview in a single generation.
+// A byte-budget retry only replays the page query in the authorized view.
 func (r *reader) read(ctx context.Context) error {
+	r.page = emptyPage(r.q.Collection)
 	if r.action == "risk.compare" {
-		return r.compare(ctx)
+		return r.fitPage(ctx, func() error { return r.compare(ctx) })
 	}
-	err := environment.Read(ctx, r.path, func(db *sql.DB) error {
+	return environment.Read(ctx, r.path, func(db *sql.DB) error {
 		if err := r.selectMembers(ctx, db); err != nil {
 			return err
 		}
-		if r.action == "evidence.explain" {
-			return r.explain(ctx, db)
-		}
-		if err := r.coverage(ctx, db); err != nil {
-			return err
-		}
-		if r.action == "change.preview" {
-			return nil
-		}
-		if err := r.records(ctx, db); err != nil {
-			return err
-		}
-		if err := r.support(ctx, db, r.q.Collection, r.keys); err != nil {
-			return err
-		}
-		switch r.action {
-		case "endpoint.attachments", "evpn.route", "relation.list":
-			return r.domainSupport(ctx, db)
-		case "diagnose", "risk.evaluate":
-			if err := r.ruleCoverage(ctx, db); err != nil {
-				return err
-			}
-			if r.action == "diagnose" {
-				r.diagnose()
-			}
-		case "object.resolve":
-			if (r.q.IP != "" || r.q.Name != "" || r.q.MAC != "") && (len(r.page.Objects) > 1 || r.page.NextCursor != "") {
-				r.gap(Gap{Code: "ambiguous_object", Reason: "narrow_scope"})
-			}
-		}
-		return nil
+		return r.fitPage(ctx, func() error { return r.readSelected(ctx, db) })
 	})
-	if err == nil && r.action == "change.preview" {
-		return r.preview(ctx)
+}
+
+func (r *reader) readSelected(ctx context.Context, db *sql.DB) error {
+	switch r.action {
+	case "reference.list", "baseline.evaluate", "baseline.explain", "intent.drift", "region.evaluate", "path.trace", "maintenance.assess":
+		return r.reviewPinned(ctx, db)
+	case "collection.quality", "retry.review":
+		return r.collectionQuality(ctx, db)
+	case "evidence.gaps":
+		return r.gapPage(ctx, db)
 	}
-	return err
+	if r.action == "evidence.explain" {
+		return r.explain(ctx, db)
+	}
+	if err := r.coverage(ctx, db); err != nil {
+		return err
+	}
+	if r.action == "change.preview" {
+		return r.preview(ctx, db)
+	}
+	if err := r.records(ctx, db); err != nil {
+		return err
+	}
+	if err := r.support(ctx, db, r.q.Collection, r.keys); err != nil {
+		return err
+	}
+	switch r.action {
+	case "endpoint.attachments", "evpn.route", "relation.list":
+		return r.domainSupport(ctx, db)
+	case "diagnose", "risk.evaluate", "risk.list":
+		if err := r.ruleCoverage(ctx, db); err != nil {
+			return err
+		}
+		if r.action == "diagnose" {
+			r.diagnose()
+		}
+	case "object.resolve":
+		if (r.q.IP != "" || r.q.Name != "" || r.q.MAC != "") && (len(r.page.Objects) > 1 || r.page.NextCursor != "" || r.q.Cursor != "") {
+			r.gap(Gap{Code: "ambiguous_object", Reason: "narrow_scope"})
+		}
+	}
+	return nil
 }
 
 func (r *reader) selectMembers(ctx context.Context, db *sql.DB) error {
@@ -102,6 +113,9 @@ func (r *reader) selectMembers(ctx context.Context, db *sql.DB) error {
 	}
 	if err := r.authorize(ctx, db); err != nil {
 		return err
+	}
+	if r.action == "maintenance.assess" {
+		return nil
 	}
 	return r.selectObjects(ctx, db)
 }
@@ -157,6 +171,7 @@ func (r *reader) authorize(ctx context.Context, db *sql.DB) error {
 	r.devices = map[string]string{}
 
 	r.keys = nil
+	r.members = nil
 	// The unrestricted, pseudonymous local view does not need any inventory
 	// fields. Never use this path when a device authorization hook is bound.
 	if !r.caller.Managed && allow == nil && r.q.Region == "" && !r.caller.Fields["ip"] {
@@ -167,6 +182,7 @@ func (r *reader) authorize(ctx context.Context, db *sql.DB) error {
 	if err != nil {
 		return err
 	}
+	r.members = members
 	r.keys = make([]string, 0, len(members))
 	for _, m := range members {
 		if err := ctx.Err(); err != nil {
@@ -262,11 +278,19 @@ func (r *reader) selection() any {
 
 func (r *reader) coverage(ctx context.Context, db *sql.DB) error {
 	dimensions := map[string][]string{
-		"nve.peer": {"nve_peers"}, "vpc.inspect": {"configuration", "vpc", "port_channels"},
+		"bgp.peer": {"bgp_evpn"}, "ospf.neighbor": {"ospf"}, "interface.inspect": {"interfaces"}, "portchannel.inspect": {"port_channels"},
+		"capacity.inspect": {"configuration", "interfaces", "cdp", "port_channels", "macs", "nve_peers"},
+		"nve.peer":         {"nve_peers"}, "vpc.inspect": {"configuration", "vpc", "port_channels"},
 		"segment.inspect": {"configuration", "nve_vnis"}, "endpoint.attachments": {"configuration", "macs", "nve_vnis", "vpc"},
 		"evpn.route": {"l2routes", "mac_ips", "configuration", "nve_vnis"}, "change.preview": {"configuration"},
 	}
-	if r.q.Rule != "" {
+	resource, err := r.resourceDimensions(ctx, db)
+	if err != nil {
+		return err
+	}
+	if resource != nil {
+		dimensions[r.action] = resource
+	} else if r.q.Rule != "" {
 		dimensions[r.action] = ruleDimensions(r.q.Rule)
 	} else if r.q.Scenario != "" {
 		dimensions[r.action] = scenarioDimensions(r.q.Scenario)
@@ -288,6 +312,11 @@ func (r *reader) coverage(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 	}
+	if count > 0 && r.action == "diagnose" {
+		if err := r.collectMissing(ctx, db, "SELECT DISTINCT dimension FROM ("+query+") ORDER BY dimension", args); err != nil {
+			return err
+		}
+	}
 	if count == 0 {
 		return nil
 	}
@@ -304,6 +333,19 @@ func (r *reader) coverage(ctx context.Context, db *sql.DB) error {
 		r.gap(Gap{Code: reason, Subject: r.deviceID(key), Dimension: dim, Reason: quality})
 	}
 	r.page.GapCount = count
+	if count > len(r.page.Gaps) {
+		args := map[string]any{"collection_id": r.q.Collection}
+		if r.q.Subject != "" {
+			args["subject_id"] = r.q.Subject
+		}
+		if r.q.Region != "" {
+			args["region"] = r.q.Region
+		}
+		if !r.caller.Managed {
+			args["environment"] = r.q.Environment
+		}
+		r.page.Actions = append(r.page.Actions, NextAction{Operation: "fabric.evidence.gaps", Arguments: args, Reason: "additional_evidence_gaps", Permissions: []string{"read"}})
+	}
 	return rows.Err()
 }
 
@@ -311,6 +353,15 @@ func (r *reader) gap(g Gap) {
 	p := &r.page
 	p.Coverage = "partial"
 	p.GapCount++
+	if len(p.Gaps) == 8 && g.Dimension == "" {
+		// A structural blocker must survive a full sample of missing probes.
+		for i := len(p.Gaps) - 1; i >= 0; i-- {
+			if p.Gaps[i].Dimension != "" {
+				p.Gaps[i] = g
+				break
+			}
+		}
+	}
 	if len(p.Gaps) < 8 {
 		p.Gaps = append(p.Gaps, g)
 		if g.Dimension != "" && !(r.action == "object.resolve" && r.q.Subject == g.Subject) {
@@ -421,6 +472,16 @@ func (r *reader) factFields() (string, string) {
 	b, _ := json.Marshal(fields)
 	clause := " AND f.permission IN (SELECT value FROM json_each(?))"
 	switch r.action {
+	case "bgp.peer":
+		clause += " AND o.kind='bgp_peer'"
+	case "ospf.neighbor":
+		clause += " AND o.kind='ospf_adjacency'"
+	case "interface.inspect":
+		clause += " AND o.kind='interface'"
+	case "portchannel.inspect":
+		clause += " AND o.kind IN ('port_channel','port_channel_member') AND f.dimension='port_channels'"
+	case "capacity.inspect":
+		clause += " AND o.kind='capacity'"
 	case "segment.inspect":
 		clause += " AND o.kind IN ('vlan','svi','l2_vni','l3_vni')"
 	case "nve.peer":
@@ -446,7 +507,7 @@ func (r *reader) statement(seq int64) (string, []any, error) {
 		if q.Kind != "" {
 			filter("o.kind", q.Kind)
 		}
-	case "fact.list", "segment.inspect", "nve.peer", "vpc.inspect":
+	case "fact.list", "bgp.peer", "ospf.neighbor", "interface.inspect", "portchannel.inspect", "capacity.inspect", "segment.inspect", "nve.peer", "vpc.inspect":
 		base = "fabric_facts f JOIN fabric_objects o USING(collection_id,subject)"
 		alias = "f"
 		cols = "f.seq," + objectColumns + ",f.attribute,f.value"
@@ -506,9 +567,8 @@ func (r *reader) riskFilters(args []any) (string, []any) {
 		filters += " AND f.status IN ('fail','unknown')"
 	}
 	if q.Scenario != "" {
-		b, _ := json.Marshal(scenarioDimensions(q.Scenario))
-		filters += " AND f.dimension IN (SELECT value FROM json_each(?))"
-		args = append(args, string(b))
+		filters += " AND f.rule IN (SELECT value FROM json_each(?))"
+		args = append(args, scenarioRules(q.Scenario))
 	}
 	if q.Rule != "" {
 		filter("f.rule", q.Rule)
@@ -620,44 +680,100 @@ func (r *reader) records(ctx context.Context, db *sql.DB) error {
 // The read-only VFS uses just one connection, so nested queries during a
 // rows.Next loop would deadlock. Reuse the already authorized member set.
 func (r *reader) support(ctx context.Context, db *sql.DB, collection string, keys []string) error {
+	needed := r.requiredSupport(collection)
+	if len(needed) == 0 {
+		return nil
+	}
+	var deps [][2]string
+	for _, key := range keys {
+		for dim := range needed[r.devices[key]] {
+			deps = append(deps, [2]string{key, dim})
+		}
+	}
+	if len(deps) == 0 {
+		return nil
+	}
+	rawDeps, err := json.Marshal(deps)
+	if err != nil {
+		return err
+	}
+	// Keep the small page of authorized dependencies on the outer side.
+	// Otherwise SQLite may rescan the JSON array for every row in a batch.
+	rows, err := db.QueryContext(ctx, `SELECT e.device_key,e.dimension,coalesce(e.observation_id,''),e.observed_at,e.quality,e.identity
+ FROM json_each(?) j CROSS JOIN fabric_evidence_refs e ON e.device_key=json_extract(j.value,'$[0]')
+ AND e.dimension=json_extract(j.value,'$[1]') WHERE e.collection_id=? ORDER BY e.device_key,e.dimension`, string(rawDeps), collection)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		ref := EvidenceRef{Collection: collection}
+		var key, raw string
+		if err := rows.Scan(&key, &ref.Dimension, &raw, &ref.ObservedAt, &ref.Quality, &ref.Identity); err != nil {
+			return err
+		}
+		ids := r.attach(key, raw, ref)
+		for _, dst := range needed[r.devices[key]][ref.Dimension] {
+			*dst = append(*dst, ids...)
+		}
+	}
+	return rows.Err()
+}
+
+// Group the public result rows by device and dimension. Each evidence
+// reference is fetched once even when several resources depend on it.
+func (r *reader) requiredSupport(collection string) map[string]map[string][]*[]string {
 	primary := make(map[string]bool, len(r.page.Evidence))
 	for _, ref := range r.page.Evidence {
 		if ref.Collection == collection {
 			primary[ref.ID] = true
 		}
 	}
-	type dep struct{ device, dimension string }
-	needed := map[dep][]int{}
-	for i, f := range r.page.Findings {
-		if d := extraEvidence(f.Rule); d != "" && (r.action != "risk.compare" || slices.ContainsFunc(f.EvidenceIDs, func(id string) bool { return primary[id] })) {
-			key := dep{f.Subject.Scope.Device, string(d)}
-			needed[key] = append(needed[key], i)
+	needed := map[string]map[string][]*[]string{}
+	need := func(deviceID, dimension string, ids *[]string) {
+		if needed[deviceID] == nil {
+			needed[deviceID] = map[string][]*[]string{}
 		}
+		needed[deviceID][dimension] = append(needed[deviceID][dimension], ids)
 	}
-	if len(needed) == 0 {
-		return nil
-	}
-	for _, key := range keys {
-		sub := dep{r.devices[key], "configuration"}
-		indexes := needed[sub]
-		if len(indexes) == 0 {
+	for i := range r.page.Findings {
+		f := &r.page.Findings[i]
+		if r.action == "risk.compare" && !slices.ContainsFunc(f.EvidenceIDs, func(id string) bool { return primary[id] }) {
 			continue
 		}
-		ref := EvidenceRef{Collection: collection, Dimension: sub.dimension}
-		var raw string
-		err := db.QueryRowContext(ctx, `SELECT coalesce(observation_id,''),observed_at,quality,identity FROM fabric_evidence_refs WHERE collection_id=? AND device_key=? AND dimension=?`, collection, key, sub.dimension).Scan(&raw, &ref.ObservedAt, &ref.Quality, &ref.Identity)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
+		if d := extraEvidence(f.Rule); d != "" {
+			need(f.Subject.Scope.Device, string(d), &f.EvidenceIDs)
 		}
-		if err != nil {
+		for _, dim := range capacityDimensions(f.Subject) {
+			need(f.Subject.Scope.Device, string(dim), &f.EvidenceIDs)
+		}
+	}
+	for i := range r.page.Facts {
+		f := &r.page.Facts[i]
+		if f.Subject.Kind == "capacity" {
+			f.Source = "derived"
+			if f.Attribute == "used" || strings.HasPrefix(f.Attribute, "ports_") {
+				for _, dim := range capacityDimensions(f.Subject) {
+					need(f.Subject.Scope.Device, string(dim), &f.EvidenceIDs)
+				}
+			}
+		}
+	}
+	return needed
+}
+
+func (r *reader) collectMissing(ctx context.Context, db *sql.DB, query string, args []any) error {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var dim string
+		if err := rows.Scan(&dim); err != nil {
 			return err
 		}
-		ids := r.attach(key, raw, ref)
-		for _, i := range indexes {
-			f := &r.page.Findings[i]
-			f.EvidenceIDs = append(f.EvidenceIDs, ids...)
-		}
-		delete(needed, sub)
+		r.missing = append(r.missing, dim)
 	}
-	return nil
+	return rows.Err()
 }

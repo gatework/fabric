@@ -91,9 +91,10 @@ func projectMACs(m *environment.Member, loc environment.Location, scopes map[int
 
 // Prepare small, ordered groups outside the SQLite writer lock. Hold at
 // most four live command captures even when collection fan-out is higher.
-func fabricMembers(ctx context.Context, id, root string, rows []inventory.CollectResult, workers int) iter.Seq2[environment.Member, error] {
+func fabricMembers(ctx context.Context, id, root string, rows []inventory.CollectResult, workers int, refs []app.ReferenceInfo) iter.Seq2[environment.Member, error] {
 	width := max(1, min(workers, 4))
 	return func(yield func(environment.Member, error) bool) {
+		pinned := false
 		var preparation time.Duration
 		defer func() {
 			ncli.OperationLogger(ctx).DebugContext(ctx, "collection preparation",
@@ -124,6 +125,11 @@ func fabricMembers(ctx context.Context, id, root string, rows []inventory.Collec
 			preparation += time.Since(at)
 			for i, m := range items {
 				items[i] = environment.Member{}
+				if !pinned {
+					app.BindReferences(&m, refs)
+					app.BindCollectionPlan(ctx, &m)
+					pinned = true
+				}
 				if !yield(m, errs[i]) || errs[i] != nil {
 					return
 				}
@@ -167,7 +173,8 @@ func projectMember(ctx context.Context, id string, m *environment.Member, proofs
 			text := nxos.Text(ctx, o)
 			nxos.Observe(ctx, sw, d, text)
 			dim.Status = sw.Coverage.Status(d)
-			if strings.TrimSpace(text) == "" && dim.Status.Complete() {
+			if strings.TrimSpace(text) == "" && dim.Status.Complete() &&
+				!(d == device.DimPortChannels && nxos.EmptyPortChannelTable(sw.Config) && sw.Config.MatchesIdentity(m.Device.Name, m.Device.Mgmt)) {
 				dim.Status = evidence.StatusPartial
 			}
 		} else {

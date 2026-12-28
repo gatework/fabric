@@ -78,6 +78,7 @@ func TestSwitchRules(t *testing.T) {
 		check.RuleBGPSessionDown:    1,
 		check.RuleOSPFNotFull:       1,
 		check.RuleVPCUnhealthy:      1,
+		check.RuleVPCMemberDegraded: 1,
 		check.RulePortChannelDown:   1,
 		check.RuleDuplicateMAC:      1,
 		check.RuleVPCOptions:        1, // fast-convergence is optional, peer options present
@@ -97,6 +98,39 @@ func TestSwitchRules(t *testing.T) {
 	}
 	if len(got[check.RuleUndefinedPolicy]) != 0 || len(got[check.RuleVirtualPeerLinkTCAM]) != 0 {
 		t.Errorf("false positives: %v %v", got[check.RuleUndefinedPolicy], got[check.RuleVirtualPeerLinkTCAM])
+	}
+}
+
+func TestLogicalPeerLinkDistinguishesMissingProofAndFailure(t *testing.T) {
+	t.Parallel()
+	sw := leaf(t, "DC1-LEF01", "198.51.100.11", func(raw string) string {
+		return raw + "\ninterface port-channel100\n  no shutdown\n  vpc peer-link\n"
+	})
+	v := sw.State.VPC
+	v.PerVLANConsistent = true
+	if v.DomainHealth(sw.Config) != device.VPCReady || v.ReadyForChange(sw.Config) {
+		t.Fatal("expected a working virtual domain with one degraded member")
+	}
+	got := run(t, &check.Fabric{Name: "dc1", Switches: []*device.Switch{sw}})
+	if len(got[check.RuleVPCUnhealthy]) != 0 || len(got[check.RuleVPCMemberDegraded]) != 1 ||
+		len(got[check.RuleVPCMemberUnhealthy]) != 0 {
+		t.Fatalf("unexpected vPC findings: %+v", got)
+	}
+	a, err := check.NewAssessor(assess.Policy{}, nxos.Profile{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.PeerLinks = nil
+	result, err := a.Switch(t.Context(), sw)
+	if err != nil || !result.Incomplete() || !slices.ContainsFunc(result.Rules, func(r assess.RuleOutcome) bool {
+		return r.Rule == check.RuleVPCUnhealthy && r.State == assess.RuleSkipped && r.Reason == assess.ReasonInsufficientEvidence
+	}) {
+		t.Fatalf("unproven peer-link not skipped: %+v, %v", result.Rules, err)
+	}
+	v.PerVLANConsistent = false
+	got = run(t, &check.Fabric{Name: "dc1", Switches: []*device.Switch{sw}})
+	if len(got[check.RuleVPCUnhealthy]) != 1 {
+		t.Fatalf("lost per-VLAN failure: %+v", got)
 	}
 }
 

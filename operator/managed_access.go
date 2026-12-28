@@ -5,6 +5,8 @@ import native "github.com/gatework/netops/v2/operator"
 // managedAccess records the reviewed side effects and supported resource bounds.
 func managedAccess(ops []native.Operation) []native.Operation {
 	return native.DeclareAccess(ops, []native.AccessGroup{
+		{Effect: "collect", Permission: "collect", Scope: "device_filter", Names: "refresh.one"},
+		{Effect: "read", Permission: "read", Scope: "device_filter", Names: "reference.list baseline.evaluate baseline.explain intent.drift region.evaluate capacity.inspect bgp.peer ospf.neighbor interface.inspect portchannel.inspect path.trace maintenance.assess risk.explain risk.recheck evidence.gaps collection.quality retry.review"},
 		{Effect: "collect", Permission: "collect", Scope: "observation", Names: "refresh"},
 		{Effect: "collect", Permission: "collect", Scope: "environment", Names: "cache.import collect"},
 		{Effect: "operator_cli", Permission: "operator_cli", Scope: "environment", Names: "change.apply settings.import"},

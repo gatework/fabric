@@ -2,7 +2,6 @@ package plan
 
 import (
 	"cmp"
-	"maps"
 	"reflect"
 	"slices"
 	"strconv"
@@ -40,6 +39,11 @@ func Diff(d *Desired, cfg *device.Config, opt Options) []Op {
 	ops = append(ops, diffResets(d, cfg)...)
 	ops = append(ops, diffRemovals(d, cfg)...)
 	ops = append(ops, diffPorts(d, cfg)...)
+	// No structural changes means settings see the original configuration.
+	// Avoid cloning the complete configuration on every healthy device.
+	if len(ops) == 0 {
+		return Order(diffSettings(d, cfg))
+	}
 	ops = Order(ops)
 	after := cfg
 	if sim, err := Simulate(cfg, ops); err == nil {
@@ -75,7 +79,12 @@ func Order(ops []Op) []Op {
 }
 
 func sortedKeys[K cmp.Ordered, V any](m map[K]V) []K {
-	return slices.Sorted(maps.Keys(m))
+	keys := make([]K, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 func diffFeatures(d *Desired, cfg *device.Config) []Op {
@@ -177,9 +186,9 @@ func diffVLANs(d *Desired, cfg *device.Config) []Op {
 		want := mergeVLAN(have, d.VLANs[v])
 		switch {
 		case !ok:
-			ops = append(ops, VLANOp{VLAN: v, Want: &want})
+			ops = append(ops, VLANOp{VLAN: v, Want: new(want)})
 		case have != want:
-			ops = append(ops, VLANOp{VLAN: v, Have: &have, Want: &want})
+			ops = append(ops, VLANOp{VLAN: v, Have: new(have), Want: new(want)})
 		}
 	}
 	return ops
@@ -189,12 +198,15 @@ func diffEVPN(d *Desired, cfg *device.Config) []Op {
 	var ops []Op
 	for _, v := range sortedKeys(d.EVPN) {
 		have, ok := cfg.EVPN[v]
+		if ok && have.Equal(d.EVPN[v]) {
+			continue
+		}
 		want := mergeEVPN(have, d.EVPN[v])
 		switch {
 		case !ok:
-			ops = append(ops, EVPNOp{VNI: v, Want: &want})
+			ops = append(ops, EVPNOp{VNI: v, Want: new(want)})
 		case !have.Equal(want):
-			ops = append(ops, EVPNOp{VNI: v, Have: &have, Want: &want})
+			ops = append(ops, EVPNOp{VNI: v, Have: new(have), Want: new(want)})
 		}
 	}
 	return ops
@@ -210,9 +222,9 @@ func diffMembers(d *Desired, cfg *device.Config) []Op {
 		want := mergeMember(have, d.Members[v])
 		switch {
 		case !ok:
-			ops = append(ops, NVEMemberOp{VNI: v, NVE: cfg.NVE.Name, Want: &want})
+			ops = append(ops, NVEMemberOp{VNI: v, NVE: cfg.NVE.Name, Want: new(want)})
 		case have != want:
-			ops = append(ops, NVEMemberOp{VNI: v, NVE: cfg.NVE.Name, Have: &have, Want: &want})
+			ops = append(ops, NVEMemberOp{VNI: v, NVE: cfg.NVE.Name, Have: new(have), Want: new(want)})
 		}
 	}
 	return ops
@@ -224,7 +236,7 @@ func membersWithoutNVE(d *Desired) []Op {
 	var ops []Op
 	for _, v := range sortedKeys(d.Members) {
 		want := d.Members[v]
-		ops = append(ops, NVEMemberOp{VNI: v, NVE: "nve1", Want: &want})
+		ops = append(ops, NVEMemberOp{VNI: v, NVE: "nve1", Want: new(want)})
 	}
 	return ops
 }
@@ -238,9 +250,9 @@ func diffSVIs(d *Desired, cfg *device.Config) []Op {
 		switch {
 		case !ok:
 			want = mergeSVI(SVI{}, d.SVIs[v])
-			ops = append(ops, SVIOp{VLAN: v, Want: &want})
+			ops = append(ops, SVIOp{VLAN: v, Want: new(want)})
 		case have != want:
-			ops = append(ops, SVIOp{VLAN: v, Have: &have, Want: &want})
+			ops = append(ops, SVIOp{VLAN: v, Have: new(have), Want: new(want)})
 		}
 	}
 	return ops

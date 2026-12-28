@@ -167,7 +167,7 @@ func (a *Assessor) Run(ctx context.Context, fabrics []*Fabric) (Report, error) {
 			return rep, fmt.Errorf("check: fabric %s: %w", f.Name, err)
 		}
 		for _, sw := range f.Switches {
-			res, err := a.switches.Run(ctx, sw, sw.Coverage)
+			res, err := a.Switch(ctx, sw)
 			rep.Switches[sw.Key()] = res
 			if err != nil {
 				return rep, fmt.Errorf("check: switch %s: %w", sw.Name, err)
@@ -201,7 +201,20 @@ func (a *Assessor) Fabric(ctx context.Context, f *Fabric) (assess.Assessment, er
 // Switch assesses one switch with the switch catalog. It is safe to call
 // concurrently.
 func (a *Assessor) Switch(ctx context.Context, sw *device.Switch) (assess.Assessment, error) {
-	return a.switches.Run(ctx, sw, sw.Coverage)
+	result, err := a.switches.Run(ctx, sw, sw.Coverage)
+	if err == nil && vpcEvidenceMissing(sw) {
+		// A missing synchronization path leaves the domain unresolved even
+		// when all member rows were decoded and remain individually usable.
+		for i := range result.Rules {
+			run := &result.Rules[i]
+			if run.Rule == RuleVPCUnhealthy && run.State == assess.RuleRan {
+				run.State = assess.RuleSkipped
+				run.Reason = assess.ReasonInsufficientEvidence
+				run.Missing = []evidence.Dimension{device.DimVPC}
+			}
+		}
+	}
+	return result, err
 }
 
 // RuleIDs lists every rule identifier, switch rules first.

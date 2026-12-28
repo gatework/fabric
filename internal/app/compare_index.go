@@ -96,7 +96,7 @@ func (r *reader) compareMembers(ctx context.Context, db *sql.DB, a, b reader) er
 // UTC clocks, so the comparison preserves nanoseconds. Skip projection
 // joins only for an entirely healthy, strictly advancing pair of batches.
 func allPairsHealthy(ctx context.Context, db *sql.DB, before, after string) (bool, error) {
-	const query = `SELECT CASE WHEN EXISTS (
+	const query = `SELECT CASE WHEN EXISTS (SELECT 1 FROM private_evaluation_evidence WHERE evaluation_id IN (?1,?2)) OR EXISTS (
  SELECT 1 FROM private_evaluations a LEFT JOIN private_evaluations b
  ON b.evaluation_id=?2 AND b.device_key=a.device_key AND b.rule=a.rule AND b.subject=a.subject
  WHERE a.evaluation_id=?1 AND (a.status<>'pass' OR b.status IS NOT 'pass'
@@ -124,6 +124,7 @@ func (r *reader) comparisonCoverage(ctx context.Context, db *sql.DB, subject str
 			return err
 		}
 		r.keys = []string{key}
+		r.q.Subject = subject
 	}
 	return r.coverage(ctx, db)
 }
@@ -145,17 +146,18 @@ const transitionBody = `
  SELECT p.pos,` + objectColumns + `,p.rule,p.severity,coalesce(p.old,''),coalesce(p.new,''),
  coalesce(e.observed_at,''),coalesce(f.observed_at,''),coalesce(e.observation_id,''),coalesce(f.observation_id,''),
  coalesce(e.dimension,''),coalesce(f.dimension,''),coalesce(e.quality,''),coalesce(f.quality,''),coalesce(e.identity,''),coalesce(f.identity,''),
- coalesce(a.supporting_at,''),coalesce(b.supporting_at,'')
+ coalesce(a.supporting_at,''),coalesce(b.supporting_at,''),coalesce(a.proofs,''),coalesce(b.proofs,'')
  FROM pairs p JOIN fabric_objects o ON o.collection_id=p.cid AND o.subject=p.obj
  LEFT JOIN fabric_evidence_refs e ON e.device_key=o.device_key AND e.collection_id=?3 AND e.dimension=p.xd
  LEFT JOIN fabric_evidence_refs f ON f.device_key=o.device_key AND f.collection_id=?4 AND f.dimension=p.yd
- LEFT JOIN private_evaluations a ON a.evaluation_id=?1 AND a.device_key=o.device_key AND a.rule=p.rule AND a.subject=p.obj
- LEFT JOIN private_evaluations b ON b.evaluation_id=?2 AND b.device_key=o.device_key AND b.rule=p.rule AND b.subject=p.obj
+ LEFT JOIN private_evaluation_rows a ON a.evaluation_id=?1 AND a.device_key=o.device_key AND a.rule=p.rule AND a.subject=p.obj
+ LEFT JOIN private_evaluation_rows b ON b.evaluation_id=?2 AND b.device_key=o.device_key AND b.rule=p.rule AND b.subject=p.obj
  WHERE (p.old IS NULL OR ?6 IS NULL OR o.device_key IN (SELECT value FROM json_each(?6)))
  AND (p.new IS NULL OR ?7 IS NULL OR o.device_key IN (SELECT value FROM json_each(?7)))
  AND (?8='' OR o.vrf=?8) AND (?9=0 OR o.vlan=?9) AND (?10=0 OR o.vni=?10)
  AND (?11='' OR o.device_key=?11)
- AND NOT coalesce((?12=1 AND p.old='pass' AND p.new='pass'
+ AND (?13='' OR p.rule=?13)
+ AND NOT coalesce((?12=1 AND p.rule<>'fabric.switch_scale' AND p.old='pass' AND p.new='pass'
   AND a.observed_at<>'' AND b.observed_at>a.observed_at
   AND ((coalesce(a.supporting_at,'')='' AND coalesce(b.supporting_at,'')='')
        OR (a.supporting_at<>'' AND b.supporting_at>a.supporting_at))),0)
@@ -166,18 +168,21 @@ func (r *reader) transitions(ctx context.Context, db *sql.DB, a, b reader) error
 	if err != nil {
 		return err
 	}
+	// Reserve space for envelope metadata and gaps. fitPage still enforces
+	// the actual 48 KiB limit after all evidence references are attached.
+	remaining := 44 << 10
 	// The low bit indicates the old-only phase. This avoids materializing
 	// both batches in a UNION and preserves a seek position in either stream.
 	if seq&1 == 0 {
-		if err := r.transitionPage(ctx, db, a, b, observedPairs, seq); err != nil || r.page.NextCursor != "" {
+		if err := r.transitionPage(ctx, db, a, b, observedPairs, seq, &remaining); err != nil || r.page.NextCursor != "" {
 			return err
 		}
 		seq = 1
 	}
-	return r.transitionPage(ctx, db, a, b, missingPairs, seq)
+	return r.transitionPage(ctx, db, a, b, missingPairs, seq, &remaining)
 }
 
-func (r *reader) transitionPage(ctx context.Context, db *sql.DB, a, b reader, pairs string, cursor int64) error {
+func (r *reader) transitionPage(ctx context.Context, db *sql.DB, a, b reader, pairs string, cursor int64, remaining *int) error {
 	seq, phase := cursor>>1, cursor&1
 	q := r.q
 	var err error
@@ -188,7 +193,7 @@ func (r *reader) transitionPage(ctx context.Context, db *sql.DB, a, b reader, pa
 			return err
 		}
 	}
-	rows, err := db.QueryContext(ctx, pairs+transitionBody, q.Before, q.After, a.q.Collection, b.q.Collection, seq, a.selection(), b.selection(), q.VRF, q.VLAN, q.VNI, device, a.policy != "" && a.policy == b.policy)
+	rows, err := db.QueryContext(ctx, pairs+transitionBody, q.Before, q.After, a.q.Collection, b.q.Collection, seq, a.selection(), b.selection(), q.VRF, q.VLAN, q.VNI, device, a.policy != "" && a.policy == b.policy, q.Rule)
 	if err != nil {
 		return err
 	}
@@ -196,27 +201,28 @@ func (r *reader) transitionPage(ctx context.Context, db *sql.DB, a, b reader, pa
 	for rows.Next() {
 		var obj objectRow
 		var next int64
-		var rule, sev, old, current, oldID, newID, oldSupport, newSupport string
+		var rule, sev, old, current, oldID, newID, oldSupport, newSupport, oldProofs, newProofs string
 		var e, f EvidenceRef
 		fields := append([]any{&next}, obj.scan()...)
-		fields = append(fields, &rule, &sev, &old, &current, &e.ObservedAt, &f.ObservedAt, &oldID, &newID, &e.Dimension, &f.Dimension, &e.Quality, &f.Quality, &e.Identity, &f.Identity, &oldSupport, &newSupport)
+		fields = append(fields, &rule, &sev, &old, &current, &e.ObservedAt, &f.ObservedAt, &oldID, &newID, &e.Dimension, &f.Dimension, &e.Quality, &f.Quality, &e.Identity, &f.Identity, &oldSupport, &newSupport, &oldProofs, &newProofs)
 		if err := rows.Scan(fields...); err != nil {
 			return err
+		}
+		before := transitionObservation(obj, rule, old, e.ObservedAt, oldSupport, a.policy)
+		after := transitionObservation(obj, rule, current, f.ObservedAt, newSupport, b.policy)
+		t, history, err := r.compareObservations(before, after, oldProofs, newProofs)
+		if err != nil {
+			return err
+		}
+		if t.State == "" {
+			continue
 		}
 		sub := r.publish(obj)
 		if q.Subject != "" && sub.ID != q.Subject && sub.Scope.Device != q.Subject {
 			continue
 		}
-		t := assess.ComparePair(transitionObservation(obj, rule, old, e.ObservedAt, oldSupport, a.policy), transitionObservation(obj, rule, current, f.ObservedAt, newSupport, b.policy))
-		history := ""
-		if currentTransition := t.Current(r.now, riskMaxAge); currentTransition.State != t.State {
-			history = t.State
-			t = currentTransition
-		}
-		if t.State == "" {
-			continue
-		}
-		if len(r.page.Findings) == min(r.limit, 35) {
+		*remaining -= transitionSize(t)
+		if len(r.page.Findings) == min(r.limit, 35) || *remaining < 0 {
 			r.page.NextCursor = r.cursor(seq<<1 | phase)
 			break
 		}
@@ -239,7 +245,7 @@ func (r *reader) transitionPage(ctx context.Context, db *sql.DB, a, b reader, pa
 	return rows.Err()
 }
 
-func (r *reader) preview(ctx context.Context) error {
+func (r *reader) preview(ctx context.Context, db *sql.DB) error {
 	p := &Preview{Change: r.q.Change, Disposition: "blocked", Reason: "evidence_unavailable"}
 	r.page.Preview = p
 	if r.q.Source == "" || r.q.Target == "" || r.q.Source == r.q.Target {
@@ -253,7 +259,7 @@ func (r *reader) preview(ctx context.Context) error {
 		if err != nil || r.devices[k] != id {
 			return environment.ErrReplayUnavailable
 		}
-		m, err := environment.PinnedMember(ctx, r.path, ref, k)
+		m, err := environment.PinnedMemberInView(ctx, db, ref, k)
 		if err != nil {
 			return err
 		}
@@ -287,7 +293,7 @@ func (r *reader) preview(ctx context.Context) error {
 		return err
 	}
 	p.Disposition, p.Reason, p.VLAN = string(candidate.Status), candidate.Reason, int(candidate.VLAN)
-	return r.previewRuntime(ctx, ref, switches, p)
+	return r.previewRuntime(ctx, db, switches, p)
 }
 
 func rebuildSwitch(ctx context.Context, m environment.VerifiedMember) *device.Switch {
@@ -304,4 +310,42 @@ func transitionObservation(obj objectRow, rule, state, at, support, policy strin
 	stamp, _ := time.Parse(time.RFC3339Nano, at)
 	extra, _ := time.Parse(time.RFC3339Nano, support)
 	return &assess.Observation{DeviceKey: obj.key, Subject: obj.subject, Rule: rule, Policy: policy, Status: state, ObservedAt: stamp, SupportingAt: extra}
+}
+
+func (r *reader) compareObservations(before, after *assess.Observation, oldProofs, newProofs string) (assess.Transition, string, error) {
+	var err error
+	if before != nil {
+		before.Evidence, err = environment.DecodeProofs(oldProofs)
+		if err != nil {
+			return assess.Transition{}, "", err
+		}
+	}
+	if after != nil {
+		after.Evidence, err = environment.DecodeProofs(newProofs)
+		if err != nil {
+			return assess.Transition{}, "", err
+		}
+	}
+	historical := assess.ComparePair(before, after)
+	current := historical.Current(r.now, riskMaxAge)
+	if current.State != historical.State {
+		return current, historical.State, nil
+	}
+	return current, "", nil
+}
+
+// Estimate a compact finding plus one EvidenceRef and its ID per dimension.
+// Without this estimate a full page of port comparisons is read twice.
+func transitionSize(t assess.Transition) int {
+	size := 512
+	for _, o := range []*assess.Observation{t.Before, t.After} {
+		if o == nil {
+			continue
+		}
+		size += 380 * (1 + len(o.Evidence))
+		if !o.SupportingAt.IsZero() {
+			size += 380
+		}
+	}
+	return size
 }

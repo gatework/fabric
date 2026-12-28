@@ -84,7 +84,7 @@ func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOp
 		return nil, err
 	}
 	q := app.ReadRequest{Scope: scope, Intent: intent, Mode: read.Mode(), Selector: sel, Dimensions: dims, Bits: ff.bits, Compare: cmd.Name() == "diff"}
-	if cmd.Name() == "status" || cmd.Name() == "check" || cmd.Name() == "locate" || cmd.Name() == "capacity" {
+	if cmd.Name() == "status" || cmd.Name() == "check" || cmd.Name() == "locate" || cmd.Name() == "capacity" || cmd.Name() == "topology" && intent == nil {
 		q.Region, _ = cmd.Flags().GetString("region")
 		q.Switch, _ = cmd.Flags().GetString("switch")
 	}

@@ -20,7 +20,13 @@ type Usage struct {
 	Total int    `json:"total"`
 }
 
-// Percent returns the utilization, or -1 when Total is unknown.
+// AtLeast compares unrounded utilization with a policy threshold in percent.
+// An unknown measurement cannot prove that a threshold was reached.
+func (u Usage) AtLeast(percent float64) bool {
+	return u.Total > 0 && u.Used >= 0 && 100*float64(u.Used) >= percent*float64(u.Total)
+}
+
+// Percent returns display utilization, or -1 when utilization is unknown.
 func (u Usage) Percent() float64 {
 	if u.Total <= 0 || u.Used < 0 {
 		return -1

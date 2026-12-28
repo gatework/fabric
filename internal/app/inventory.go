@@ -4,33 +4,50 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-
-	"golang.org/x/sync/singleflight"
+	"sync"
 )
 
-// Share only concurrent decoding of identical immutable members. The collection
-// digest covers the complete member metadata. The group retains neither results
-// nor authorizations once the read completes.
-var inventoryReads singleflight.Group
+// Concurrent readers share only the immutable metadata. The owner borrows the
+// database for the duration of its own call, so it must not load in a goroutine
+// that could outlive environment.Read. Each waiter can cancel independently.
+type inventoryRead struct {
+	done    chan struct{}
+	members []indexedMember
+	err     error
+}
+
+type inventoryKey struct {
+	path, environment, collection, digest string
+}
+
+var inventoryReads sync.Map // inventoryKey -> *inventoryRead
 
 func (r *reader) inventory(ctx context.Context, db *sql.DB) ([]indexedMember, error) {
-	key := r.path + "\x00" + r.q.Environment + "\x00" + r.q.Collection + "\x00" + r.digest
-	value, err, shared := inventoryReads.Do(key, func() (any, error) {
-		return loadInventory(ctx, db, r.q.Collection)
-	})
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	key := inventoryKey{r.path, r.q.Environment, r.q.Collection, r.digest}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		call := &inventoryRead{done: make(chan struct{}), err: context.Canceled}
+		value, loaded := inventoryReads.LoadOrStore(key, call)
+		if !loaded {
+			defer close(call.done)
+			defer inventoryReads.Delete(key)
+			call.members, call.err = loadInventory(ctx, db, r.q.Collection)
+			return call.members, call.err
+		}
+		owner, ok := value.(*inventoryRead)
+		if !ok {
+			return nil, errors.New("fabric: invalid inventory read")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-owner.done:
+			if errors.Is(owner.err, context.Canceled) || errors.Is(owner.err, context.DeadlineExceeded) {
+				continue
+			}
+			return owner.members, owner.err
+		}
 	}
-	if shared && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-		// The leading invocation's cancellation does not cancel other users.
-		return loadInventory(ctx, db, r.q.Collection)
-	}
-	if err != nil {
-		return nil, err
-	}
-	members, ok := value.([]indexedMember)
-	if !ok {
-		return nil, errors.New("fabric: unexpected inventory result")
-	}
-	return members, nil
 }

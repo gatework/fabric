@@ -72,14 +72,26 @@ func newStatus(e env) *cobra.Command {
 }
 
 func ratio(r status.Ratio) string {
+	var value string
 	switch {
+	case !r.Known && r.Down > 0:
+		value = fmt.Sprintf("? (Down %d)", r.Down)
 	case !r.Known:
-		return "?"
+		value = "?"
 	case r.Total == 0:
-		return "-"
+		value = "-"
+	case r.Missing+r.Down > 0:
+		value = fmt.Sprintf("%d/%d (缺 %d, Down %d)", r.Up, r.Total, r.Missing, r.Down)
 	default:
-		return fmt.Sprintf("%d/%d", r.Up, r.Total)
+		value = fmt.Sprintf("%d/%d", r.Up, r.Total)
 	}
+	if r.OutsideConfigDown > 0 {
+		value += fmt.Sprintf(" (配置外 Down %d)", r.OutsideConfigDown)
+	}
+	if r.UnclassifiedDown > 0 {
+		value += fmt.Sprintf(" (配置未知 Down %d)", r.UnclassifiedDown)
+	}
+	return value
 }
 
 // topIssues returns, per switch name, its most severe finding.
@@ -104,6 +116,10 @@ func topIssues(rep check.Report) map[string]string {
 
 func printStatus(e env, rep status.Report, issues map[string]string, verbose bool) {
 	w := e.stdout
+	if m := rep.VPCMembers; m.Degraded+m.Unhealthy > 0 {
+		_ = term.Printf(w, "vPC 本地成员冗余降级 %d（经对端转发，一致性成功 %d、不适用 %d），其他成员异常 %d\n",
+			m.Degraded, m.Degraded-m.DegradedNA, m.DegradedNA, m.Unhealthy)
+	}
 	worst, worstScore := "", 101
 	unknown := ""
 	for _, r := range rep.Regions {

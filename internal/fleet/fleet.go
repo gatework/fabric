@@ -61,6 +61,9 @@ type LoadOptions struct {
 	// Selector restricts fixed snapshots to matching switches.
 	Selector *nd.Selector
 	Scope    map[netip.Addr]bool // nil includes the entire selected inventory
+	// Without a declared topology, select the historical site and device
+	// before opening member files. Legacy unnamed members need their config.
+	ObservedRegion, ObservedSwitch string
 	// SubnetBits groups switches into regions by management prefix when
 	// there is no intent.
 	SubnetBits int
@@ -109,27 +112,14 @@ func LoadWithConfigs(ctx context.Context, dir string, in *fabric.Intent, opt Loa
 			return nil, err
 		}
 	}
-	for _, d := range dirs {
-		addr, err := netip.ParseAddr(filepath.Base(d))
-		if err == nil {
-			id := ids[addr]
-			id.device.Mgmt = addr
-			ids[addr] = id
-		}
-	}
-	if opt.Selector != nil || opt.Scope != nil {
-		dirs = slices.DeleteFunc(dirs, func(dir string) bool {
-			addr, err := netip.ParseAddr(filepath.Base(dir))
-			id := ids[addr]
-			id.device.Mgmt = addr
-			id.device.Platform = cmp.Or(id.device.Platform, nxos.Platform)
-			return err == nil && (opt.Scope != nil && !opt.Scope[addr] || opt.Selector != nil && !opt.Selector.MayMatchKnown(id.device, id.aliases...))
-		})
-	}
+	dirs = opt.selectDirectories(dirs, ids)
 	keep := commandFilter(opt.Dimensions)
 	observations, errs := parallel.Map(ctx, opt.Workers, dirs, func(ctx context.Context, d string) (fixedObservation, error) {
 		return readFixedObservation(ctx, d, readCapture, keep, opt.AllowPartial, configs != nil)
 	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
@@ -139,6 +129,9 @@ func LoadWithConfigs(ctx context.Context, dir string, in *fabric.Intent, opt Loa
 	}
 	receipts := make(map[netip.Addr]cache.Freshness, len(observations))
 	for _, o := range observations {
+		if opt.ObservedSwitch != "" && ids[o.sw.Mgmt].observed(o.sw).device.Name != opt.ObservedSwitch {
+			continue
+		}
 		f.Switches = append(f.Switches, o.sw)
 		receipts[o.sw.Mgmt] = o.freshness
 		if o.hasConfig {
@@ -236,11 +229,21 @@ func storedFreshness(c capture.Capture) cache.Freshness {
 
 // LiveFleet assembles the evidence selected by the environment query for each device.
 func LiveFleet(ctx context.Context, in *fabric.Intent, bits int, rows []batch.Result[Observation], compare bool) *Fleet {
-	f := &Fleet{Intent: in, selected: make(map[netip.Addr]bool, len(rows))}
+	f := &Fleet{
+		Intent:    in,
+		selected:  make(map[netip.Addr]bool, len(rows)),
+		Switches:  make([]*device.Switch, 0, len(rows)),
+		Freshness: make([]cache.Freshness, 0, len(rows)),
+	}
 	if compare {
 		f.runningConfigs = map[string]string{}
 	}
+	ids := make(map[netip.Addr]snapshotIdentity, len(rows))
 	for _, row := range rows {
+		if ctx.Err() != nil {
+			break
+		}
+		ids[row.Device.Mgmt] = snapshotIdentity{device: row.Device}
 		f.selected[row.Device.Mgmt] = true
 		o := row.Value
 		if o.BatchID != "" {
@@ -268,9 +271,9 @@ func LiveFleet(ctx context.Context, in *fabric.Intent, bits int, rows []batch.Re
 		}
 		f.Freshness = append(f.Freshness, meta)
 	}
-	ids := make(map[netip.Addr]snapshotIdentity, len(rows))
-	for _, row := range rows {
-		ids[row.Device.Mgmt] = snapshotIdentity{device: row.Device}
+	// Never expose half of a topology as the selected fleet.
+	if ctx.Err() != nil {
+		return &Fleet{Intent: in, ReadFailed: true, selected: map[netip.Addr]bool{}}
 	}
 	f.identify(bits, ids)
 	f.recordUnseen(ids, bits)
@@ -280,6 +283,31 @@ func LiveFleet(ctx context.Context, in *fabric.Intent, bits int, rows []batch.Re
 type snapshotIdentity struct {
 	device  nd.Device
 	aliases []string
+}
+
+func (opt LoadOptions) selectDirectories(dirs []string, ids map[netip.Addr]snapshotIdentity) []string {
+	return slices.DeleteFunc(dirs, func(dir string) bool {
+		addr, err := netip.ParseAddr(filepath.Base(dir))
+		if err != nil {
+			return false // Keep the read error for an invalid capture path.
+		}
+		id := ids[addr]
+		id.device.Mgmt = addr
+		ids[addr] = id
+		id.device.Platform = cmp.Or(id.device.Platform, nxos.Platform)
+		return !opt.includesMember(id)
+	})
+}
+
+func (opt LoadOptions) includesMember(id snapshotIdentity) bool {
+	d := id.device
+	if opt.Scope != nil && !opt.Scope[d.Mgmt] || opt.Selector != nil && !opt.Selector.MayMatchKnown(d, id.aliases...) {
+		return false
+	}
+	if opt.ObservedRegion != "" && unmanagedRegion(d, opt.SubnetBits) != opt.ObservedRegion {
+		return false
+	}
+	return opt.ObservedSwitch == "" || d.Name == "" || d.Name == opt.ObservedSwitch
 }
 
 // Select using the historical inventory and the declared intent. Keep the
