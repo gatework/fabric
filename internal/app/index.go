@@ -29,7 +29,7 @@ import (
 var indexDDL string
 
 const projectionVersion = 4
-const rules = "fabric.operational.v4"
+const rules = "fabric.operational.v5"
 
 type proof struct {
 	id, quality, identity, reason string
@@ -335,7 +335,7 @@ func (w *indexWriter) record(ctx context.Context, d evidence.Dimension, id, rule
 	p := w.refs[d]
 	key := [2]string{id, rule}
 	_, dup := w.outcomes[key]
-	extra := extraEvidence(rule)
+	extra := extraEvidence(rule, w.policy)
 	if p.quality != "complete" || dup || extra != "" && w.refs[extra].quality != "complete" {
 		status = "unknown"
 	}

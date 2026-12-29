@@ -6,6 +6,7 @@ declared:
   - ./observation
   - ./review
   - ./operator
+  - ./command
   - .
   - ./device
   - ./internal/plan
@@ -159,7 +160,7 @@ rules:
 
   - name: commands only wire the cli package
     packages: [./cmd/...]
-    only_local: [./internal/cli]
+    only_local: [./command]
 
   - name: CLI delegates connections to adapters
     packages: [./internal/cli]
@@ -168,3 +169,7 @@ rules:
   - name: fixtures cannot reach live devices
     packages: [./internal/corpus, ./internal/synth]
     deny: [./cmd/..., ./operator, ./internal/cli, ./adapter/netconnector, github.com/gatework/net-connector/...]
+
+  - name: native and unified commands share one entry point
+    packages: [./command]
+    only_local: [./internal/cli]

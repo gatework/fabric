@@ -290,6 +290,8 @@ func (r *reader) coverage(ctx context.Context, db *sql.DB) error {
 	}
 	if resource != nil {
 		dimensions[r.action] = resource
+	} else if runtimeOnlyMember(r.q.Rule, r.policy) {
+		dimensions[r.action] = []string{"vpc"}
 	} else if r.q.Rule != "" {
 		dimensions[r.action] = ruleDimensions(r.q.Rule)
 	} else if r.q.Scenario != "" {
@@ -741,7 +743,11 @@ func (r *reader) requiredSupport(collection string) map[string]map[string][]*[]s
 		if r.action == "risk.compare" && !slices.ContainsFunc(f.EvidenceIDs, func(id string) bool { return primary[id] }) {
 			continue
 		}
-		if d := extraEvidence(f.Rule); d != "" {
+		policy := r.page.Policy
+		if collection != r.page.Collection {
+			policy = r.page.BeforePolicy
+		}
+		if d := extraEvidence(f.Rule, policy); d != "" {
 			need(f.Subject.Scope.Device, string(d), &f.EvidenceIDs)
 		}
 		for _, dim := range capacityDimensions(f.Subject) {

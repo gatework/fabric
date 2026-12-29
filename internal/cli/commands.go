@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gatework/net-connector/profiles"
+
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/v2/assess"
@@ -85,6 +87,75 @@ func sshFlags(c *cobra.Command, s *bootstrap.SSH) {
 	c.Flags().DurationVar(&s.CommandTimeout, "command-timeout", 120*time.Second, "单条命令超时")
 }
 
+func (e env) prepareCollection(cmd *cobra.Command, layout nboot.Env, environment string, workers int) (*nboot.Environment, *nboot.ResolvedCollection, error) {
+	if err := bootstrap.ValidateParallel(workers); err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", ncli.ErrUsage, err)
+	}
+	ctx := cmd.Context()
+	profile, _ := ctx.Value(collectionProfileKey{}).(*nboot.Environment)
+	if profile == nil {
+		var err error
+		profile, err = layout.ReadEnvironment(ctx, environment, "")
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	var concurrency *nboot.ResolvedCollection
+	if profile != nil && profile.Paths.Dir != "" {
+		explicit := 0
+		if cmd.Flags().Changed("parallel") {
+			explicit = workers
+		}
+		policy, err := profile.ResolveCollection("fabric", explicit)
+		if err != nil {
+			return nil, nil, err
+		}
+		policy.Limit(operator.LimitParallel(ctx, policy.Parallel, policy.ModuleParallel), "caller")
+		concurrency = &policy
+		workers = policy.Parallel
+	}
+	if e.foregroundCollection {
+		limited, err := bootstrap.LocalCollection(ctx, workers)
+		if err != nil {
+			return nil, nil, err
+		}
+		cmd.SetContext(limited)
+	}
+	return profile, concurrency, nil
+}
+
+func resolvePlan(cmd *cobra.Command, concurrency *nboot.ResolvedCollection, hosts []string, registered bool, intentPath string) (collectionPlan, error) {
+	maxAge, _ := cmd.Flags().GetDuration("max-age")
+	if err := ncli.ValidateCollection(true, maxAge); err != nil {
+		return collectionPlan{}, err
+	}
+	if err := validateScope(cmd, hosts, registered, intentPath); err != nil {
+		return collectionPlan{}, err
+	}
+	plan, err := planCollection(cmd)
+	if err != nil {
+		return collectionPlan{}, err
+	}
+	if concurrency != nil {
+		if !cmd.Flags().Changed("max-age") && concurrency.RefreshMode == "auto" && operator.DeviceAuthorization(cmd.Context()) == nil {
+			maxAge = max(concurrency.ConfigTTL, concurrency.RuntimeTTL)
+		}
+		maxAge = concurrency.ReuseAge(maxAge, len(plan.Dimensions) > 1, true)
+		for _, dim := range bootstrap.FastDimensions() {
+			if slices.Contains(plan.Dimensions, dim) {
+				maxAge = min(maxAge, concurrency.FastTTL)
+				break
+			}
+		}
+		plan.Concurrency = concurrency
+		plan.Parallel = concurrency.Parallel
+		plan.ParallelSource = concurrency.Source
+	}
+	plan.MaxAge = maxAge.String()
+	plan.reuseAge = maxAge
+	return plan, nil
+}
+
 func newCollect(e env) *cobra.Command {
 	var environment string
 	var intentPath, output string
@@ -92,30 +163,23 @@ func newCollect(e env) *cobra.Command {
 	var parallel int
 	var registered bool
 	var ssh bootstrap.SSH
+	env := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
+	var profile *nboot.Environment
+	var concurrency *nboot.ResolvedCollection
 	c := &cobra.Command{
 		Use:   "collect",
 		Short: "采集交换机运行配置与运行状态到快照目录",
+		PreRunE: func(cmd *cobra.Command, _ []string) error {
+			var err error
+			profile, concurrency, err = e.prepareCollection(cmd, env, environment, parallel)
+			return err
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			maxAge, _ := cmd.Flags().GetDuration("max-age")
-			if err := bootstrap.ValidateParallel(parallel); err != nil {
-				return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
-			}
-			if err := ncli.ValidateCollection(true, maxAge); err != nil {
-				return err
-			}
-			if err := validateScope(cmd, hosts, registered, intentPath); err != nil {
-				return err
-			}
-			plan, err := planCollection(cmd)
+			plan, err := resolvePlan(cmd, concurrency, hosts, registered, intentPath)
 			if err != nil {
 				return err
 			}
 			e.collectionPlan = plan
-			env := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
-			profile, err := env.ReadEnvironment(cmd.Context(), environment, "")
-			if err != nil {
-				return err
-			}
 			sel, err := ncli.DeviceSelector(cmd)
 			if err != nil {
 				return err
@@ -125,7 +189,7 @@ func newCollect(e env) *cobra.Command {
 				return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
 			}
 			if profile != nil {
-				return collectEnvironment(cmd, e, env, *profile, intentPath, sel, hostSel, output, parallel)
+				return collectEnvironment(cmd, e, env, *profile, intentPath, sel, hostSel, output)
 			}
 			explicitHosts := hosts
 			if intentPath != "" || registered {
@@ -134,7 +198,7 @@ func newCollect(e env) *cobra.Command {
 			}
 			dryRun, _ := cmd.Flags().GetBool("dry-run")
 			if dryRun && intentPath == "" && len(explicitHosts) == 0 {
-				return previewCollection(cmd, nil)
+				return previewCollection(cmd, nil, plan)
 			}
 			targets, err := collectTargets(cmd.Context(), intentPath, explicitHosts)
 			if err != nil {
@@ -142,7 +206,7 @@ func newCollect(e env) *cobra.Command {
 			}
 			targets = slices.DeleteFunc(targets, func(d nd.Device) bool { return !sel.Match(d) || !hostSel.Match(d) })
 			if dryRun {
-				return previewCollection(cmd, targets)
+				return previewCollection(cmd, targets, plan)
 			}
 			if len(targets) == 0 {
 				return fmt.Errorf("%w: 没有匹配的交换机", ncli.ErrNoData)
@@ -153,7 +217,9 @@ func newCollect(e env) *cobra.Command {
 	c.Flags().StringVar(&environment, "environment", "", "设备清单与缓存所属环境")
 	c.Flags().StringArray("select", nil, "设备选择器，可重复")
 	c.Flags().Bool("all", false, "确认采集当前清单或意图的全部设备，可配合 --exclude")
+	ncli.KindFlag(c)
 	c.Flags().StringArray("dimension", nil, "按维度采集，可重复，默认采集所有维度和可选 VRF 信息。可选 "+strings.Join(dimensionNames(), "、"))
+	ncli.SetChoices(c.Flags().Lookup("dimension"), dimensionNames()...)
 	c.Flags().BoolVar(&registered, "configured-members", false, "仅采集意图中登记的 Fabric 成员")
 	c.Flags().StringVar(&intentPath, "intent", "", "意图文件（采集其中全部交换机）")
 	c.Flags().StringSliceVar(&hosts, "host", nil, "交换机管理地址，可重复")
@@ -197,21 +263,18 @@ func authorizeCollection(ctx context.Context, targets []nd.Device) error {
 	return ctx.Err()
 }
 
-func previewCollection(cmd *cobra.Command, targets []nd.Device) error {
+func previewCollection(cmd *cobra.Command, targets []nd.Device, plan collectionPlan) error {
 	if err := authorizeCollection(cmd.Context(), targets); err != nil {
 		return err
 	}
-	plan, err := planCollection(cmd)
-	if err != nil {
-		return err
-	}
+	plan = plan.forTargets(len(targets))
 	if jsonRequested(cmd) {
 		if targets == nil {
 			targets = []nd.Device{}
 		}
-		return writeJSON(cmd, map[string]any{"targets": targets, "plan": plan})
+		return writeJSON(cmd, map[string]any{"targets": targets, "plan": plan, "concurrency": plan.Concurrency})
 	}
-	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "设备 %d 台，并发上限 %d（%s），必要维度 %v，按配置采集 %v，可选命令 %d 条\n", len(targets), plan.Parallel, plan.ParallelSource, plan.Required, plan.Conditional, len(plan.Optional)); err != nil {
+	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "设备 %d 台，并发上限 %d（%s），必要维度 %v，自动依赖 %v，按配置采集 %v，可选命令 %d 条\n", len(targets), plan.Parallel, plan.ParallelSource, plan.Required, plan.Dependencies, plan.Conditional, len(plan.Optional)); err != nil {
 		return err
 	}
 	for _, d := range targets {
@@ -247,8 +310,7 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 		return err
 	}
 	started := time.Now().UTC()
-	maxAge, _ := cmd.Flags().GetDuration("max-age")
-	reuse, err := collectionReuse(cmd.Context(), e, targets, started, maxAge)
+	reuse, err := collectionReuse(cmd.Context(), e, targets, started, e.collectionPlan.reuseAge)
 	if err != nil {
 		return err
 	}
@@ -268,6 +330,7 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 	var active activeReads
 	results, err := inventory.Collect(cmd.Context(), targets, st.Root(), name, workers, events, reuse, active.measure(fetch))
 	e.execution = sampleExecution(results, active.peak)
+	e.collectionPlan.Concurrency.Observe(cmd.Context())
 	// Diagnostic delivery is independent of device receipts. A broken
 	// progress stream must not orphan the captures that just completed.
 	var progressErr error
@@ -290,7 +353,7 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 		ctx, finish := app.TraceIndex(app.WithRiskLogger(cmd.Context(), ncli.OperationLogger(cmd.Context())))
 		defer finish()
 		ctx = app.WithCollectionPlan(ctx, e.collectionPlan.Dimensions, len(e.collectionPlan.Optional) != 0, workers)
-		if saveErr := environment.PublishStream(ctx, root, name, collection, fabricMembers(ctx, collection.ID, st.Root(), results, workers, refs)); saveErr != nil {
+		if saveErr := environment.PublishStream(profiles.WithVersionDialects(ctx), root, name, collection, fabricMembers(ctx, collection.ID, st.Root(), results, workers, refs)); saveErr != nil {
 			return errors.Join(err, saveErr, progressErr, reportCollection(cmd, e, st.Root(), results))
 		}
 		e.collectionID = collection.ID
@@ -427,7 +490,7 @@ func reportCollection(cmd *cobra.Command, e env, path string, results []inventor
 		}
 	}
 	if machine {
-		if err := writeJSON(cmd, map[string]any{"collection_id": e.collectionID, "committed": e.collectionID != "", "latest": e.latest, "delivery_failures": append([]string{}, e.deliveryFailures...), "plan": e.collectionPlan, "execution": e.execution, "path": path, "devices": results, "failed": failed, "receipts": collectionReceipts(results)}); err != nil {
+		if err := writeJSON(cmd, map[string]any{"concurrency": e.collectionPlan.Concurrency, "collection_id": e.collectionID, "committed": e.collectionID != "", "latest": e.latest, "delivery_failures": append([]string{}, e.deliveryFailures...), "plan": e.collectionPlan, "execution": e.execution, "path": path, "devices": results, "failed": failed, "receipts": collectionReceipts(results)}); err != nil {
 			return err
 		}
 	} else {

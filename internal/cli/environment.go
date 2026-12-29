@@ -124,7 +124,7 @@ func reportFreshness(w io.Writer, rows []cache.Freshness) {
 	}
 }
 
-func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Environment, intent string, sel, hosts device.Selector, output string, workers int) error {
+func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Environment, intent string, sel, hosts device.Selector, output string) error {
 	for _, flag := range []string{"port", "known-hosts", "host-key-policy", "login-timeout", "command-timeout", "env-file"} {
 		if cmd.Flags().Changed(flag) {
 			return fmt.Errorf("%w: --%s 与环境清单冲突", ncli.ErrUsage, flag)
@@ -150,11 +150,22 @@ func collectEnvironment(cmd *cobra.Command, e env, env nboot.Env, p nboot.Enviro
 		targets = nil
 	}
 	if dryRun, _ := cmd.Flags().GetBool("dry-run"); dryRun {
-		return previewCollection(cmd, targets)
+		return previewCollection(cmd, targets, e.collectionPlan)
 	}
 	if len(targets) == 0 {
 		return fmt.Errorf("所选环境没有匹配的 NX-OS 设备")
 	}
+	if err := authorizeCollection(cmd.Context(), targets); err != nil {
+		return err
+	}
+	e.collectionPlan = e.collectionPlan.forTargets(len(targets))
+	workers := e.collectionPlan.Parallel
+	ctx, finish, err := nboot.BeginRefresh(cmd.Context(), &p, "fabric", min(workers, len(targets)), e.collectionPlan.reuseAge > 0)
+	if err != nil {
+		return err
+	}
+	defer finish()
+	cmd.SetContext(ctx)
 	// Strict live returns this attempt's original receipts, including failed commands.
 	read := bootstrap.EnvironmentReader(cmd.Context(), env, p, inv, cache.ModeLive, e.collectionPlan.Dimensions, e.collectionPlan.Optional...)
 	e.environmentName = p.Name

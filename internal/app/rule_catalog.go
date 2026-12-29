@@ -64,8 +64,18 @@ func ruleDimensions(rule string) []string {
 	return dims
 }
 
+// Member rules prior to v5 recorded only the runtime table. Retain their
+// source references when reading a frozen evaluation after a policy upgrade.
+func runtimeOnlyMember(rule, policy string) bool {
+	return policy != "" && policy != operationalDigest &&
+		(rule == string(check.RuleVPCMemberUnhealthy) || rule == string(check.RuleVPCMemberDegraded))
+}
+
 // extraEvidence adds the configuration supporting a runtime observation.
-func extraEvidence(rule string) evidence.Dimension {
+func extraEvidence(rule, policy string) evidence.Dimension {
+	if runtimeOnlyMember(rule, policy) {
+		return ""
+	}
 	dims := ruleCatalog[rule].meta.Requires
 	if len(dims) == 2 && slices.Contains(dims, device.DimConfig) {
 		return device.DimConfig

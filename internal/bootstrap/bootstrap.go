@@ -42,6 +42,14 @@ import (
 	"github.com/gatework/fabric/vendors/nxos"
 )
 
+// ServiceLimits bounds connections and output at the process boundary.
+type ServiceLimits = ncboot.ServiceLimits
+
+// LocalCollection binds limits after resolving the foreground collection width.
+func LocalCollection(ctx context.Context, workers int) (context.Context, error) {
+	return ncboot.LocalCollection(ctx, workers)
+}
+
 // ErrCredentials reports missing device credentials.
 var ErrCredentials = errors.New("bootstrap: device credentials missing; set NC_DEVICE_USERNAME and NC_DEVICE_PASSWORD")
 
@@ -179,6 +187,23 @@ func credentialSettings(ctx context.Context) ncboot.EnvironmentOption {
 	return opt
 }
 
+// FastDimensions lists endpoint evidence with a shorter lifetime in both
+// collection plans and queries.
+func FastDimensions() []evidence.Dimension {
+	return []evidence.Dimension{device.DimMACs, device.DimMACIPs}
+}
+
+// ObservationPolicy gives snapshots and stored observations the same windows.
+// The caller retains control over whether a read is allowed to refresh.
+func ObservationPolicy(profile *nbootstrap.Environment, mode cache.Mode) cache.Policy {
+	ttl := map[evidence.Dimension]time.Duration{device.DimConfig: profile.ConfigTTL}
+	fast := profile.FastAge()
+	for _, dim := range FastDimensions() {
+		ttl[dim] = fast
+	}
+	return cache.Policy{Mode: mode, DefaultTTL: profile.RuntimeTTL, TTL: ttl, Backoff: profile.RetryWindow()}
+}
+
 // EnvironmentReader binds a query's scoped snapshot store and TTLs. Each
 // device opens at most one session, only if NetOps schedules an online read.
 func EnvironmentReader(ctx context.Context, layout nbootstrap.Env, profile nbootstrap.Environment, inv *ndevice.Inventory, mode cache.Mode, dims []evidence.Dimension, extra ...string) func(context.Context, ndevice.Device) (inventory.Observation, error) {
@@ -186,8 +211,7 @@ func EnvironmentReader(ctx context.Context, layout nbootstrap.Env, profile nboot
 	open := sync.OnceValues(func() (*connector.Dialer, error) {
 		return ncboot.FromEnvironment(ctx, layout, profile, credentialSettings(ctx), recordingOption(layout, profile))
 	})
-	policy := cache.Policy{Mode: mode, DefaultTTL: profile.RuntimeTTL,
-		TTL: map[evidence.Dimension]time.Duration{device.DimConfig: profile.ConfigTTL}}
+	policy := ObservationPolicy(&profile, mode)
 	return func(ctx context.Context, d ndevice.Device) (obs inventory.Observation, err error) {
 		q := &netconnector.Query{Dialer: open, ConfigurationsDir: profile.Storage().Configurations, ConfigTTL: profile.ConfigTTL}
 		defer closeQuery(ctx, q.Close, &obs, &err)

@@ -334,7 +334,7 @@ func verifySwitch(ctx context.Context, root string, b *review.Bundle, it *review
 	if err != nil {
 		return err
 	}
-	if err := verifyHealth(b, it, *before, after); err != nil {
+	if err := verifyHealth(b, it, *before, after, cfg); err != nil {
 		return err
 	}
 	// A missing save ACK can only be resolved by fresh independent evidence.
@@ -345,17 +345,14 @@ func verifySwitch(ctx context.Context, root string, b *review.Bundle, it *review
 	return nil
 }
 
-func verifyHealth(b *review.Bundle, it *review.Item, before, after rollout.Health) error {
-	if lost := it.Services.Check(before, after); len(lost) > 0 {
+func verifyHealth(b *review.Bundle, it *review.Item, before, after rollout.Health, cfg *device.Config) error {
+	if lost := healthLosses(b, it, before, after, cfg); len(lost) > 0 {
 		return fmt.Errorf("health loss: %v", lost)
 	}
 	if !after.VPCPeerOK && createsPeerLink(it) {
 		if peer, ok := b.Item(it.Member.VPCPeer); ok && createsPeerLink(peer) {
 			return fmt.Errorf("vpc peer not established")
 		}
-	}
-	if b.RestoreHealth != nil && len(rollout.Gate(*b.RestoreHealth, after)) > 0 {
-		return fmt.Errorf("original checkpoint adjacencies have not recovered")
 	}
 	return nil
 }

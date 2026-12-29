@@ -475,7 +475,7 @@ func (m *memberAttempt) deploy(ctx context.Context, req Request, it *review.Item
 			return apply.ErrProtocol
 		}
 		res.observed = evidence.Digest(cfg.Fingerprint)
-		if err := m.checkHealth(ctx, req, it, res, before); err != nil || !req.Bundle.Save {
+		if err := m.checkHealth(ctx, req, it, res, before, cfg); err != nil || !req.Bundle.Save {
 			return err
 		}
 		m.stage = apply.StageSave
@@ -540,7 +540,7 @@ func (m *memberAttempt) execute(ctx context.Context, req Request, it *review.Ite
 		res.Outcome = OutcomeDegraded
 		return err
 	}
-	if err := m.checkHealth(ctx, req, it, res, after); err != nil {
+	if err := m.checkHealth(ctx, req, it, res, after, cfg); err != nil {
 		return err
 	}
 	if req.Bundle.Save {
@@ -556,12 +556,9 @@ func (m *memberAttempt) execute(ctx context.Context, req Request, it *review.Ite
 	return nil
 }
 
-func (m *memberAttempt) checkHealth(ctx context.Context, req Request, it *review.Item, res *SwitchResult, after rollout.Health) error {
+func (m *memberAttempt) checkHealth(ctx context.Context, req Request, it *review.Item, res *SwitchResult, after rollout.Health, cfg *device.Config) error {
 	m.stage = apply.StageHealth
-	res.After, res.Lost = &after, it.Services.Check(*res.Before, after)
-	if req.Bundle.RestoreHealth != nil {
-		res.Lost = append(res.Lost, rollout.Gate(*req.Bundle.RestoreHealth, after)...)
-	}
+	res.After, res.Lost = &after, healthLosses(req.Bundle, it, *res.Before, after, cfg)
 	peer := req.itemsByName[it.Member.VPCPeer]
 	if _, done := req.verified[it.Member.VPCPeer]; done && createsPeerLink(it) && createsPeerLink(peer) {
 		if !after.VPCPeerOK {

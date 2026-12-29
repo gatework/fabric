@@ -202,12 +202,15 @@ func (a *Assessor) Fabric(ctx context.Context, f *Fabric) (assess.Assessment, er
 // concurrently.
 func (a *Assessor) Switch(ctx context.Context, sw *device.Switch) (assess.Assessment, error) {
 	result, err := a.switches.Run(ctx, sw, sw.Coverage)
-	if err == nil && vpcEvidenceMissing(sw) {
-		// A missing synchronization path leaves the domain unresolved even
-		// when all member rows were decoded and remain individually usable.
+	if err == nil && sw.Configured() && sw.Has(device.DimVPC) && (sw.State.VPC != nil || sw.Config.VPC != nil) {
+		// Retain observed faults. An unproven binding cannot support a
+		// positive member verdict, even if every decoded row is up.
+		unbound := sw.State.VPC.MemberBindingHealth(sw.Config) != device.VPCReady
+		unverified := unbound || vpcEvidenceMissing(sw)
 		for i := range result.Rules {
 			run := &result.Rules[i]
-			if run.Rule == RuleVPCUnhealthy && run.State == assess.RuleRan {
+			memberRule := run.Rule == RuleVPCMemberUnhealthy || run.Rule == RuleVPCMemberDegraded
+			if (unverified && run.Rule == RuleVPCUnhealthy || unbound && memberRule) && run.State == assess.RuleRan && run.Findings == 0 {
 				run.State = assess.RuleSkipped
 				run.Reason = assess.ReasonInsufficientEvidence
 				run.Missing = []evidence.Dimension{device.DimVPC}

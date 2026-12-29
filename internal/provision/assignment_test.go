@@ -50,6 +50,7 @@ func TestSheetReservesCablesAndBundleNumbers(t *testing.T) {
 	// A dangling member and a different Po using vPC 2 both claim numbers.
 	a.Config.Interfaces["Ethernet1/45"] = device.Interface{Kind: device.KindEthernet, ChannelGroup: 1}
 	b.Config.Interfaces["port-channel55"] = device.Interface{Kind: device.KindPortChannel, VPC: 2}
+	b.State.VPC.Members = []device.VPCMember{{ID: 2, Port: "Po55", Up: true, Consistent: true, VLANs: "100"}}
 	obs := provision.NewObservation([]*device.Switch{a, b})
 	sheet := provision.AssignmentSheet{Links: []provision.AccessLink{
 		{ID: "uplinks", Server: "server-12", Plane: "业务=100;管理=200", VLANs: "100,200", Mode: "trunk",

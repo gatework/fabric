@@ -111,6 +111,12 @@ func TestEnvironmentCannotInheritForeignFiles(t *testing.T) {
 func TestManagedConfig(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "gatework.yml"), []byte("layout_version: 4\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	env := map[string]string{"GATEWORK_HOME": root, "GATEWORK_ENVIRONMENT": "lab"}
 	dir := filepath.Join(root, "environments", "lab")
 	conf := filepath.Join(dir, "config")

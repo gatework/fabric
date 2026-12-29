@@ -27,7 +27,7 @@ func fixture(tb testing.TB, name string) string {
 func leaf(tb testing.TB, name, mgmt string, mutate func(string) string) *device.Switch {
 	tb.Helper()
 	outs := map[string]string{
-		"show running-config":          mutate(fixture(tb, "leaf.cfg")),
+		"show running-config":          mutate(fixture(tb, "leaf.cfg") + "\ninterface port-channel40\n  vpc 40\n"),
 		"show nve peers":               fixture(tb, "nve_peers.txt"),
 		"show nve vni":                 fixture(tb, "nve_vni.txt"),
 		"show bgp l2vpn evpn summary":  fixture(tb, "bgp.txt"),
@@ -223,5 +223,27 @@ func TestPhysicalPeerLinkRequiresMatchingLivePort(t *testing.T) {
 	got = run(t, &check.Fabric{Name: "dc1", Switches: []*device.Switch{sw}})
 	if len(got[check.RuleVPCUnhealthy]) != 0 {
 		t.Fatal(got[check.RuleVPCUnhealthy])
+	}
+}
+
+func TestSwitchDoesNotPassUnboundVPC(t *testing.T) {
+	t.Parallel()
+	sw := leaf(t, "DC1-LEF01", "198.51.100.11", func(s string) string { return s })
+	sw.State.VPC.PerVLANConsistent = true
+	sw.State.VPC.Members = sw.State.VPC.Members[:1]
+	a, err := check.NewAssessor(assess.Policy{}, nxos.Profile{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := a.Switch(t.Context(), sw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rule := range []assess.RuleID{check.RuleVPCUnhealthy, check.RuleVPCMemberUnhealthy, check.RuleVPCMemberDegraded} {
+		if !slices.ContainsFunc(got.Rules, func(r assess.RuleOutcome) bool {
+			return r.Rule == rule && r.State == assess.RuleSkipped && r.Reason == assess.ReasonInsufficientEvidence
+		}) {
+			t.Errorf("unverified binding passed %s", rule)
+		}
 	}
 }

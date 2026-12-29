@@ -69,17 +69,36 @@ type env struct {
 	stderr           io.Writer
 	lookup           func(string) (string, bool)
 	credentials      func(context.Context) (bootstrap.Credentials, error)
+
+	foregroundCollection bool
 	// environ and home locate fabric.yml and the data directory; empty in
 	// tests, where flags carry everything.
 	environ map[string]string
 	home    string
 }
 
+// processLimits defers admission only for a standalone, read-only collect.
+// Linked calls keep their caller's limits, including when run without a profile.
+func processLimits(ctx context.Context, args []string, e *env) (context.Context, error) {
+	e.foregroundCollection = !e.linked && e.operatorNetwork == "" && e.environ["GATEWORK_SERVICE_LIMITS"] != "1" &&
+		ncli.ProcessOptions(OperatorCommands, args).Command == "collect"
+	if e.linked || e.foregroundCollection {
+		return ctx, nil
+	}
+	var limits bootstrap.ServiceLimits
+	return limits.Local(ctx)
+}
+
 // Run executes the command line and returns the process exit code.
 func Run(ctx context.Context, args []string) int {
 	home, _ := os.UserHomeDir()
-	return run(ctx, args, env{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr, lookup: os.LookupEnv,
-		environ: nbootstrap.Environ(os.Environ()), home: home})
+	e := env{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr, lookup: os.LookupEnv,
+		environ: nbootstrap.Environ(os.Environ()), home: home}
+	ctx, err := processLimits(ctx, args, &e)
+	if err != nil {
+		return ncli.ExitCode(err)
+	}
+	return run(ctx, args, e)
 }
 
 func run(ctx context.Context, args []string, e env) (exitCode int) {
@@ -124,7 +143,7 @@ func run(ctx context.Context, args []string, e env) (exitCode int) {
 		}
 		layout := nbootstrap.Env{App: bootstrap.App, Home: e.home, Environ: e.environ}
 		path = cfg.Path
-		cmd.SetContext(bootstrap.WithCredentialSettings(ctx, cfg.Path, layout.SkipCredentialDiscovery(disabled)))
+		cmd.SetContext(commandContext(ctx, cfg, layout.SkipCredentialDiscovery(disabled)))
 		if err := applyDefaults(ctx, cmd, cfg); err != nil {
 			return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
 		}
@@ -223,14 +242,15 @@ func newRoot(e env) *cobra.Command {
 		newNetwork(e), newTenant(e), newSwitch(e), newPort(e), newAssign(e), newTemplate(e),
 		newReference(e), newRisk(e), newEvidence(e), newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e),
 	)
-	ncli.ApplySections(root,
-		ncli.Section{ID: "topology", Title: "拓扑与终端定位：", Commands: []string{"topology", "locate", "path"}},
-		ncli.Section{ID: "assurance", Title: "健康与变更影响：", Commands: []string{"status", "check", "diff", "impact", "capacity", "backup", "risk"}},
-		ncli.Section{ID: "intent", Title: "意图与资源管理：", Commands: []string{"reference", "adopt", "intent", "baseline", "network", "tenant", "switch", "port", "assign", "template"}},
-		ncli.Section{ID: "changes", Title: "变更与执行复盘：", Commands: []string{"change"}},
-		ncli.Section{ID: "evidence", Title: "采集与快照：", Commands: []string{"collect", "cache", "snapshot", "parse", "evidence"}},
-		ncli.Section{ID: "settings", Title: "工具设置：", Commands: []string{"settings"}},
-	)
+	(ncli.Workflows{
+		Query:    []string{"topology", "locate", "path"},
+		Inspect:  []string{"status", "check", "diff", "impact", "capacity", "backup", "risk"},
+		Collect:  []string{"collect"},
+		Evidence: []string{"cache", "snapshot", "parse", "evidence"},
+		Intent:   []string{"reference", "adopt", "intent", "baseline", "network", "tenant", "switch", "port", "assign", "template"},
+		Change:   []string{"change"},
+		Settings: []string{"settings"},
+	}).Apply(root)
 	if e.operatorNetwork != "" {
 		show, _, _ := root.Find([]string{"settings", "show"})
 		show.RunE = e.showOperatorSettings

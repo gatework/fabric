@@ -32,6 +32,12 @@ import (
 func retryFixture(t *testing.T) (env, localRetry, string, []device.Device) {
 	t.Helper()
 	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "gatework.yml"), []byte("layout_version: 4\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	dir := filepath.Join(root, "environments", "default", "config")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)

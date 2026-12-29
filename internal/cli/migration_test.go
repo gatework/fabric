@@ -177,6 +177,12 @@ func TestManagedCollectExplicitExportKeepsPrivateBatch(t *testing.T) {
 
 func TestManagedLinkedSettingsUseRequestEnvironment(t *testing.T) {
 	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "gatework.yml"), []byte("layout_version: 4\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("GATEWORK_HOME", root)
 	t.Setenv("GATEWORK_ENVIRONMENT", "")
 	dir := filepath.Join(root, "environments", "lab", "config")
@@ -184,9 +190,9 @@ func TestManagedLinkedSettingsUseRequestEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	for file, body := range map[string]string{
-		"environment.yml": "inventory: inventory.yml\n",
+		"environment.yml": "inventory: inventory.yml\ncollect: {parallel: 2}\n",
 		"inventory.yml":   "devices: [{id: ac, mgmt: 192.0.2.1, platform: h3c_wireless}]\n",
-		"fabric.yml":      "parallel: 2\n",
+		"fabric.yml":      "{}\n",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, file), []byte(body), 0600); err != nil {
 			t.Fatal(err)

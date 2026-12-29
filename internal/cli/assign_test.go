@@ -214,6 +214,10 @@ func TestAssignmentReplanChecksBothPeers(t *testing.T) {
 		}
 	}
 	req.Switches = []string{first, second}
+	if b, err := review.PlanContext(t.Context(), req); err == nil || b != nil {
+		t.Fatalf("accepted a converged configuration without its new vPC member: %v", err)
+	}
+	peer.State.VPC.Members = append(peer.State.VPC.Members, device.VPCMember{ID: 20, Port: "Po20", Up: true, Consistent: true, VLANs: "100-101,300"}, device.VPCMember{ID: 78, Port: "Po78", Up: true, Consistent: true, VLANs: "100"})
 	b, err := review.PlanContext(t.Context(), req)
 	if err != nil || len(b.Items) != 1 || b.Unchanged != 1 || len(b.Refused) != 0 {
 		t.Fatalf("one-sided repair with converged peer: %+v, %v", b, err)

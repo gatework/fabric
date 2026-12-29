@@ -46,7 +46,7 @@ func insightRoutes() []atomicRoute {
 		{"path.trace", "用同一批次两个已消歧的 endpoint 或 ip_binding 对象核查路径。"},
 		{"maintenance.assess", "核查一个授权设备的维护影响、双归属及备侧接管。"},
 		{"risk.explain", "按规则及对象解释固定评估和证明引用。"},
-		{"risk.recheck", "按规则、对象和两个评估 ID 复核风险，禁止以缺证销项。"},
+		{"risk.recheck", "按规则、对象和两个评估 ID 复核风险。vPC 成员恢复须配置和运行证据均推进且在过去 15 分钟内，缺证不能销项。"},
 		{"collection.quality", "按授权设备查看固定批次的命令完成度、采样跨度与中断。"},
 		{"retry.review", "复核补采批次与原批次的关系及命令恢复情况，保留历史风险。"},
 		{"evidence.gaps", "按授权设备分页读取缺证明细，补采前先预览。"},

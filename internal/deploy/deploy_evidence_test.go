@@ -212,6 +212,9 @@ func TestNewPeerLinkRequiresBothSidesAfterSecondWave(t *testing.T) {
 				it, _ := b.Item(sw.Name)
 				other, _ := b.Item(it.Member.VPCPeer)
 				fakes[sw.Mgmt].cfg = sw.Config.Clone()
+				// This test creates a domain without any server members.
+				raw, _, _ := strings.Cut(fakes[sw.Mgmt].health["show vpc brief"], "10    Po10")
+				fakes[sw.Mgmt].health["show vpc brief"] = strings.Replace(raw, "configured         : 1", "configured         : 0", 1)
 				peers[sw.Mgmt] = &formingPeer{fakes[sw.Mgmt], fakes[other.Plan.Target().Mgmt], stuck == sw.Name}
 			}
 			rep := deploy.Deploy(t.Context(), deploy.Request{

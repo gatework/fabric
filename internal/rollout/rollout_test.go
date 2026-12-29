@@ -1,6 +1,7 @@
 package rollout_test
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 
@@ -179,5 +180,41 @@ func TestActiveVLANLossStopsRollout(t *testing.T) {
 	d := rollout.Transition{Removed: rollout.Services{VNIs: []rollout.Service{{VNI: 10101, Layer: "L2", Domain: "101"}}}}
 	if got := d.Check(before, health("100,102,200")); len(got) != 0 {
 		t.Fatal(got)
+	}
+}
+
+func TestRestoreOnlyRetiresProvenNewAttachment(t *testing.T) {
+	t.Parallel()
+	health := func(ids ...int) rollout.Health {
+		v := &device.VPCStatus{DomainID: 10, PeerOK: true, KeepaliveOK: true, ConsistencyOK: true, PerVLANConsistent: true, Type2Consistent: true}
+		for _, id := range ids {
+			v.Members = append(v.Members, device.VPCMember{ID: id, Port: fmt.Sprintf("port-channel%d", id), Up: true, Consistent: true, VLANs: "100"})
+		}
+		return rollout.HealthOf(device.State{VPC: v})
+	}
+	cfg := &device.Config{VPC: &device.VPCDomain{ID: 10}, Interfaces: map[string]device.Interface{"port-channel10": {VPC: 10}}}
+	before, after, checkpoint := health(10, 20), health(10), health(10)
+	d := rollout.Transition{}
+	if lost := d.CheckRestore(before, after, checkpoint, cfg); len(lost) > 0 {
+		t.Fatalf("legitimate retirement rejected: %v", lost)
+	}
+	if len(d.Check(before, after)) == 0 {
+		t.Fatal("restore allowance escaped to ordinary deployment or mutated before")
+	}
+	for _, tc := range []struct {
+		name              string
+		after, checkpoint rollout.Health
+		cfg               *device.Config
+	}{
+		{"no checkpoint proof", after, rollout.Health{}, cfg},
+		{"missing original leg", after, health(), cfg},
+		{"missing restored leg", health(), checkpoint, cfg},
+		{"wrong restored leg", health(11), checkpoint, cfg},
+		{"no configuration", after, checkpoint, nil},
+		{"incomplete configuration", after, checkpoint, &device.Config{VPC: cfg.VPC}},
+	} {
+		if lost := d.CheckRestore(before, tc.after, tc.checkpoint, tc.cfg); len(lost) == 0 {
+			t.Errorf("%s authorized the retirement", tc.name)
+		}
 	}
 }

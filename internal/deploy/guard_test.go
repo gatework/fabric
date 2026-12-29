@@ -332,3 +332,20 @@ func TestUnprovenLivePeerLinkPreventsFirstCheckpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestWrongVPCBindingStopsBeforeCheckpoint(t *testing.T) {
+	t.Parallel()
+	b := bundle(t)
+	fakes := switches(t, b)
+	peer := fakes[b.Items[1].Plan.Target().Mgmt]
+	peer.health["show vpc brief"] = strings.Replace(peer.health["show vpc brief"], "10    Po10", "10    Po11", 1)
+	report := executeBundle(t, b, fakes)
+	if report.OK() || report.StoppedAt != 1 {
+		t.Fatalf("accepted swapped binding: %+v", report)
+	}
+	for _, sw := range fakes {
+		if len(sw.checkpts)+len(sw.written) != 0 {
+			t.Fatal("an unbound vPC reached the first checkpoint")
+		}
+	}
+}
