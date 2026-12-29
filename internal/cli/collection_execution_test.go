@@ -17,6 +17,8 @@ import (
 	"github.com/gatework/fabric/internal/bootstrap"
 	"github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/vendors/nxos"
+	"github.com/gatework/netops/v2/admission"
+	nboot "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/device"
@@ -71,6 +73,19 @@ func TestCollectionExecutionAndRetryProof(t *testing.T) {
 	root := t.TempDir()
 	e.environ = map[string]string{"GATEWORK_HOME": root}
 	e.collectionPlan = collectionPlan{Dimensions: fd.Dimensions(), Optional: nxos.RawCaptures()}
+	profile := &nboot.Environment{Name: "default"}
+	profile.Paths.Dir = filepath.Join(root, "environments", "default")
+	policy, err := profile.ResolveCollection("fabric", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.collectionPlan.Concurrency = &policy
+	e.collectionPlan = e.collectionPlan.forTargets(2)
+	ctx, finish, err := nboot.BeginCollection(ctx, profile, "fabric", "fabric", e.collectionPlan.Parallel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finish()
 	cmd := &cobra.Command{Use: "collect"}
 	cmd.SetContext(ctx)
 	cmd.SetOut(&out)
@@ -83,7 +98,15 @@ func TestCollectionExecutionAndRetryProof(t *testing.T) {
 	start := time.Now().UTC().Add(-time.Hour)
 	var count atomic.Int32
 	ready := make(chan struct{})
-	err := collectBatch(cmd, e, devices, "", 2, func(ctx context.Context, d device.Device) (fleet.Observation, error) {
+	err = collectBatch(cmd, e, devices, "", e.collectionPlan.Parallel, func(ctx context.Context, d device.Device) (fleet.Observation, error) {
+		p, err := admission.Acquire(ctx)
+		if err != nil {
+			return fleet.Observation{}, err
+		}
+		defer p.Release()
+		p.Ready()
+		done := p.CommandSent()
+		defer done()
 		if count.Add(1) == 2 {
 			close(ready)
 		}
@@ -111,15 +134,25 @@ func TestCollectionExecutionAndRetryProof(t *testing.T) {
 	})
 	var doc struct {
 		Result struct {
-			ID        string `json:"collection_id"`
-			Committed bool
-			Failed    int
-			Devices   []fleet.CollectResult
-			Execution collectionExecution
+			ID          string `json:"collection_id"`
+			Committed   bool
+			Failed      int
+			Devices     []fleet.CollectResult
+			Execution   collectionExecution
+			Concurrency struct {
+				Effective    int
+				Commands     int
+				PeakSessions int    `json:"peak_sessions"`
+				PeakCommands int    `json:"peak_commands"`
+				JobID        string `json:"job_id"`
+			}
 		}
 	}
 	if err == nil || json.Unmarshal(out.Bytes(), &doc) != nil || !doc.Result.Committed || doc.Result.Failed != 2 || len(doc.Result.Devices) != 2 {
 		t.Fatalf("collection exit=%v, published=%t, failed=%d", err, doc.Result.Committed, doc.Result.Failed)
+	}
+	if p := doc.Result.Concurrency; p.JobID == "" || p.Commands != 2 || p.PeakSessions != 2 || p.PeakCommands != 2 || p.Effective != 2 {
+		t.Fatalf("collection concurrency=%+v", p)
 	}
 	v := doc.Result.Execution
 	if v.PeakParallel != 2 || !v.RuntimeSkewed || v.RuntimeSpanMS != 300001 || v.SampleSpanMS != 360001 || !v.First.Equal(start) {

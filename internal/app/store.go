@@ -6,9 +6,9 @@ import (
 	"io/fs"
 	"net/netip"
 	"slices"
-	"time"
 
 	"github.com/gatework/fabric/device"
+	"github.com/gatework/fabric/internal/bootstrap"
 	inventory "github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/vendors/nxos"
 	nboot "github.com/gatework/netops/v2/bootstrap"
@@ -51,6 +51,7 @@ func StoredFleetReader(ctx context.Context, layout nboot.Env, profile nboot.Envi
 	if err != nil {
 		return nil, err
 	}
+	policy := bootstrap.ObservationPolicy(&profile, cache.ModeOffline)
 	byKey := make(map[string]environment.MemberRead, len(members))
 	for _, m := range members {
 		byKey[m.DeviceKey] = m
@@ -67,7 +68,7 @@ func StoredFleetReader(ctx context.Context, layout nboot.Env, profile nboot.Envi
 			return inventory.Observation{}, invalid
 		}
 		m := StoredMember{row.Member}
-		ob, err := inventory.ReadObservation(ctx, d, dims, m, nil, cache.Policy{Mode: cache.ModeOffline, DefaultTTL: profile.RuntimeTTL, TTL: map[evidence.Dimension]time.Duration{device.DimConfig: profile.ConfigTTL}})
+		ob, err := inventory.ReadObservation(ctx, d, dims, m, nil, policy)
 		ob.BatchID = row.CollectionID
 		ob.ObservationIDs = make(map[string]string, len(row.ObservationIDs))
 		for i, output := range row.Capture.Outputs {

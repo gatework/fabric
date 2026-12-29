@@ -142,9 +142,6 @@ func configure(item *op.Operation, s scope, t task) {
 	if len(t.fixed) > 0 && t.action == "" {
 		item.Route = append(item.Route, t.fixed...)
 	}
-	if len(t.fixed) > 0 {
-		item.Usage = strings.Join(item.Route, " ")
-	}
 
 	if s.bound {
 		delete(fields, "environment")
@@ -173,6 +170,9 @@ func configure(item *op.Operation, s scope, t task) {
 		fields["rollback-from"] = map[string]any{"type": "string", "pattern": "^[a-f0-9]{32}$"}
 		fields["switch"] = map[string]any{"type": "array", "minItems": 1, "maxItems": 1, "items": map[string]any{"type": "string"}}
 		item.Route = []string{"fabric", "change", "--plan", "--rollback-from", "EXECUTION_ID", "--switch", "IP"}
+	}
+	if len(t.fixed) > 0 {
+		item.Usage = strings.Join(item.Route, " ")
 	}
 	for _, name := range []string{"previous", "revision"} {
 		if field, ok := fields[name].(map[string]any); ok {

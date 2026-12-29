@@ -348,3 +348,41 @@ func TestScanDuringStreamPreparation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMemberPolicyRescanPreservesFrozenEvidence(t *testing.T) {
+	t.Parallel()
+	ctx := testCaller(t, "owner", false)
+	root := t.TempDir()
+	path := filepath.Join(root, "lab.sqlite")
+	at := time.Now().UTC().Add(-time.Minute)
+	m := serviceCapture(t, at, "  vn-segment 10100\n", "10100", "Po100")
+	const previousRules = "fabric.operational.v4"
+	m.Index = func(ctx context.Context, tx *sql.Tx, id string) error {
+		return indexSwitch(ctx, tx, id, &m.Member, rebuildSwitch(ctx, m), m.Proofs, previousRules, false)
+	}
+	c := environment.Collection{ID: "old", Module: "fabric", Started: at, Finished: at, Devices: []environment.Member{m.Member}}
+	if err := environment.Publish(ctx, root, "lab", c); err != nil {
+		t.Fatal(err)
+	}
+	previous := evaluationID(c.ID, previousRules)
+	verify := func(evaluation string, n int) {
+		t.Helper()
+		page, err := ReadInsight(ctx, path, "risk.evaluate", InsightRequest{Environment: "lab", Collection: c.ID, Rule: "fabric.vpc_member_degraded", Evaluation: evaluation})
+		if err != nil || len(page.Findings) != 1 || page.Findings[0].Verdict != "pass" || len(page.Findings[0].EvidenceIDs) != n {
+			t.Fatalf("evaluation %s expected %d proofs, got %+v, %v", evaluation, n, page.Findings, err)
+		}
+	}
+	verify(previous, 1)
+	scan, err := ScanRisk(ctx, path, "lab", c.ID, true)
+	if err != nil || scan.Evaluation == previous || scan.Reused || scan.Previous != "" {
+		t.Fatalf("expected independent evaluation: %+v, %v", scan, err)
+	}
+	verify(previous, 1)
+	verify(scan.Evaluation, 2)
+	if replay, err := ScanRisk(ctx, path, "lab", c.ID, true); err != nil || !replay.Reused || replay.Evaluation != scan.Evaluation {
+		t.Fatalf("duplicate scan: %+v, %v", replay, err)
+	}
+	if err := environment.VerifyHistory(ctx, path, "lab"); err != nil {
+		t.Fatal(err)
+	}
+}

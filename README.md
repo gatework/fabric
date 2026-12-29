@@ -2,7 +2,7 @@
 
 固定批次的 AI 运维入口见[原子操作目录](docs/atomic-operations.md)与[审核登记、版本迁移及回退](docs/atomic-v3.md)。
 
-## Gatework 目录布局 v3
+## Gatework 目录布局 v4
 
 默认根目录为 `~/.gatework`，主配置为 `gatework.yml`，可用绝对路径 `GATEWORK_HOME` 更换整个根目录。首次安装可执行 `netops settings init --environment lab`。已有旧版配置时，先停写并核对未决执行，运行 `netops settings migrate --from-config ~/.gatework --dry-run --json` 预览，单独归档旧目录后再全新初始化。历史只用原工具只读查阅，凭据单独交付，缓存重新采集。
 
@@ -133,7 +133,9 @@ fabric collect --environment lab --select 192.0.2.11 --dimension configuration -
 
 自动化脚本应同时检查 `committed`、`collection_id`、`failed` 和 `delivery_failures`。详见[采集与复验迁移说明](docs/observation-migration.md)和 [MCP 操作说明](docs/mcp-readiness.md)。
 
-`check`、`backup` 和 `status` 可用 `--fail-on high` 在高危及以上发现时返回 3，证据不完整时优先返回 1。`--severity` 控制检查报告显示的级别。采集并发可在设置中填写 `parallel`，命令行 `--parallel` 优先。`fabric collect --all --max-age 5m` 可复用同一环境、设备和逻辑视图上完整且未超过五分钟的已存观测；缺少有效观测时才采集该设备。默认重新采集。`fabric diff --environment lab --from SNAPSHOT_ID` 用旧快照与环境已存观测比较，使用 `--snapshot CURRENT_ID` 可固定两端。联机检查的 `--region`、`--switch` 在建立会话前限制目标。每次采集的输出目录包含 `collection.json`，记录各目标的完成状态。
+独立运行 `fabric collect` 时，连接和回显预留额度按最终并发数配置。上游限制仍然生效，变更、定时任务和服务调用保留原有共享限制。
+
+`check`、`backup` 和 `status` 可用 `--fail-on high` 在高危及以上发现时返回 3，证据不完整时优先返回 1。`--severity` 控制检查报告显示的级别。采集并发由环境的 `collect.modules.fabric.parallel` 覆盖根默认值。命令行 `--parallel` 可临时调整，仍受共享上限和宿主限制。用 `fabric collect --all --kind runtime --dry-run --json` 查看计划及运行配置依赖。`fabric collect --all --max-age 5m` 可复用同一环境、设备和逻辑视图上完整且未超过五分钟的已存观测；缺少有效观测时才采集该设备。默认重新采集。环境开启按需复用时，运行态默认有效 2 小时，配置默认有效 48 小时，MAC 与 MAC/IP 表默认有效 30 分钟。整批依赖取最短有效期。`fabric diff --environment lab --from SNAPSHOT_ID` 用旧快照与环境已存观测比较，使用 `--snapshot CURRENT_ID` 可固定两端。联机检查的 `--region`、`--switch` 在建立会话前限制目标。每次采集的输出目录包含 `collection.json`，记录各目标的完成状态。
 
 `fabric collect --all --json` 返回 `result.collection_id`。私有环境库按设备保存 `gatework.observation.v2`，供 SWTele 按该 ID 读取。投影记录每个维度对应的原始命令序号和观察时间，保留缺失、失败以及配置已确认该功能未启用的区别。重复命令以最后一次响应为准。公开位置索引与私有投影复用同一次解码。
 

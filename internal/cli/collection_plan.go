@@ -3,11 +3,13 @@ package cli
 import (
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/vendors/nxos"
+	nboot "github.com/gatework/netops/v2/bootstrap"
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/collection"
 	"github.com/gatework/netops/v2/evidence"
@@ -18,16 +20,37 @@ const parallelSource = "fabric.parallel.source"
 // collectionPlan describes the exact upper bound of a session. Configuration
 // is always first. Only a complete configuration can suppress a feature probe.
 type collectionPlan struct {
-	Parallel       int                  `json:"parallel"`
-	ParallelSource string               `json:"parallel_source"`
-	Dimensions     []evidence.Dimension `json:"dimensions"`
-	Required       []evidence.Dimension `json:"required"`
-	Conditional    []evidence.Dimension `json:"conditional"`
-	Optional       []string             `json:"optional"`
+	MaxAge         string `json:"max_age,omitempty"`
+	reuseAge       time.Duration
+	Concurrency    *nboot.ResolvedCollection `json:"concurrency,omitempty"`
+	Parallel       int                       `json:"parallel"`
+	ParallelSource string                    `json:"parallel_source"`
+	Dimensions     []evidence.Dimension      `json:"dimensions"`
+	Required       []evidence.Dimension      `json:"required"`
+	Dependencies   []evidence.Dimension      `json:"dependencies"`
+	Conditional    []evidence.Dimension      `json:"conditional"`
+	Optional       []string                  `json:"optional"`
 }
+
+type collectionProfileKey struct{}
 
 func planCollection(cmd *cobra.Command) (collectionPlan, error) {
 	var requested []evidence.Dimension
+	kind, err := ncli.CollectionKind(cmd)
+	if err != nil {
+		return collectionPlan{}, err
+	}
+	switch kind {
+	case "running-config":
+		requested = []evidence.Dimension{device.DimConfig}
+	case "runtime":
+		// The parser resolves runtime applicability from the actual running configuration.
+		for _, dim := range device.Dimensions() {
+			if dim != device.DimConfig {
+				requested = append(requested, dim)
+			}
+		}
+	}
 	if cmd.Flags().Changed("dimension") {
 		args, err := cmd.Flags().GetStringArray("dimension")
 		if err != nil || len(args) == 0 {
@@ -53,7 +76,7 @@ func planCollection(cmd *cobra.Command) (collectionPlan, error) {
 	if err != nil {
 		return collectionPlan{}, fmt.Errorf("%w: --dimension: %w", ncli.ErrUsage, err)
 	}
-	plan := collectionPlan{Conditional: []evidence.Dimension{}, Optional: []string{}}
+	plan := collectionPlan{Dependencies: []evidence.Dimension{}, Conditional: []evidence.Dimension{}, Optional: []string{}}
 	if cmd.Flags().Lookup("parallel") != nil {
 		plan.Parallel, _ = cmd.Flags().GetInt("parallel")
 		plan.ParallelSource = cmd.Annotations[parallelSource]
@@ -67,6 +90,9 @@ func planCollection(cmd *cobra.Command) (collectionPlan, error) {
 			continue
 		}
 		plan.Dimensions = append(plan.Dimensions, id)
+		if !slices.Contains(requested, id) {
+			plan.Dependencies = append(plan.Dependencies, id)
+		}
 		if nxos.Absent(&device.Config{}, id) {
 			plan.Conditional = append(plan.Conditional, id)
 		} else {
@@ -77,6 +103,15 @@ func planCollection(cmd *cobra.Command) (collectionPlan, error) {
 		plan.Optional = nxos.RawCaptures()
 	}
 	return plan, nil
+}
+
+// forTargets is shared by preview, the worker pool and the publication receipt.
+func (p collectionPlan) forTargets(n int) collectionPlan {
+	if p.Concurrency != nil {
+		p.Concurrency.Limit(n, "targets")
+		p.Parallel = p.Concurrency.Parallel
+	}
+	return p
 }
 
 func validateScope(cmd *cobra.Command, hosts []string, registered bool, intent string) error {

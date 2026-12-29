@@ -1,10 +1,29 @@
 package operator
 
 import (
+	"strings"
 	"testing"
 
 	op "github.com/gatework/netops/v2/operator"
 )
+
+func TestRollbackPlanUsageMatchesCLI(t *testing.T) {
+	t.Parallel()
+	for _, ops := range [][]op.Operation{Operations(), OperationsForEnvironment("lab", t.TempDir())} {
+		found := false
+		for _, item := range ops {
+			if item.ID == "fabric.change.rollback_plan" {
+				found = true
+				if item.Usage != strings.Join(item.Route, " ") || item.Usage != "fabric change --plan --rollback-from EXECUTION_ID --switch IP" {
+					t.Errorf("rollback usage %q disagrees with CLI route %q", item.Usage, item.Route)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("missing rollback planner")
+		}
+	}
+}
 
 func TestResultSchemaIsPrivateToEachDeclaration(t *testing.T) {
 	t.Parallel()

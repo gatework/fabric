@@ -84,6 +84,10 @@ func newChange(e env) *cobra.Command {
 	f.bindPlan(c)
 	f.gate.bind(c)
 	c.MarkFlagsMutuallyExclusive("plan", "show", "apply", "verify")
+	ncli.DescribeChangeActions(c, nil, []string{"confirm"})
+	ncli.SetChoices(flags.Lookup("format"), "text", "json", "markdown")
+	ncli.SetFlagContract(flags.Lookup("rollback-from"), ncli.FlagContract{Requires: []string{"plan", "switch"}, Effect: "verify+plan+save"})
+	ncli.SetFlagContract(flags.Lookup("repair-index"), ncli.FlagContract{Requires: []string{"show"}, Effect: "operator"})
 	return c
 }
 

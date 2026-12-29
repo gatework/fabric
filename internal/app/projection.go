@@ -296,7 +296,8 @@ func (w *indexWriter) vpc(ctx context.Context, root string, cfg *device.Config, 
 	w.fact(ctx, d, domain, "per_vlan_consistent", v.PerVLANConsistent, "")
 	w.fact(ctx, d, domain, "type2_consistent", v.Type2Consistent, "")
 	health := v.DomainHealth(cfg)
-	if health == device.VPCUnknown {
+	bound := v.MemberBindingHealth(cfg) == device.VPCReady
+	if health == device.VPCUnknown || health == device.VPCReady && !bound {
 		w.record(ctx, d, domain, string(check.RuleVPCUnhealthy), "unknown")
 	} else {
 		w.evaluate(ctx, d, domain, string(check.RuleVPCUnhealthy), health == device.VPCReady)
@@ -331,6 +332,10 @@ func (w *indexWriter) vpc(ctx context.Context, root string, cfg *device.Config, 
 		// A change between fault and peer forwarding cannot close either
 		// incident. Record positive evidence only on a healthy local leg.
 		switch {
+		case m.Forwarding() && !bound:
+			// Runtime alone cannot prove recovery of a configured attachment.
+			w.record(ctx, d, member, string(check.RuleVPCMemberDegraded), "unknown")
+			w.record(ctx, d, member, string(check.RuleVPCMemberUnhealthy), "unknown")
 		case m.Forwarding():
 			w.evaluate(ctx, d, member, string(check.RuleVPCMemberDegraded), true)
 			w.evaluate(ctx, d, member, string(check.RuleVPCMemberUnhealthy), true)

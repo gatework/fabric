@@ -17,6 +17,8 @@ const App = "fabric"
 // Config is the resolved fabric.yml. Paths in a document are relative to
 // that document. The selected environment owns managed storage.
 type Config struct {
+	// Profile is the validated managed environment for this invocation only.
+	Profile *nbootstrap.Environment `yaml:"-" json:"-"`
 	// Path is the configuration file read, or "" when none was found.
 	Path string `yaml:"-"`
 
@@ -138,6 +140,7 @@ func loadSettings(ctx context.Context, environ map[string]string, home, settings
 			return Config{}, err
 		}
 		if profile != nil {
+			c.Profile = profile.WithModuleParallel("fabric", c.Parallel)
 			c.Network = profile.Name
 		}
 		paths := e.Paths(c.Network)

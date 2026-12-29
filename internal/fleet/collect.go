@@ -91,7 +91,10 @@ func Collect(ctx context.Context, targets []device.Device, root, environment str
 			// Publish bytes already received, including the response that was interrupted.
 			persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
-			if writeErr := snapshot.WriteExport(persist, filepath.Join(root, d.Mgmt.String()), environment, d, c); writeErr != nil {
+			done := batch.Persisting(ctx)
+			writeErr := snapshot.WriteExport(persist, filepath.Join(root, d.Mgmt.String()), environment, d, c)
+			done()
+			if writeErr != nil {
 				return CollectResult{}, errors.Join(failure.Wrap(failure.CodeStorage, "fabric: collection export", writeErr), err)
 			}
 		}

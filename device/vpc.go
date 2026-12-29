@@ -39,7 +39,7 @@ func (v *VPCStatus) PeerLinkReady(cfg *Config) bool {
 // ReadyForChange also requires local forwarding on every declared member.
 // Peer forwarding can mask the loss of redundancy during a change.
 func (v *VPCStatus) ReadyForChange(cfg *Config) bool {
-	if v.DomainHealth(cfg) != VPCReady {
+	if v.DomainHealth(cfg) != VPCReady || v.MemberBindingHealth(cfg) != VPCReady {
 		return false
 	}
 	for _, m := range v.Members {
@@ -48,6 +48,56 @@ func (v *VPCStatus) ReadyForChange(cfg *Config) bool {
 		}
 	}
 	return true
+}
+
+// MemberBindingHealth checks the configured ID-to-port bijection independently
+// of forwarding. A missing runtime row says nothing about local forwarding.
+// Both tables may be empty on a domain with no server attachments.
+func (v *VPCStatus) MemberBindingHealth(cfg *Config) VPCHealth {
+	if v == nil || v.DomainID <= 0 || cfg == nil || cfg.VPC == nil {
+		return VPCUnknown
+	}
+	if v.DomainID != cfg.VPC.ID {
+		return VPCFailed
+	}
+	members := make(map[int]int, len(v.Members))
+	ports := make(map[int]bool, len(v.Members))
+	for name, intf := range cfg.Interfaces {
+		if intf.VPC == 0 {
+			continue
+		}
+		port := bundleNumber(name)
+		if port == 0 || intf.VPC < 0 || intf.Admin == AdminDown || intf.PeerLink || intf.ChannelGroup != 0 ||
+			members[intf.VPC] != 0 || ports[port] {
+			return VPCFailed
+		}
+		members[intf.VPC] = port
+		ports[port] = true
+	}
+	for _, m := range v.Members {
+		port := bundleNumber(m.Port)
+		if port == 0 || members[m.ID] != port {
+			return VPCFailed
+		}
+		// A second row cannot consume the same binding.
+		delete(members, m.ID)
+	}
+	if len(members) > 0 {
+		return VPCUnknown
+	}
+	return VPCReady
+}
+
+func bundleNumber(name string) int {
+	port, kind := CanonicalInterface(name)
+	if kind != KindPortChannel {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(port, "port-channel"))
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 // PeerLinkHealth verifies the synchronization path. A virtual peer-link may
@@ -81,12 +131,11 @@ func (v *VPCStatus) PeerLinkHealth(cfg *Config) VPCHealth {
 	if len(v.PeerLinks) != 1 || !v.PeerLinks[0].Up {
 		return VPCFailed
 	}
-	got, kind := CanonicalInterface(v.PeerLinks[0].Port)
-	group, err := strconv.Atoi(strings.TrimPrefix(got, "port-channel"))
-	if kind != KindPortChannel || err != nil || group <= 0 {
+	group := bundleNumber(v.PeerLinks[0].Port)
+	if group == 0 {
 		return VPCUnknown
 	}
-	if want != "" && got != want {
+	if want != "" && group != bundleNumber(want) {
 		return VPCFailed
 	}
 	if !virtual {

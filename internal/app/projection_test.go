@@ -28,7 +28,7 @@ func serviceCapture(t *testing.T, at time.Time, config, active, port string) env
 		t.Fatal(err)
 	}
 	vpc := strings.NewReplacer("Enabled", "Disabled", "Po100", port).Replace(string(template))
-	cfg := "hostname SECRET-HOST\nvpc domain 10\ninterface port-channel100\n  vpc peer-link\ninterface nve1\nvlan 100\n" + config
+	cfg := "hostname SECRET-HOST\nvpc domain 10\ninterface port-channel100\n  vpc peer-link\ninterface port-channel10\n  vpc 10\ninterface nve1\nvlan 100\n" + config
 	run := "Interface VNI Multicast-group State Mode Type [BD/VRF] Flags\nnve1 " + active + " UnicastBGP Up CP L2 [100] SA\n"
 	return serviceObservation(t, at, cfg, vpc, run)
 }
@@ -68,12 +68,16 @@ func TestVirtualPeerLinkProjectionAndRecovery(t *testing.T) {
 	}
 	const cfg = "hostname SECRET-HOST\nvpc domain 10\n" +
 		"  virtual peer-link destination 192.0.2.12 source 192.0.2.11 dscp 56\n" +
-		"interface port-channel100\n  vpc peer-link\n  no shutdown\n"
+		"interface port-channel100\n  vpc peer-link\n  no shutdown\ninterface port-channel10\n  vpc 10\n"
 	const run = "Interface VNI Multicast-group State Mode Type [BD/VRF] Flags\nnve1 10100 UnicastBGP Up CP L2 [100] SA\n"
 	publish := func(id, body string) string {
 		t.Helper()
 		now = now.Add(time.Minute)
-		m := serviceObservation(t, now, cfg, body, run)
+		config := cfg
+		if id == "unbound" {
+			config = strings.Replace(cfg, "  vpc 10\n", "  vpc 11\n", 1)
+		}
+		m := serviceObservation(t, now, config, body, run)
 		IndexMember(&m.Member, rebuildSwitch(ctx, m), m.Proofs)
 		c := environment.Collection{Module: "fabric", ID: id, Started: now, Finished: now, Devices: []environment.Member{m.Member}}
 		if err := environment.Publish(ctx, root, "lab", c); err != nil {
@@ -85,6 +89,7 @@ func TestVirtualPeerLinkProjectionAndRecovery(t *testing.T) {
 	before := publish("degraded", strings.Replace(body, "up     success", "down*  success", 1))
 	publish("fault", strings.Replace(body, "Per-vlan consistency status       : success", "Per-vlan consistency status       : failed", 1))
 	publish("unverified", strings.Replace(body, "1     Po100  up     1,100-101,999", "", 1))
+	unbound := publish("unbound", body)
 	after := publish("healthy", body)
 	for _, tc := range []struct {
 		id, verdict string
@@ -94,6 +99,9 @@ func TestVirtualPeerLinkProjectionAndRecovery(t *testing.T) {
 		{"degraded", "fail", check.RuleVPCMemberDegraded},
 		{"fault", "fail", check.RuleVPCUnhealthy},
 		{"unverified", "unknown", check.RuleVPCUnhealthy},
+		{"unbound", "unknown", check.RuleVPCMemberDegraded},
+		{"unbound", "unknown", check.RuleVPCMemberUnhealthy},
+		{"unbound", "unknown", check.RuleVPCUnhealthy},
 		{"healthy", "pass", check.RuleVPCUnhealthy},
 		{"healthy", "pass", check.RuleVPCMemberDegraded},
 	} {
@@ -105,8 +113,13 @@ func TestVirtualPeerLinkProjectionAndRecovery(t *testing.T) {
 	}
 	q := InsightRequest{Environment: "lab", Before: before, After: after, Rule: string(check.RuleVPCMemberDegraded)}
 	page, err := ReadInsight(ctx, path, "risk.compare", q)
-	if err != nil || len(page.Findings) != 1 || page.Findings[0].Transition != "resolved" {
+	if err != nil || len(page.Findings) != 1 || page.Findings[0].Transition != "resolved" || len(page.Findings[0].EvidenceIDs) != 4 {
 		t.Fatalf("healthy local member failed to resolve the degradation: %+v, %v", page.Findings, err)
+	}
+	q.After = unbound
+	page, err = ReadInsight(ctx, path, "risk.compare", q)
+	if err != nil || len(page.Findings) != 1 || page.Findings[0].Transition == "resolved" {
+		t.Fatalf("unbound local member resolved the degradation: %+v, %v", page.Findings, err)
 	}
 }
 

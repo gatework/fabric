@@ -51,6 +51,15 @@ func checkStorageFlags(cmd *cobra.Command, layout nboot.Env) error {
 	return nil
 }
 
+// Keep one managed profile from settings resolution through device selection.
+func commandContext(ctx context.Context, cfg bootstrap.Config, skipDiscovery bool) context.Context {
+	ctx = bootstrap.WithCredentialSettings(ctx, cfg.Path, skipDiscovery)
+	if cfg.Profile != nil {
+		ctx = context.WithValue(ctx, collectionProfileKey{}, cfg.Profile)
+	}
+	return ctx
+}
+
 // applyDefaults sets the configured files and directories as the defaults
 // of flags the user did not set. A flag satisfied by the configuration is
 // no longer required.
@@ -84,30 +93,34 @@ func applyDefaults(ctx context.Context, c *cobra.Command, cfg bootstrap.Config) 
 			return err
 		}
 	}
-	// An outer operation may impose a tighter limit than either a local
-	// setting or an explicit flag. Keep normal CLI precedence without it.
-	if c.CommandPath() == "fabric collect" {
-		workers, err := c.Flags().GetInt("parallel")
-		if err != nil {
-			return err
+	// Managed collection limits need the original explicit flag value.
+	if c.CommandPath() == "fabric collect" && cfg.Profile == nil {
+		return setStandaloneParallel(ctx, c, cfg)
+	}
+	return nil
+}
+
+func setStandaloneParallel(ctx context.Context, c *cobra.Command, cfg bootstrap.Config) error {
+	workers, err := c.Flags().GetInt("parallel")
+	if err != nil {
+		return err
+	}
+	if bootstrap.ValidateParallel(workers) == nil {
+		source := "default"
+		switch {
+		case c.Flags().Changed("parallel"):
+			source = "flag"
+		case cfg.Parallel != 0:
+			source = "settings"
 		}
-		if bootstrap.ValidateParallel(workers) == nil {
-			source := "default"
-			switch {
-			case c.Flags().Changed("parallel"):
-				source = "flag"
-			case cfg.Parallel != 0:
-				source = "settings"
-			}
-			if bounded := operator.LimitParallel(ctx, workers, cfg.Parallel); bounded < workers {
-				workers, source = bounded, "limit"
-			}
-			if c.Annotations == nil {
-				c.Annotations = make(map[string]string)
-			}
-			c.Annotations[parallelSource] = source
-			return c.Flag("parallel").Value.Set(strconv.Itoa(workers))
+		if bounded := operator.LimitParallel(ctx, workers, cfg.Parallel); bounded < workers {
+			workers, source = bounded, "limit"
 		}
+		if c.Annotations == nil {
+			c.Annotations = make(map[string]string)
+		}
+		c.Annotations[parallelSource] = source
+		return c.Flag("parallel").Value.Set(strconv.Itoa(workers))
 	}
 	return nil
 }

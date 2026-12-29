@@ -1,8 +1,10 @@
 package deploy
 
 import (
+	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/plan"
 	"github.com/gatework/fabric/internal/review"
+	"github.com/gatework/fabric/internal/rollout"
 )
 
 // A reviewed repair may need to run while the link is down. VLAN-only
@@ -44,4 +46,13 @@ func createsPeerLink(it *review.Item) bool {
 		}
 	}
 	return false
+}
+
+// The execution gate and independent verification use the same reviewed
+// retirement allowances. An ordinary change never gets a restore exception.
+func healthLosses(b *review.Bundle, it *review.Item, before, after rollout.Health, cfg *device.Config) []string {
+	if b.RestoreHealth != nil {
+		return it.Services.CheckRestore(before, after, *b.RestoreHealth, cfg)
+	}
+	return it.Services.Check(before, after)
 }

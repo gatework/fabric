@@ -155,6 +155,11 @@ func (f *fakeSwitch) Run(_ context.Context, cmds []string) (map[string]string, e
 		if body, ok := f.health[c]; ok {
 			out[c] = body
 		}
+		if c == "show vpc brief" && f.cfg.Interfaces["port-channel20"].VPC == 20 {
+			// The reviewed server attachment adds Po20 after the first write.
+			out[c] = strings.Replace(out[c], "configured         : 1", "configured         : 2", 1) +
+				"\n20    Po20          up     success     success               100-101,300\n"
+		}
 		if c == "show nve vni" && f.cfg.NVE != nil {
 			for _, service := range f.activated {
 				if _, active := f.cfg.NVE.Members[service.VNI]; active {
