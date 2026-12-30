@@ -571,9 +571,8 @@ func (f *fleetFlags) load(cmd *cobra.Command, e env, dims []evidence.Dimension, 
 		return nil, err
 	}
 	opt := inventory.LoadOptions{Scope: scope, Set: e.sets[f.snapshot], AllowPartial: partial, SubnetBits: f.bits, Dimensions: dims}
-	if cmd.Name() == "topology" && in == nil {
-		opt.ObservedRegion, _ = cmd.Flags().GetString("region")
-		opt.ObservedSwitch, _ = cmd.Flags().GetString("switch")
+	if scope == nil {
+		opt.ObservedRegion, opt.ObservedSwitch, opt.SecondRegion = inspectionScope(cmd)
 	}
 	if cmd.Flags().Changed("select") || cmd.Flags().Changed("exclude") {
 		sel, err := ncli.DeviceSelector(cmd)
@@ -718,6 +717,9 @@ func renderCheck(cmd *cobra.Command, e env, fleet *inventory.Fleet, rep check.Re
 		err = ncli.WriteCommandResult(cmd, view, fleet.Freshness)
 	} else {
 		err = report.Check(e.stdout, view, report.CheckOptions{Verbose: verbose})
+		if cmd.Name() == "check" {
+			peerAssumptions(cmd, e, fleet)
+		}
 	}
 	if err != nil {
 		return err

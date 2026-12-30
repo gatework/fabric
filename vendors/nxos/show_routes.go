@@ -2,6 +2,8 @@ package nxos
 
 import (
 	"context"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/gatework/netops/v2/parse"
@@ -10,26 +12,40 @@ import (
 	"github.com/gatework/fabric/device"
 )
 
-// nextHops reads the hop fields of a row, "1.1.1.1 (Label: 10090)" or
-// "1.1.1.1,2.2.2.2"; labels are dropped.
-func nextHops(fields []string) []string {
+var routePort = regexp.MustCompile(`(?i)^(?:eth(?:ernet)?[1-9][0-9]{0,7}(?:/[1-9][0-9]{0,7}){1,2}|po(?:rt-channel)?[1-9][0-9]{0,7})$`)
+
+// ValidRoutePort accepts only complete Ethernet and bundle next-hop names.
+func ValidRoutePort(name string) bool { return routePort.MatchString(name) }
+
+// Reject the whole malformed ECMP route and retain verified sibling rows.
+// Retain local names as printed. Remote addresses use the same canonical
+// representation as the peer and endpoint tables.
+func nextHops(producer, column string) ([]string, bool) {
+	local := strings.EqualFold(producer, "Local") || strings.EqualFold(producer, "HMM")
 	out := make([]string, 0, 1)
-	label := false
-	for _, f := range fields {
-		switch {
-		case strings.HasPrefix(f, "(Label"):
-			label = !strings.HasSuffix(f, ")")
-		case label:
-			label = !strings.HasSuffix(f, ")")
-		default:
-			for h := range strings.SplitSeq(f, ",") {
-				if h != "" {
-					out = append(out, h)
-				}
+	for part := range strings.SplitSeq(column, ",") {
+		hop, label, labeled := strings.Cut(strings.TrimSpace(part), "(Label:")
+		if labeled {
+			value, closed := strings.CutSuffix(label, ")")
+			if _, err := strconv.ParseUint(strings.TrimSpace(value), 10, 24); !closed || err != nil {
+				return nil, false
 			}
+			hop = strings.TrimSpace(hop)
 		}
+		if local {
+			if !strings.EqualFold(hop, "Local") && !ValidRoutePort(hop) {
+				return nil, false
+			}
+		} else {
+			addr, ok := endpointAddress(hop)
+			if !ok {
+				return nil, false
+			}
+			hop = addr
+		}
+		out = append(out, hop)
 	}
-	return out
+	return out, true
 }
 
 func routeHeader(line string, withIP bool) (ipFirst, valid bool) {
@@ -68,17 +84,18 @@ func parseL2Routes(ctx context.Context, st *device.State, text string) *result {
 		case legend:
 			continue
 		}
-		f := tok.split(t)
+		f := tok.splitN(t, 6)
 		switch {
 		case len(f) >= 6 && isMAC(f[1]):
 			seq := atoiStrict(f[4])
-			if _, err := fabric.ParseVLAN(f[0]); err != nil || seq < 0 {
+			hops, ok := nextHops(f[2], f[5])
+			if _, err := fabric.ParseVLAN(f[0]); err != nil || seq < 0 || !ok {
 				r.scan.Issue(parse.IssueUnparsed, line.Number)
 				continue
 			}
 			st.L2Routes = append(st.L2Routes, device.L2Route{
 				Topology: f[0], MAC: fabric.MAC(strings.ToLower(f[1])), Producer: f[2], Flags: f[3],
-				Sequence: seq, NextHops: nextHops(f[5:]),
+				Sequence: seq, NextHops: hops,
 			})
 		default:
 			r.scan.Issue(parse.IssueUnparsed, line.Number)
@@ -109,7 +126,7 @@ func parseMACIPs(ctx context.Context, st *device.State, text string) *result {
 		case legend:
 			continue
 		}
-		f := tok.split(t)
+		f := tok.splitN(t, 7)
 		switch {
 		case len(f) >= 7 && isMAC(f[1]):
 			e := device.MACIPRoute{Topology: f[0], MAC: fabric.MAC(strings.ToLower(f[1]))}
@@ -119,12 +136,13 @@ func parseMACIPs(ctx context.Context, st *device.State, text string) *result {
 				e.Producer, e.Flags, e.Sequence, e.IP = f[2], f[3], atoiStrict(f[4]), f[5]
 			}
 			ip, ok := endpointAddress(e.IP)
-			if _, err := fabric.ParseVLAN(f[0]); err != nil || !ok || e.Sequence < 0 {
+			hops, valid := nextHops(e.Producer, f[6])
+			if _, err := fabric.ParseVLAN(f[0]); err != nil || !ok || !valid || e.Sequence < 0 {
 				r.scan.Issue(parse.IssueUnparsed, line.Number)
 				continue
 			}
 			e.IP = ip
-			e.NextHops = nextHops(f[6:])
+			e.NextHops = hops
 			st.MACIPs = append(st.MACIPs, e)
 		default:
 			r.scan.Issue(parse.IssueUnparsed, line.Number)

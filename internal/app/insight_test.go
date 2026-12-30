@@ -198,7 +198,14 @@ func TestRetentionOwnsProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	preview, err := environment.PreviewHistory(ctx, path, "lab", policy, now)
-	if err != nil || preview.Candidates != 1 {
+	if err != nil || preview.Candidates != 0 || preview.Held != 1 {
+		t.Fatal("open failure lost its source", preview, err)
+	}
+	if s := scanBatch(t, path, "recent"); s.Recovered != 1 {
+		t.Fatal(s)
+	}
+	preview, err = environment.PreviewHistory(ctx, path, "lab", policy, now)
+	if err != nil || preview.Held != 0 || preview.Candidates != 1 {
 		t.Fatal(preview, err)
 	}
 	backup := filepath.Join(root, "private.sqlite")

@@ -71,6 +71,18 @@ func defaultRequest(t *testing.T) replay.Request {
 	return modelRequest(t, "nve_vnis", "nve_vnis", vniBody)
 }
 
+func TestModelDropsMalformedNextHop(t *testing.T) {
+	t.Parallel()
+	const raw = "Topology MAC Host IP Prod Flags Seq NextHop\n" +
+		"100 5254.00aa.0001 192.0.2.8 BGP -- 0 192.0.2.44,bad-hop\n" +
+		"100 5254.00aa.0002 192.0.2.9 HMM L 0 Local\n"
+	req := modelRequest(t, "mac_ips", "mac_ips", raw)
+	page, err := decodeModel(t.Context(), req)
+	if err != nil || page.Total != 1 || len(page.Rows) != 1 || !slices.Contains(page.Gaps, "table_partial") || page.Rows[0].IP != "192.0.2.9" {
+		t.Fatalf("expected only the verified MAC-IP row and a gap, got %+v %v", page, err)
+	}
+}
+
 func TestModelInvalidPeers(t *testing.T) {
 	t.Parallel()
 	req := modelRequest(t, "nve_peers", "nve_peers", "Interface Peer-IP State\nnve1 192.0.2.1 UNKNOWN\nnve1 fe80::1%PRIVATE_VALUE Up\n")
@@ -192,7 +204,7 @@ func TestModelPinnedRegistryCall(t *testing.T) {
 
 func TestReviewedCatalog(t *testing.T) {
 	t.Parallel()
-	replaytest.Catalog(t, Operations(), OperationsForEnvironment("lab", t.TempDir()), 85)
+	replaytest.Catalog(t, Operations(), OperationsForEnvironment("lab", t.TempDir()), 91)
 }
 
 func TestModelConditionalReceipt(t *testing.T) {

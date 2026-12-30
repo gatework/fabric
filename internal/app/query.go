@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"net/netip"
 
 	"github.com/gatework/fabric"
@@ -13,8 +14,12 @@ import (
 func LocationScope(target, region, vrf, vlan, vni string) (endpoint.Scope, error) {
 	scope := endpoint.Scope{Region: region, VRF: vrf}
 	if _, err := fabric.ParseMAC(target); err != nil {
-		if _, err := netip.ParseAddr(target); err != nil {
+		ip, err := netip.ParseAddr(target)
+		if err != nil {
 			return scope, err
+		}
+		if ip.Zone() != "" {
+			return scope, errors.New("IP 不能包含接口区域")
 		}
 	}
 	var err error

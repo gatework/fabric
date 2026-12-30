@@ -211,7 +211,7 @@ func TestScopedRuleEvidence(t *testing.T) {
 func TestPhysicalPeerLinkRequiresMatchingLivePort(t *testing.T) {
 	t.Parallel()
 	sw := leaf(t, "DC1-LEF01", "198.51.100.11", func(s string) string { return s })
-	sw.Config.VPC.VirtualPeerLink = ""
+	sw.Config.VPC.VirtualPeerLink, sw.Config.VPC.VirtualPeerLinkSource = "", ""
 	sw.Config.Interfaces["port-channel99"] = device.Interface{Kind: device.KindPortChannel, PeerLink: true}
 	sw.State.VPC.VirtualPeerLink = false
 	sw.State.VPC.PerVLANConsistent = true

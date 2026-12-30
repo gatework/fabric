@@ -11,7 +11,7 @@
 | 操作信封 | `gatework.operation.v2` 不变 | 先检查 `status`、`issues` 和 `result_version`，再读取结果 |
 | 原有操作 | `object.resolve`、`fact.list`、`relation.list`、`evidence.explain`、`endpoint.attachments`、`segment.inspect`、`vpc.inspect`、`evpn.route`、`nve.peer`、`risk.evaluate`、`risk.list`、`risk.compare`、`diagnose`、`change.preview` 升到结果 v2 | 重新按身份解析对象和证据，丢弃旧游标。地址、主机名互斥，单字段和字段列表互斥，诊断场景与规则互斥 |
 | 新增操作 | [目录](atomic-operations.md) 中从 `reference.list` 到 `refresh.one` 共 18 个结果 v1。套件另有 `netops.fabric.compliance` v1 | 只读工具按设备权限展示，预览变更要求 plan，补采要求 collect，独立合规关联要求双方授权 |
-| 运行规则与投影 | `fabric.operational.v5` 和投影 4 | 容量拆成五类资源，逐项比较全部依赖的质量和观测时钟。历史策略保留，不能跨策略确认恢复 |
+| 运行规则与投影 | `fabric.operational.v6` 和投影 5 | 五类容量资源分别核对全部依赖。未结风险按各维度最新失败证据复核。历史策略只读，不能跨策略确认恢复 |
 | 参考文档 | Fabric 分层基线 YAML schema 1、意图 YAML schema 2 | 版本在同一环境同一种类下唯一，摘要取原始字节。重新排版也要登记新版本。文档正文仅保存在环境私库 |
 
 ### 本机登记、激活和核对
@@ -56,7 +56,7 @@ fabric reference list --environment lab --json
 | 服务器接入、vPC | `object.resolve` → `endpoint.attachments` → `interface.inspect` → `portchannel.inspect` → `vpc.inspect` | 多候选未消歧、仅有对端学习或远端下一跳、成员与聚合关系变化 |
 | VXLAN / EVPN | `segment.inspect`、`evpn.route`、`bgp.peer`、`ospf.neighbor`、`nve.peer`，最后用两个端点 ID 执行 `path.trace` | 运行表缺失、邻接冲突、路由域或转发模式不明 |
 | 容量和维护 | `capacity.inspect`、`risk.explain`、`maintenance.assess` | 无资源上限、缺少成员证明、过期或不能证明接管 |
-| 变更复验 | `change.preview` → 获权后保存计划 → 人工 CLI 或 Motor 审批执行 → 新批次 → `risk.compare` → `risk.recheck` | 预览、保存和审批分开。仅对象、规则、策略相同且所有依赖更新的正面判定才能销项 |
+| 变更复验 | `change.preview` → 获权后保存计划 → 人工 CLI 或 Motor 审批执行 → 新批次 → `risk.compare` → `risk.recheck` | 预览、保存和审批分开。只读复验保留历史变化，核销需本地扫描确认 |
 
 用 `risk.recheck` 时传 `before`、`after` 两个评估 ID，以及旧风险的 `rule_id`、`subject_id`。普通响应抽样缺口，`evidence.gaps` 用于分页查完整采集缺口。每页最多 100 条，字节预算可缩短页面。继续条件为存在 `next_cursor`。诊断中的计数只代表当前页。运行判定取自评估档案，按需检查取自 `review`，独立 baseline 的统计来自下述单独查询。不同来源的判定保留原始含义，禁止相互抵消。
 
@@ -75,7 +75,7 @@ netops evidence netops.fabric.compliance --environment lab --fabric-collection-i
 
 1. 停止旧写入端、扫描和补采，核对未决计划与执行回执。用现有备份流程制作一致的私库快照并验证，单独保护身份密钥、审核文件、授权策略和回执。禁止在线只拷贝 SQLite 主文件。
 2. 依次构建 NetOps v2、Fabric、netops-cli、net-mcp。每层固定已发布的上游版本，执行独立模块验收并重建套件锁。工作区联验不能证明公开版本已经包含新 API。
-3. 在隔离副本逐批执行 `fabric risk scan --environment lab --collection-id BATCH --rebuild-index --verify-history --json`。核对新旧评估数量、规则摘要、历史留存及未决风险。投影重建不会补写缺失的审核历史。用旧版本只读打开升级前备份复验。
+3. 按[风险历史迁移步骤](risk-history.md)核对版本，在隔离副本按时间顺序逐批执行 `fabric risk scan --environment lab --collection-id BATCH --rebuild-index --verify-history --json`。核对新旧评估数量、规则摘要、历史留存及未决风险。投影重建不会补写缺失的审核历史。用旧版本只读打开升级前备份复验。
 4. 本地登记并激活审核依据，重新采集试点设备。验收授权目录、限权身份、离线重放、故障与恢复、手工交接、取消以及 CLI 与两种 MCP 传输的结果一致性。
 5. 现场试点按区域逐步扩大。先选择非关键单机、完整 vPC 对、跨区同名对象、服务器双归属和 spine / leaf 各角色。按实际 NX-OS 版本抽核配置、学习位置、路由和邻接。对照现场人工结论，错判健康、越权、泄露原文或错误销项均立即停止扩量。
 6. 建议上线门槛为 1000 台、20 个并发身份，离线检查每次不超过 150 ms，列表和比较 P95 分别不超过 150 和 250 ms，HTTP 常用查询 P95 不超过 300 ms。连续 24 小时执行分页、取消、失联重试、采集与留存轮替，记录延迟分布、堆、goroutine、描述符、SQLite 等待与磁盘水位。要求零错误销项、零越权、无持续增长或无法恢复的阻塞。现场及长稳需单独记录实测，自动回放仅验证测试数据。

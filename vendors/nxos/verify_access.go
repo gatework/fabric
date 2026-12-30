@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/gatework/netops/v2/parse"
-
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/plan"
 )
@@ -49,12 +47,10 @@ func VerifyCommands(ctx context.Context, baseline *device.Config, ops []plan.Op)
 	if err != nil {
 		return err
 	}
-	content, err := parse.New(ctx, script, configLimits)
-	if err != nil {
+	p := configParser{cfg: baseline.Clone(), replay: true}
+	if err := p.parse(ctx, script); err != nil {
 		return fmt.Errorf("%w: %w", ErrMalformed, err)
 	}
-	p := configParser{cfg: baseline.Clone(), replay: true}
-	p.parse(content)
 	if p.malformed {
 		return fmt.Errorf("%w: invalid rendered overlay configuration", ErrMalformed)
 	}

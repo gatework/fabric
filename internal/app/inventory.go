@@ -33,7 +33,7 @@ func (r *reader) inventory(ctx context.Context, db *sql.DB) ([]indexedMember, er
 		if !loaded {
 			defer close(call.done)
 			defer inventoryReads.Delete(key)
-			call.members, call.err = loadInventory(ctx, db, r.q.Collection)
+			call.members, call.err = loadInventory(ctx, db, r.q.Collection, r.memberCount)
 			return call.members, call.err
 		}
 		owner, ok := value.(*inventoryRead)

@@ -101,9 +101,6 @@ type Diagnosis struct {
 // ports indexes "show interface brief" by canonical name.
 type ports map[portKey]device.InterfaceStatus
 
-// adjacencies indexes FULL-or-not OSPF neighbors by canonical interface.
-type adjacencies map[portKey][]device.OSPFNeighbor
-
 func indexPorts(sw *device.Switch, out ports) {
 	if !sw.Has(device.DimInterfaces) {
 		return
@@ -111,17 +108,6 @@ func indexPorts(sw *device.Switch, out ports) {
 	for _, p := range sw.State.Interfaces {
 		name, _ := device.CanonicalInterface(p.Name)
 		out[portKey{sw.Name, name}] = p
-	}
-}
-
-func indexOSPF(sw *device.Switch, out adjacencies) {
-	if !sw.Has(device.DimOSPF) {
-		return
-	}
-	for _, n := range sw.State.OSPF {
-		name, _ := device.CanonicalInterface(n.Interface)
-		k := portKey{sw.Name, name}
-		out[k] = append(out[k], n)
 	}
 }
 
@@ -155,7 +141,7 @@ func (e *evidenceSet) probe(c *LinkCheck) {
 type evidenceSet struct {
 	byName map[string]*device.Switch
 	ports  ports
-	ospf   adjacencies
+	ospf   device.OSPFLinks
 }
 
 func (e *evidenceSet) configured(name string) bool {
@@ -233,9 +219,22 @@ func (e *evidenceSet) routing(a, b fabric.LinkEnd) Probe {
 		if !e.observed(end.Switch, device.DimOSPF) {
 			continue
 		}
-		if rid, state := e.adjacencyOn(link); rid != "" {
-			full = append(full, end.Switch+" 看到 "+rid)
-		} else {
+		check := e.ospf.Check(end, link.Remote)
+		switch {
+		case check.Unknown():
+			continue
+		case check.Reason == "":
+			full = append(full, end.Switch+" 看到 "+check.Neighbor.RouterID)
+		default:
+			state := "邻居、地址、进程或 VRF 与互联不符"
+			switch check.Reason {
+			case "missing_peer":
+				state = "无邻居"
+			case "not_full":
+				state = check.Neighbor.State
+			case "conflicting_rows":
+				state = "邻居记录冲突"
+			}
 			bad = append(bad, end.Switch+" "+end.Interface+" "+state)
 		}
 	}
@@ -246,40 +245,6 @@ func (e *evidenceSet) routing(a, b fabric.LinkEnd) Probe {
 		p.Verdict, p.Evidence = VerdictOK, "OSPF FULL（"+strings.Join(full, "，")+"）"
 	}
 	return p
-}
-
-// adjacencyOn returns the router ID of a FULL neighbor, or the state of
-// the best non-FULL one ("无邻居" without any).
-func (e *evidenceSet) adjacencyOn(link fabric.LinkView) (routerID, state string) {
-	local, remote := link.Local, link.Remote
-	process, vrf, rid := "", "default", ""
-	if e.configured(local.Switch) {
-		i := e.byName[local.Switch].Config.Interfaces[local.Interface]
-		if i.OSPF != nil {
-			process = i.OSPF.Process
-		}
-		if i.VRF != "" {
-			vrf = i.VRF
-		}
-	}
-	if e.configured(remote.Switch) {
-		cfg := e.byName[remote.Switch].Config
-		if i := cfg.Interfaces[remote.Interface]; i.OSPF != nil {
-			rid = cfg.OSPF[i.OSPF.Process].RouterID
-		}
-	}
-	state = "无邻居"
-	for _, n := range e.ospf[portKey{local.Switch, local.Interface}] {
-		if process != "" && n.Process != process || n.VRF != vrf || rid != "" && n.RouterID != rid {
-			state = "邻居、进程或 VRF 与互联不符"
-			continue
-		}
-		if n.Full {
-			return n.RouterID, ""
-		}
-		state = n.State
-	}
-	return "", state
 }
 
 // Healthy reports whether every layer of a declared link was verified.

@@ -23,6 +23,10 @@ func TestVPCHealthCountsOnlyProvenDomains(t *testing.T) {
 	if got := vpc(sw, true); !got.Known || got.Up != 1 {
 		t.Fatalf("healthy virtual domain: %+v", got)
 	}
+	sw.Config.Interfaces["port-channel10"] = device.Interface{VPC: 10}
+	if got := vpc(sw, true); got.Known || got.Up != 0 {
+		t.Fatalf("missing member reported as a healthy domain: %+v", got)
+	}
 	v.PerVLANConsistent = false
 	if got := vpc(sw, true); !got.Known || got.Up != 0 {
 		t.Fatalf("per-VLAN consistency failure lost: %+v", got)

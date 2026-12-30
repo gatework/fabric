@@ -506,3 +506,53 @@ func TestVerifyStartupRequiresMatchingReadOnlyEvidence(t *testing.T) {
 		t.Fatalf("changed running state: %v", err)
 	}
 }
+
+func TestAutoReusesVerifiedEmptyBundleTable(t *testing.T) {
+	t.Parallel()
+	const config = "hostname leaf\ninterface Ethernet1/1\n  switchport\n"
+	const command = "show port-channel summary"
+	for _, tc := range []struct {
+		name, body string
+		alter      func(*capture.Capture)
+		reuse      bool
+	}{
+		{"no bundle", config, nil, true},
+		{"conflicting configuration", config + "  channel-group 10\n", nil, false},
+		{"wrong host", strings.Replace(config, "leaf", "other", 1), nil, false},
+		{"unconfirmed runtime", config, func(c *capture.Capture) { c.Outputs[1].Identity = "" }, false},
+		{"unconfirmed config", config, func(c *capture.Capture) { c.Outputs[0].Identity = "" }, false},
+		{"stale config", config, func(c *capture.Capture) { c.Outputs[0].RecordedAt = c.Outputs[0].RecordedAt.Add(-24 * time.Hour) }, false},
+		{"failed runtime", config, func(c *capture.Capture) { c.Outputs[1].Failure = failure.CodeRejected }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := nd.Device{ID: "leaf", Name: "leaf", Platform: "cisco_nxos", Mgmt: netip.MustParseAddr("192.0.2.10"), Labels: map[string]string{"view": "a"}}
+			raw, err := snapshot.OpenDevice(t.TempDir(), d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC().Add(-time.Minute)
+			seen := capture.Capture{Host: d.Mgmt, DeviceKey: cache.DeviceKey(d, "a"), Outputs: []capture.Output{
+				{Command: nxos.RunningConfig, Raw: tc.body, RecordedAt: now, Identity: cache.IdentityMatched, CollectionID: "cfg"},
+				{Command: command, Raw: "\n", RecordedAt: now, Identity: cache.IdentityMatched, CollectionID: "run"},
+			}}
+			if tc.alter != nil {
+				tc.alter(&seen)
+			}
+			if err := raw.Save(t.Context(), seen); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			q := &netconnector.Query{Dialer: func() (*connector.Dialer, error) { calls++; return nil, errors.New("no live session") }}
+			o, err := inventory.ReadObservation(t.Context(), d, []evidence.Dimension{device.DimPortChannels}, raw, q, cache.Policy{Mode: cache.ModeAuto, DefaultTTL: time.Hour})
+			ans, ok := o.Capture.Answer(command)
+			if tc.reuse {
+				if calls != 0 || err != nil || !ok || ans.Digest() != seen.Outputs[1].Digest() || !ans.RecordedAt.Equal(now) {
+					t.Fatalf("expected verified empty table, dial=%d ok=%t err=%v", calls, ok, err)
+				}
+			} else if ok || err == nil {
+				t.Fatalf("reused unconfirmed empty table, dial=%d err=%v", calls, err)
+			}
+		})
+	}
+}

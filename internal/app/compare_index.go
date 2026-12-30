@@ -32,13 +32,16 @@ func (r *reader) compare(ctx context.Context) error {
 			return errNotIndexed
 		}
 		var a, b reader
-		for _, item := range []struct {
+		var batchAt [2]string
+		for i, item := range []struct {
 			side *reader
 			id   string
 		}{{&a, r.q.Before}, {&b, r.q.After}} {
 			s := item.side
 			*s = *r
-			err := db.QueryRowContext(ctx, `SELECT h.collection_id,h.policy FROM private_evaluation_headers h JOIN fabric_batches b USING(collection_id) WHERE h.evaluation_id=?`, item.id).Scan(&s.q.Collection, &s.policy)
+			err := db.QueryRowContext(ctx, `SELECT h.collection_id,coalesce(nullif(c.finished_at,''),c.started_at)
+ FROM private_evaluation_headers h JOIN fabric_batches b USING(collection_id)
+ JOIN collections c USING(collection_id) WHERE h.evaluation_id=?`, item.id).Scan(&s.q.Collection, &batchAt[i])
 			if errors.Is(err, sql.ErrNoRows) {
 				return environment.ErrReplayUnavailable
 			}
@@ -60,12 +63,17 @@ func (r *reader) compare(ctx context.Context) error {
 				r.page.Gaps = append(r.page.Gaps, s.page.Gaps[:min(8-len(r.page.Gaps), len(s.page.Gaps))]...)
 			}
 		}
+		// Match the ledger's batch order, including the tie-breaker. A
+		// newer device sample alone cannot put a batch after its anchor.
+		r.batchNotNewer = !batchAdvances(a.q.Collection, b.q.Collection, batchAt[0], batchAt[1])
 		return r.compareMembers(ctx, db, a, b)
 	})
 }
 
 func (r *reader) compareMembers(ctx context.Context, db *sql.DB, a, b reader) error {
-	r.keys = slices.Concat(a.keys, b.keys)
+	if r.q.Subject != "" {
+		r.keys = slices.Concat(a.keys, b.keys)
+	}
 	r.digest = a.cursorScope() + "|" + b.cursorScope()
 	r.unrestricted = true
 	r.devices = maps.Clone(a.devices)
@@ -73,6 +81,16 @@ func (r *reader) compareMembers(ctx context.Context, db *sql.DB, a, b reader) er
 	r.page.Collection = b.q.Collection
 	r.page.Evaluation = r.q.After
 	r.page.BeforePolicy, r.page.Policy = a.policy, b.policy
+	r.sameBatch = a.q.Collection == b.q.Collection
+	// Byte-budget retries must use the same authorized view of both sides.
+	// A structural blocker can replace a gap in a full sample on any attempt.
+	return r.fitPage(ctx, func() error {
+		r.page.Gaps = slices.Clone(r.page.Gaps)
+		return r.comparePage(ctx, db, a, b)
+	})
+}
+
+func (r *reader) comparePage(ctx context.Context, db *sql.DB, a, b reader) error {
 	if a.policy != "" && a.policy == b.policy && r.q.Cursor == "" && a.unrestricted && b.unrestricted {
 		healthy, err := allPairsHealthy(ctx, db, r.q.Before, r.q.After)
 		if err != nil || healthy {
@@ -171,6 +189,8 @@ func (r *reader) transitions(ctx context.Context, db *sql.DB, a, b reader) error
 	// Reserve space for envelope metadata and gaps. fitPage still enforces
 	// the actual 48 KiB limit after all evidence references are attached.
 	remaining := 44 << 10
+	r.page.Findings = make([]Finding, 0, min(r.limit, 35))
+	r.page.Evidence = make([]EvidenceRef, 0, 2*cap(r.page.Findings))
 	// The low bit indicates the old-only phase. This avoids materializing
 	// both batches in a UNION and preserves a seek position in either stream.
 	if seq&1 == 0 {
@@ -185,26 +205,19 @@ func (r *reader) transitions(ctx context.Context, db *sql.DB, a, b reader) error
 func (r *reader) transitionPage(ctx context.Context, db *sql.DB, a, b reader, pairs string, cursor int64, remaining *int) error {
 	seq, phase := cursor>>1, cursor&1
 	q := r.q
-	var err error
-	var device string
-	if q.Subject != "" {
-		device, err = r.deviceKey(q.Subject)
-		if err != nil {
-			return err
-		}
-	}
-	rows, err := db.QueryContext(ctx, pairs+transitionBody, q.Before, q.After, a.q.Collection, b.q.Collection, seq, a.selection(), b.selection(), q.VRF, q.VLAN, q.VNI, device, a.policy != "" && a.policy == b.policy, q.Rule)
+	rows, err := r.transitionRows(ctx, db, a, b, pairs, seq)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+	var checks []recoveryCheck
+	var obj objectRow
+	var next int64
+	var rule, sev, old, current, oldID, newID, oldSupport, newSupport, oldProofs, newProofs string
+	var e, f EvidenceRef
+	fields := append([]any{&next}, obj.scan()...)
+	fields = append(fields, &rule, &sev, &old, &current, &e.ObservedAt, &f.ObservedAt, &oldID, &newID, &e.Dimension, &f.Dimension, &e.Quality, &f.Quality, &e.Identity, &f.Identity, &oldSupport, &newSupport, &oldProofs, &newProofs)
 	for rows.Next() {
-		var obj objectRow
-		var next int64
-		var rule, sev, old, current, oldID, newID, oldSupport, newSupport, oldProofs, newProofs string
-		var e, f EvidenceRef
-		fields := append([]any{&next}, obj.scan()...)
-		fields = append(fields, &rule, &sev, &old, &current, &e.ObservedAt, &f.ObservedAt, &oldID, &newID, &e.Dimension, &f.Dimension, &e.Quality, &f.Quality, &e.Identity, &f.Identity, &oldSupport, &newSupport, &oldProofs, &newProofs)
 		if err := rows.Scan(fields...); err != nil {
 			return err
 		}
@@ -240,9 +253,22 @@ func (r *reader) transitionPage(ctx context.Context, db *sql.DB, a, b reader, pa
 			ids = append(ids, r.attach(obj.key, newID, f)...)
 		}
 
+		if t.State == "resolved" {
+			checks = append(checks, recoveryCheck{len(r.page.Findings), after})
+		}
 		r.page.Findings = append(r.page.Findings, Finding{Subject: sub, Rule: rule, Severity: sev, Verdict: current, Historical: history, Transition: t.State, Reason: t.Reason, EvidenceIDs: ids})
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	return checkRecoveries(ctx, db, b.q.Collection, a.q.Collection, checks, func(index int, reason string) {
+		f := &r.page.Findings[index]
+		f.Historical, f.Transition, f.Reason = "resolved", "incomparable", reason
+		r.gap(Gap{Code: "incomparable", Subject: f.Subject.ID, Reason: reason})
+	})
 }
 
 func (r *reader) preview(ctx context.Context, db *sql.DB) error {
@@ -308,7 +334,10 @@ func transitionObservation(obj objectRow, rule, state, at, support, policy strin
 		return nil
 	}
 	stamp, _ := time.Parse(time.RFC3339Nano, at)
-	extra, _ := time.Parse(time.RFC3339Nano, support)
+	var extra time.Time
+	if support != "" {
+		extra, _ = time.Parse(time.RFC3339Nano, support)
+	}
 	return &assess.Observation{DeviceKey: obj.key, Subject: obj.subject, Rule: rule, Policy: policy, Status: state, ObservedAt: stamp, SupportingAt: extra}
 }
 
@@ -327,7 +356,7 @@ func (r *reader) compareObservations(before, after *assess.Observation, oldProof
 		}
 	}
 	historical := assess.ComparePair(before, after)
-	current := historical.Current(r.now, riskMaxAge)
+	current := currentTransition(historical, r.now, r.batchNotNewer)
 	if current.State != historical.State {
 		return current, historical.State, nil
 	}
@@ -348,4 +377,17 @@ func transitionSize(t assess.Transition) int {
 		}
 	}
 	return size
+}
+
+func (r *reader) transitionRows(ctx context.Context, db *sql.DB, a, b reader, pairs string, seq int64) (*sql.Rows, error) {
+	q := r.q
+	var err error
+	var device string
+	if q.Subject != "" {
+		device, err = r.deviceKey(q.Subject)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return db.QueryContext(ctx, pairs+transitionBody, q.Before, q.After, a.q.Collection, b.q.Collection, seq, a.selection(), b.selection(), q.VRF, q.VLAN, q.VNI, device, a.policy != "" && a.policy == b.policy, q.Rule)
 }

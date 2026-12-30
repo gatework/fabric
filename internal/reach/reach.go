@@ -6,7 +6,7 @@
 //
 // Two endpoints in the same VNI are bridged. Endpoints in different VNIs
 // of one VRF are routed through the anycast gateway and the VRF's L3VNI.
-// Different VRFs do not meet inside the fabric. A failing hop names the
+// Inter-VRF routing and external policies require separate proof. A failing hop names the
 // break; a hop whose evidence was not collected is unknown, never healthy.
 //
 // The package performs no I/O.
@@ -113,8 +113,8 @@ type Trace struct {
 	ModeCode    string     `json:"mode_code"`
 	VerdictCode string     `json:"verdict_code"`
 	L3VNI       fabric.VNI `json:"l3vni,omitempty"`
-	// Spines are the spines both VTEPs reach over healthy uplinks: the
-	// underlay ECMP set.
+	// Spines are common healthy uplinks. RIB and hardware forwarding
+	// decisions cannot be deduced from topology alone.
 	Spines  []string         `json:"spines,omitempty"`
 	Hops    []Hop            `json:"hops"`
 	Verdict topology.Verdict `json:"verdict"`
@@ -163,12 +163,14 @@ func (f Fabric) TraceIn(from, to string, src, dst endpoint.Scope) (Trace, error)
 	h := &hops{}
 	h.access("去程", sa, a)
 	h.segment("去程", sa, a, t)
-	if t.Mode == ModeUnknown {
+	if a.Region != b.Region {
+		h.add("去程", "跨 Fabric", topology.VerdictUnknown, "两端分别位于 "+a.Region+" 和 "+b.Region+"，没有跨域转发证据", "分别检查两个 Fabric 的边界路由")
+	} else if t.Mode == ModeUnknown {
 		h.add("去程", "转发模式", topology.VerdictUnknown, "无法确定两端是否共享二层网络或路由域", "核对两端的 VLAN、VNI 和网关 VRF")
 	}
 	if t.Mode == ModeSeparated {
-		h.add("去程", "VRF", topology.VerdictFail, fmt.Sprintf("源在 VRF %s，目的在 VRF %s，fabric 内不互通", dash(t.From.VRF), dash(t.To.VRF)),
-			"跨 VRF 流量须经 border 的 VRF 间路由泄露或防火墙；核对策略是否允许")
+		h.add("去程", "VRF", topology.VerdictUnknown, fmt.Sprintf("源在 VRF %s，目的在 VRF %s，尚未验证跨 VRF 路由", dash(t.From.VRF), dash(t.To.VRF)),
+			"核对路由导入、边界路由及防火墙策略")
 	}
 	if t.Mode == ModeBridged || t.Mode == ModeRouted {
 		h.overlay("去程", f, sa, a, b, t.Mode)
@@ -222,7 +224,7 @@ func (f Fabric) end(query string, scope endpoint.Scope) (End, error) {
 	if res.Status == "ambiguous" || res.Status == "conflict" {
 		return End{}, fmt.Errorf("%w: %s, specify region and VRF", ErrAmbiguous, query)
 	}
-	if len(res.Attached) == 0 && scope.VRF != "" && len(f.Index.Lookup(query).Attached) > 0 {
+	if len(res.Attached) == 0 && scope.VRF != "" && len(f.Index.LookupScoped(query, endpoint.Scope{Region: scope.Region, VLAN: scope.VLAN, VNI: scope.VNI}).Attached) > 0 {
 		return End{}, fmt.Errorf("%w: %s in %s", ErrIncomplete, query, scope.VRF)
 	}
 	if len(res.Attached) == 0 {
@@ -298,6 +300,9 @@ func attachment(l endpoint.Location) string {
 func mode(a, b End) Mode {
 	switch {
 	case a.Switch == b.Switch && a.VLAN != 0 && a.VLAN == b.VLAN:
+		if a.VRF != b.VRF || a.VNI != b.VNI {
+			return ModeUnknown
+		}
 		return ModeLocal
 	case a.VNI != 0 && a.VNI == b.VNI:
 		if a.VRF != b.VRF {
@@ -367,8 +372,8 @@ func (h *hops) segment(dir string, sw *device.Switch, e End, t Trace) {
 		return
 	}
 	step := fmt.Sprintf("网关 %s Vlan%d", e.Switch, e.VLAN)
-	if sw.Config == nil {
-		h.add(dir, step, topology.VerdictUnknown, "未采集运行配置", "")
+	if !sw.Configured() {
+		h.add(dir, step, topology.VerdictUnknown, "缺少完整运行配置", "")
 		return
 	}
 	name := fmt.Sprintf("Vlan%d", e.VLAN)
@@ -403,12 +408,20 @@ func (h *hops) segment(dir string, sw *device.Switch, e End, t Trace) {
 
 func (h *hops) vni(dir string, sw *device.Switch, vni fabric.VNI, layer, domain string) {
 	step := fmt.Sprintf("%sVNI %d %s", layer, vni, sw.Name)
+	if vni == 0 {
+		h.add(dir, step, topology.VerdictUnknown, "缺少 VNI 映射", "")
+		return
+	}
 	if !sw.Has(device.DimNVEVNIs) {
 		h.add(dir, step, topology.VerdictUnknown, "未采集 NVE VNI 表", "")
 		return
 	}
-	for _, v := range sw.State.NVEVNIs {
+	for i, v := range sw.State.NVEVNIs {
 		if v.VNI == vni {
+			if slices.ContainsFunc(sw.State.NVEVNIs[i+1:], func(row device.NVEVNI) bool { return row.VNI == vni }) {
+				h.add(dir, step, topology.VerdictUnknown, "同一 VNI 匹配多行，无法唯一核实", "")
+				return
+			}
 			if v.Layer == "" || v.Domain == "" {
 				h.add(dir, step, topology.VerdictUnknown, "缺少 VNI 层级或所属域", "")
 			} else if v.Layer != layer || v.Domain != domain {
@@ -501,8 +514,12 @@ func (h *hops) nvePeer(dir string, sw *device.Switch, vtep string) {
 		h.add(dir, step, topology.VerdictUnknown, "未采集 NVE 对端表", "")
 		return
 	}
-	for _, p := range sw.State.NVEPeers {
+	for i, p := range sw.State.NVEPeers {
 		if p.Peer == vtep {
+			if slices.ContainsFunc(sw.State.NVEPeers[i+1:], func(row device.NVEPeer) bool { return row.Peer == vtep }) {
+				h.add(dir, step, topology.VerdictUnknown, "同一 NVE 对端匹配多行，无法唯一核实", "")
+				return
+			}
 			if p.Up {
 				h.add(dir, step, topology.VerdictOK, "Up "+p.Uptime, "")
 			} else {
@@ -515,7 +532,7 @@ func (h *hops) nvePeer(dir string, sw *device.Switch, vtep string) {
 }
 
 // underlay verifies both VTEPs keep healthy uplinks and returns the
-// spines both reach: the ECMP set.
+// common spines as topology candidates, independent of installed routes.
 func (h *hops) underlay(f Fabric, region, a, b string) []string {
 	if a == b {
 		return nil
@@ -548,13 +565,13 @@ func (h *hops) underlay(f Fabric, region, a, b string) []string {
 		}
 	}
 	if len(both) == 0 {
-		h.add("底层", step, topology.VerdictFail, "两端没有共同可达的 spine", "恢复上行冗余")
+		h.add("底层", step, topology.VerdictUnknown, "未找到共同健康上联，其他转发路径待核", "核对两端到对端 VTEP 的路由")
 		return nil
 	}
-	v, ev := topology.VerdictOK, fmt.Sprintf("经 %s（ECMP %d 条）；上行 %d/%d 与 %d/%d", strings.Join(both, "、"), len(both), ua.Healthy, ua.Declared, ub.Healthy, ub.Declared)
+	v, ev := topology.VerdictOK, fmt.Sprintf("共同健康上联 %s（%d 条候选），上行 %d/%d 与 %d/%d", strings.Join(both, "、"), len(both), ua.Healthy, ua.Declared, ub.Healthy, ub.Declared)
 	hint := ""
 	if ua.Redundancy.AtRisk() || ub.Redundancy.AtRisk() {
-		hint = "路径可用，但有一端已失去上行冗余"
+		hint = "至少一端已失去上行冗余"
 	}
 	h.add("底层", step, v, ev, hint)
 	return both

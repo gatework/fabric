@@ -45,8 +45,8 @@ func TestSheetReservesCablesAndBundleNumbers(t *testing.T) {
 	t.Parallel()
 	in, _ := setup(t)
 	a, b := cabledSwitch(leafA, 2, 8, 10), cabledSwitch(leafB, 2, 8)
-	a.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.12", VirtualPeerLink: "10.0.0.12"}
-	b.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.11", VirtualPeerLink: "10.0.0.11"}
+	a.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.12", VirtualPeerLink: "10.0.0.12", VirtualPeerLinkSource: "10.0.0.11"}
+	b.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.11", VirtualPeerLink: "10.0.0.11", VirtualPeerLinkSource: "10.0.0.12"}
 	// A dangling member and a different Po using vPC 2 both claim numbers.
 	a.Config.Interfaces["Ethernet1/45"] = device.Interface{Kind: device.KindEthernet, ChannelGroup: 1}
 	b.Config.Interfaces["port-channel55"] = device.Interface{Kind: device.KindPortChannel, VPC: 2}
@@ -200,12 +200,17 @@ func TestQuickVPCCrossChecksPeerIdentity(t *testing.T) {
 	if _, _, err := provision.Apply(in, sheet, obs); err == nil || !strings.Contains(err.Error(), "domain") {
 		t.Fatalf("missing vPC configuration: %v", err)
 	}
-	a.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.22", VirtualPeerLink: "10.0.0.12"}
-	b.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.11", VirtualPeerLink: "10.0.0.11"}
+	a.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.22", VirtualPeerLink: "10.0.0.12", VirtualPeerLinkSource: "10.0.0.11"}
+	b.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.11", VirtualPeerLink: "10.0.0.11", VirtualPeerLinkSource: "10.0.0.12"}
 	if _, _, err := provision.Apply(in, sheet, obs); err == nil || !strings.Contains(err.Error(), "keepalive") {
 		t.Fatalf("wrong peer address: %v", err)
 	}
 	a.Config.VPC.KeepaliveDest = b.Mgmt.String()
+	a.Config.VPC.VirtualPeerLinkSource = ""
+	if _, _, err := provision.Apply(in, sheet, obs); !errors.Is(err, provision.ErrNotFound) {
+		t.Fatalf("virtual peer without a source admitted: %v", err)
+	}
+	a.Config.VPC.VirtualPeerLinkSource = "10.0.0.11"
 	a.State.VPC.PeerOK = false
 	if _, _, err := provision.Apply(in, sheet, obs); !errors.Is(err, provision.ErrNotFound) {
 		t.Fatalf("unestablished peer accepted: %v", err)
@@ -228,7 +233,7 @@ func TestQuickVPCCrossChecksPeerIdentity(t *testing.T) {
 	pair.PeerLink, pair.PortChannel = fabric.PeerLinkPhysical, 99
 	for i, peer := range []*device.Switch{a, b} {
 		pair.Members[i].PeerLinkPorts = []string{"Eth1/48"}
-		peer.Config.VPC.VirtualPeerLink = ""
+		peer.Config.VPC.VirtualPeerLink, peer.Config.VPC.VirtualPeerLinkSource = "", ""
 		peer.State.VPC.VirtualPeerLink = false
 		peer.State.VPC.PeerLinks = []device.VPCLink{{Port: "Po99", Up: true}}
 		peer.Config.Interfaces["port-channel99"] = device.Interface{Kind: device.KindPortChannel, PeerLink: true}

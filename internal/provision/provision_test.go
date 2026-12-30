@@ -198,8 +198,8 @@ func TestAssignVPCBundle(t *testing.T) {
 	t.Parallel()
 	in, _ := setup(t)
 	a, b := cabledSwitch(leafA, 2), cabledSwitch(leafB, 2)
-	a.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.12", VirtualPeerLink: "10.0.0.12"}
-	b.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.11", VirtualPeerLink: "10.0.0.11"}
+	a.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.12", VirtualPeerLink: "10.0.0.12", VirtualPeerLinkSource: "10.0.0.11"}
+	b.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.11", VirtualPeerLink: "10.0.0.11", VirtualPeerLinkSource: "10.0.0.12"}
 	for _, sw := range []*device.Switch{a, b} {
 		sw.Config.VLANs[101] = device.VLAN{VNI: 10101}
 		sw.Config.VLANs[300] = device.VLAN{VNI: 10300}

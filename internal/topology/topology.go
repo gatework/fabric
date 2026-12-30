@@ -194,16 +194,39 @@ func NeighborName(id string) string {
 
 type portKey struct{ sw, port string }
 
+// A local port can have repeated advertisements or conflicting neighbors.
+// Only a single distinct endpoint can confirm a declared link.
+type cdpIndex map[portKey][]Adjacency
+
+func (cdp cdpIndex) normalize() {
+	for k, rows := range cdp {
+		if len(rows) < 2 {
+			continue
+		}
+		slices.SortFunc(rows, func(a, b Adjacency) int {
+			return cmp.Or(cmp.Compare(a.Neighbor, b.Neighbor), cmp.Compare(a.RemotePort, b.RemotePort))
+		})
+		cdp[k] = slices.Compact(rows)
+	}
+}
+
+func conflictDetail(rows []Adjacency) string {
+	names := make([]string, len(rows))
+	for i, row := range rows {
+		names[i] = row.Neighbor + " " + row.RemotePort
+	}
+	return fmt.Sprintf("%s %s 的 CDP 邻接冲突，需核对 %s", rows[0].Switch, rows[0].Port, strings.Join(names, "、"))
+}
+
 // Run audits a region.
 func Run(r *fabric.Region, switches []*device.Switch) Audit {
 	a := Audit{Region: r.Name, Cells: map[string]State{}}
 	byName := map[string]*device.Switch{}
-	cdp := map[portKey]Adjacency{}
-	ev := &evidenceSet{byName: byName, ports: ports{}, ospf: adjacencies{}}
+	cdp := cdpIndex{}
+	ev := &evidenceSet{byName: byName, ports: ports{}, ospf: device.IndexOSPF(r, switches)}
 	for _, sw := range switches {
 		byName[sw.Name] = sw
 		indexPorts(sw, ev.ports)
-		indexOSPF(sw, ev.ospf)
 		if !sw.Has(device.DimCDP) {
 			continue
 		}
@@ -211,9 +234,11 @@ func Run(r *fabric.Region, switches []*device.Switch) Audit {
 			remote, _ := device.CanonicalInterface(n.RemotePort)
 			local, _ := device.CanonicalInterface(n.LocalPort)
 			adj := Adjacency{Switch: sw.Name, Port: local, Neighbor: NeighborName(n.DeviceID), RemotePort: remote}
-			cdp[portKey{sw.Name, local}] = adj
+			k := portKey{sw.Name, local}
+			cdp[k] = append(cdp[k], adj)
 		}
 	}
+	cdp.normalize()
 	declared := map[portKey]bool{}
 	for _, original := range r.Links {
 		l := *original
@@ -254,19 +279,23 @@ func linkName(x, y fabric.LinkEnd) string {
 	return fmt.Sprintf("%s %s ↔ %s %s", x.Switch, x.Interface, y.Switch, y.Interface)
 }
 
-func check(l *fabric.Link, byName map[string]*device.Switch, cdp map[portKey]Adjacency) LinkCheck {
+func check(l *fabric.Link, byName map[string]*device.Switch, cdp cdpIndex) LinkCheck {
 	c := LinkCheck{A: l.A, B: l.B, Name: linkName(l.A, l.B)}
 	seenA, seenB := has(byName, l.A.Switch), has(byName, l.B.Switch)
-	adjA, okA := cdp[portKey{l.A.Switch, l.A.Interface}]
-	adjB, okB := cdp[portKey{l.B.Switch, l.B.Interface}]
+	a := cdp[portKey{l.A.Switch, l.A.Interface}]
+	b := cdp[portKey{l.B.Switch, l.B.Interface}]
 	switch {
-	case okA && (adjA.Neighbor != l.B.Switch || adjA.RemotePort != l.B.Interface):
-		c.State, c.Detail = StateMiscabled, fmt.Sprintf("%s %s 实际连接 %s %s", l.A.Switch, l.A.Interface, adjA.Neighbor, adjA.RemotePort)
-	case okB && (adjB.Neighbor != l.A.Switch || adjB.RemotePort != l.A.Interface):
-		c.State, c.Detail = StateMiscabled, fmt.Sprintf("%s %s 实际连接 %s %s", l.B.Switch, l.B.Interface, adjB.Neighbor, adjB.RemotePort)
-	case okA && okB:
+	case len(a) > 1:
+		c.State, c.Detail = StateMiscabled, conflictDetail(a)
+	case len(b) > 1:
+		c.State, c.Detail = StateMiscabled, conflictDetail(b)
+	case len(a) == 1 && (a[0].Neighbor != l.B.Switch || a[0].RemotePort != l.B.Interface):
+		c.State, c.Detail = StateMiscabled, fmt.Sprintf("%s %s 实际连接 %s %s", l.A.Switch, l.A.Interface, a[0].Neighbor, a[0].RemotePort)
+	case len(b) == 1 && (b[0].Neighbor != l.A.Switch || b[0].RemotePort != l.A.Interface):
+		c.State, c.Detail = StateMiscabled, fmt.Sprintf("%s %s 实际连接 %s %s", l.B.Switch, l.B.Interface, b[0].Neighbor, b[0].RemotePort)
+	case len(a) == 1 && len(b) == 1:
 		c.State = StateOK
-	case seenA && seenB && !okA && !okB:
+	case seenA && seenB && len(a) == 0 && len(b) == 0:
 		c.State, c.Detail = StateMissing, "两端 CDP 均未看到对端"
 	case seenA && seenB:
 		c.State, c.Detail = StateMissing, "仅一端 CDP 看到对端"
@@ -322,7 +351,7 @@ func ospfOf(i device.Interface) string {
 }
 
 // undeclared reports VTEP–spine adjacencies on ports no link declares.
-func undeclared(r *fabric.Region, cdp map[portKey]Adjacency, declared map[portKey]bool) []LinkCheck {
+func undeclared(r *fabric.Region, cdp cdpIndex, declared map[portKey]bool) []LinkCheck {
 	var out []LinkCheck
 	keys := make([]portKey, 0, len(cdp))
 	for k := range cdp {
@@ -330,15 +359,19 @@ func undeclared(r *fabric.Region, cdp map[portKey]Adjacency, declared map[portKe
 	}
 	slices.SortFunc(keys, func(x, y portKey) int { return cmp.Or(cmp.Compare(x.sw, y.sw), cmp.Compare(x.port, y.port)) })
 	for _, k := range keys {
-		adj := cdp[k]
-		local, ok1 := r.Switch(k.sw)
-		remote, ok2 := r.Switch(adj.Neighbor)
-		if !ok1 || !ok2 || !local.Role.VTEP() || remote.Role != fabric.RoleSpine || declared[k] {
+		local, ok := r.Switch(k.sw)
+		if !ok || !local.Role.VTEP() || declared[k] {
 			continue
 		}
-		x := fabric.LinkEnd{Switch: k.sw, Interface: k.port}
-		y := fabric.LinkEnd{Switch: adj.Neighbor, Interface: adj.RemotePort}
-		out = append(out, LinkCheck{A: x, B: y, Name: linkName(x, y), State: StateUndeclared, Detail: "CDP 可见但意图未声明"})
+		for _, adj := range cdp[k] {
+			remote, ok := r.Switch(adj.Neighbor)
+			if !ok || remote.Role != fabric.RoleSpine {
+				continue
+			}
+			x := fabric.LinkEnd{Switch: k.sw, Interface: k.port}
+			y := fabric.LinkEnd{Switch: adj.Neighbor, Interface: adj.RemotePort}
+			out = append(out, LinkCheck{A: x, B: y, Name: linkName(x, y), State: StateUndeclared, Detail: "CDP 可见但意图未声明"})
+		}
 	}
 	return out
 }

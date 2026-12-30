@@ -191,11 +191,14 @@ func vpcHead(v *device.VPCStatus, key, val string) {
 
 func parseInterfaces(ctx context.Context, st *device.State, text string) *result {
 	r := &result{}
-	st.Interfaces = []device.InterfaceStatus{}
-	counts := map[string]int{}
+	capacity := rowCapacity(text)
+	st.Interfaces = make([]device.InterfaceStatus, 0, capacity)
+	counts := make(map[string]int, capacity)
+	var fields []string
 	for line := range showLines(ctx, text) {
 		t := strings.TrimSpace(line.Text)
-		f := strings.Fields(t)
+		fields = slices.AppendSeq(fields[:0], strings.FieldsSeq(t))
+		f := fields
 		if t == "" || dashes(t) {
 			continue
 		}

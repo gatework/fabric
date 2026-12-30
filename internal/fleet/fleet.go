@@ -64,6 +64,7 @@ type LoadOptions struct {
 	// Without a declared topology, select the historical site and device
 	// before opening member files. Legacy unnamed members need their config.
 	ObservedRegion, ObservedSwitch string
+	SecondRegion                   string // destination region when both ends of a path are constrained
 	// SubnetBits groups switches into regions by management prefix when
 	// there is no intent.
 	SubnetBits int
@@ -304,7 +305,7 @@ func (opt LoadOptions) includesMember(id snapshotIdentity) bool {
 	if opt.Scope != nil && !opt.Scope[d.Mgmt] || opt.Selector != nil && !opt.Selector.MayMatchKnown(d, id.aliases...) {
 		return false
 	}
-	if opt.ObservedRegion != "" && unmanagedRegion(d, opt.SubnetBits) != opt.ObservedRegion {
+	if region := unmanagedRegion(d, opt.SubnetBits); opt.ObservedRegion != "" && region != opt.ObservedRegion && (opt.SecondRegion == "" || region != opt.SecondRegion) {
 		return false
 	}
 	return opt.ObservedSwitch == "" || d.Name == "" || d.Name == opt.ObservedSwitch

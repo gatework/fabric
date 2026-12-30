@@ -1,5 +1,7 @@
 # fabric
 
+[多 Fabric 值班手册](docs/duty.md)覆盖终端定位、路径、邻接、分布式网关、IPv4 点查及 MCP 交接。
+
 固定批次的 AI 运维入口见[原子操作目录](docs/atomic-operations.md)与[审核登记、版本迁移及回退](docs/atomic-v3.md)。
 
 ## Gatework 目录布局 v4
@@ -138,6 +140,10 @@ fabric collect --environment lab --select 192.0.2.11 --dimension configuration -
 `check`、`backup` 和 `status` 可用 `--fail-on high` 在高危及以上发现时返回 3，证据不完整时优先返回 1。`--severity` 控制检查报告显示的级别。采集并发由环境的 `collect.modules.fabric.parallel` 覆盖根默认值。命令行 `--parallel` 可临时调整，仍受共享上限和宿主限制。用 `fabric collect --all --kind runtime --dry-run --json` 查看计划及运行配置依赖。`fabric collect --all --max-age 5m` 可复用同一环境、设备和逻辑视图上完整且未超过五分钟的已存观测；缺少有效观测时才采集该设备。默认重新采集。环境开启按需复用时，运行态默认有效 2 小时，配置默认有效 48 小时，MAC 与 MAC/IP 表默认有效 30 分钟。整批依赖取最短有效期。`fabric diff --environment lab --from SNAPSHOT_ID` 用旧快照与环境已存观测比较，使用 `--snapshot CURRENT_ID` 可固定两端。联机检查的 `--region`、`--switch` 在建立会话前限制目标。每次采集的输出目录包含 `collection.json`，记录各目标的完成状态。
 
 `fabric collect --all --json` 返回 `result.collection_id`。私有环境库按设备保存 `gatework.observation.v2`，供 SWTele 按该 ID 读取。投影记录每个维度对应的原始命令序号和观察时间，保留缺失、失败以及配置已确认该功能未启用的区别。重复命令以最后一次响应为准。公开位置索引与私有投影复用同一次解码。
+
+新采集使用 Fabric 私有投影 5 和规则 `fabric.operational.v6`。旧库保留原判定和原 ID，重建只在已核验的副本上逐批显式执行。详见[风险历史与重建步骤](docs/risk-history.md)。`risk compare` 保留两批之间的变化，另按后一批之前的历史核对恢复条件。只有 `risk scan` 能核销风险。各项恢复证据都要在 15 分钟内，且分别晚于本次未结风险对应的最新失败。该门槛独立于缓存复用时长。缺少依据时保持待核。
+
+按 IP 查找终端时，同区域同 VRF 的多 MAC 宣告会报告冲突，跨 VRF 复用请限定查询范围。双归还要求同一桥域、两端 vPC 成员和活动 VLAN 均可核实。虚拟 peer-link 的两个端点须互为源和目的，配置逻辑口时还要看到唯一匹配的 Up 行。
 
 意图示例见 [testdata/intent.yaml](testdata/intent.yaml)，整体设计见 [docs/design.md](docs/design.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
 

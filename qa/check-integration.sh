@@ -7,6 +7,18 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/fabric-integration.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 tmp=$(cd "$tmp" && pwd -P)
+# A local standards checkout is a tool dependency, not a second module
+# under audit. Build its tools before selecting the one-module workspace.
+if [ -n "${STANDARDS_DIR:-}" ]; then
+    if [ -z "${STDSYNC:-}" ]; then
+        GOWORK=off "$go" -C "$STANDARDS_DIR" build -o "$tmp/stdsync" ./cmd/stdsync
+        export STDSYNC="$tmp/stdsync"
+    fi
+    if [ -z "${ARCHCHECK:-}" ]; then
+        GOWORK=off "$go" -C "$STANDARDS_DIR" build -o "$tmp/archcheck" ./cmd/archcheck
+        export ARCHCHECK="$tmp/archcheck"
+    fi
+fi
 export GOWORK="$tmp/go.work"
 unset FABRIC_CORPUS FABRIC_SYNTH_OUT
 # archcheck expects "go list -m" to identify just the module being audited.

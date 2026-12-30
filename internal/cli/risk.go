@@ -47,18 +47,40 @@ func newRisk(e env) *cobra.Command {
 
 func newEvidence(e env) *cobra.Command {
 	root := &cobra.Command{Use: "evidence", Short: "查询固定批次的对象、事实、关系与证据"}
-	for _, action := range []string{"reference.list", "baseline.evaluate", "baseline.explain", "intent.drift", "region.evaluate", "capacity.inspect", "bgp.peer", "ospf.neighbor", "interface.inspect", "portchannel.inspect", "path.trace", "maintenance.assess", "collection.quality", "retry.review", "evidence.gaps", "object.resolve", "fact.list", "relation.list", "evidence.explain", "endpoint.attachments", "segment.inspect", "vpc.inspect", "evpn.route", "nve.peer", "diagnose", "change.preview"} {
-		root.AddCommand(insightCommand(e, strings.TrimPrefix(action, "evidence."), action))
+	for _, route := range app.InsightRoutes() {
+		if !strings.HasPrefix(route.Action, "risk.") {
+			root.AddCommand(insightCommand(e, strings.TrimPrefix(route.Action, "evidence."), route.Action))
+		}
 	}
 	return root
+}
+
+func insightMetadata(name, action string) *cobra.Command {
+	c := &cobra.Command{Use: name, Short: insightHelp(action), Args: cobra.NoArgs}
+	switch action {
+	case "route.receipts":
+		c.Long = "离线检索已有的 IPv4 路由点查回执，可按 VRF 和区域过滤。须显式授权 --allow-field ip 并配置身份密钥。回执只证明 IP RIB 观测。"
+		c.Example = "  fabric evidence route.receipts --ip 192.0.2.8 --vrf default --allow-field ip --json"
+	case "route.lookup":
+		c.Long = "先用 fabric evidence route.receipts 检索同一地址和 VRF 的点查回执。使用其 collection_id 查询，须显式授权 --allow-field ip，结果不能证明硬件转发。"
+		c.Example = "  fabric evidence route.lookup --collection-id ID --ip 192.0.2.8 --vrf default --allow-field ip --json"
+	case "risk.list":
+		c.Long = "按固定采集批次查询风险与缺证，不启动扫描。需要 --collection-id。使用 netops evidence fabric.collections --limit 5 查询可选批次。"
+		c.Example = "  fabric risk list --collection-id BATCH --limit 10 --json"
+	case "risk.recheck":
+		c.Long = "按评估 ID、规则和对象离线复核一条风险，仅读取已归档证据，不连接设备、不核销。只有 risk scan 写入结论。"
+		c.Example = "  fabric risk recheck --before OLD_EVAL --after NEW_EVAL --rule-id RULE --subject-id SUBJECT"
+	}
+	ncli.SetCommandScope(c, "offline_read", "environment")
+	ncli.SetResultSchema(c, fmt.Sprintf("fabric.%s.v%d", action, app.InsightVersion(action)))
+	return c
 }
 
 func insightCommand(e env, name, action string) *cobra.Command {
 	var q app.InsightRequest
 	var key string
 	var fields []string
-	c := &cobra.Command{Use: name, Short: "离线查询 fabric." + action, Args: cobra.NoArgs}
-	ncli.SetResultSchema(c, fmt.Sprintf("fabric.%s.v%d", action, app.InsightVersion(action)))
+	c := insightMetadata(name, action)
 	f := c.Flags()
 	f.StringVar(&key, "identity-key-file", "", "独立的私有身份密钥文件")
 	f.StringSliceVar(&fields, "allow-field", nil, "允许指定明文字段 ip、mac、hostname 或 interface_description")
@@ -69,6 +91,10 @@ func insightCommand(e env, name, action string) *cobra.Command {
 			return err
 		}
 		q.Environment = name
+		layout := bootstrap.Env{App: "fabric", Home: e.home, Environ: e.environ}
+		if err := q.BindRoutePolicy(c.Context(), layout, action); err != nil {
+			return err
+		}
 		grants := map[string]bool{}
 		for _, field := range fields {
 			if !op.IsIdentityField(field) {
@@ -76,12 +102,15 @@ func insightCommand(e env, name, action string) *cobra.Command {
 			}
 			grants[field] = true
 		}
+		if (action == "route.receipts" || action == "route.lookup") && !grants["ip"] {
+			return fmt.Errorf("fabric: 路由证据须显式授权 --allow-field ip: %w", op.ErrDenied)
+		}
 		if key == "" {
 			key = identityFile(e, path)
 		}
 		caller, err := app.LocalCaller(name, key, grants)
 		if err != nil {
-			return fmt.Errorf("fabric: 请指定 --identity-key-file 或先执行 risk scan: %w", err)
+			return fmt.Errorf("fabric: 请用 --identity-key-file 指定已有的身份密钥，或配置 GATEWORK_IDENTITY_KEY_FILE: %w", err)
 		}
 		ctx := app.WithRiskLogger(c.Context(), ncli.OperationLogger(c.Context()))
 		page, err := app.ReadInsight(op.WithCaller(ctx, caller), path, action, q)
@@ -138,6 +167,16 @@ func bindInsightFlags(c *cobra.Command, action string, q *app.InsightRequest) {
 		switch field {
 		case "fields":
 			f.StringSliceVar(&q.Fields, "fields", nil, "指定多个事实属性")
+		case "layer":
+			f.StringVar(&q.Layer, "layer", "", "网络层次")
+			ncli.SetChoices(f.Lookup("layer"), "underlay", "overlay")
+		case "protocol":
+			f.StringVar(&q.Protocol, "protocol", "", "邻接协议，bgp 仅指 BGP EVPN")
+			ncli.SetChoices(f.Lookup("protocol"), "cdp", "ospf", "bgp", "nve", "vpc")
+		case "issues":
+			f.BoolVar(&q.Issues, "issues", false, "明细仅显示异常、差异与缺证，保留总览")
+		case "failures_only":
+			f.BoolVar(&q.FailuresOnly, "failures-only", false, "明细仅显示已确认异常，保留总览")
 		case "vlan":
 			f.IntVar(&q.VLAN, "vlan", 0, "VLAN")
 		case "vni":
@@ -152,6 +191,13 @@ func bindInsightFlags(c *cobra.Command, action string, q *app.InsightRequest) {
 	required, _ := schema["required"].([]string)
 	for _, field := range required {
 		_ = c.MarkFlagRequired(strings.ReplaceAll(field, "_", "-"))
+	}
+	if action == "peers.inspect" || action == "gateway.inspect" {
+		c.MarkFlagsMutuallyExclusive("issues", "failures-only")
+	}
+	if action == "endpoint.lookup" {
+		c.MarkFlagsOneRequired("ip", "mac")
+		c.MarkFlagsMutuallyExclusive("ip", "mac")
 	}
 	if action == "object.resolve" {
 		c.MarkFlagsMutuallyExclusive("ip", "mac", "name")
@@ -319,4 +365,13 @@ func scheduledRisk(path, name string, spec job.Spec, full bool) job.Job {
 		}
 		return summary, nil
 	}}
+}
+
+func insightHelp(action string) string {
+	for _, route := range app.InsightRoutes() {
+		if action == route.Action {
+			return route.Description
+		}
+	}
+	return "离线查询 fabric." + action
 }

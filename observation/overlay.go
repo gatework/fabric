@@ -164,13 +164,14 @@ func (o *Overlay) project(sw *device.Switch, ev map[evidence.Dimension]Evidence)
 // A single healthy member cannot establish dual homing if the domain is
 // inconsistent, or if the running configuration names a different bundle.
 func activeMembers(cfg *device.Config, status *device.VPCStatus) []VPCMember {
-	if cfg.VPC == nil || status.DomainHealth(cfg) != device.VPCReady {
+	if status.DomainHealth(cfg) != device.VPCReady || status.MemberBindingHealth(cfg) != device.VPCReady {
 		return nil
 	}
 	var members []VPCMember
 	for _, m := range status.Members {
-		if m.ID > 0 && m.Forwarding() && cfg.Interfaces[m.Port].VPC == m.ID {
-			members = append(members, VPCMember{ID: m.ID, Port: m.Port})
+		if m.Forwarding() {
+			port, _ := device.CanonicalInterface(m.Port)
+			members = append(members, VPCMember{ID: m.ID, Port: port})
 		}
 	}
 	return members

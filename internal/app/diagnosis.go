@@ -71,7 +71,7 @@ func normalizeSelection(action string, q *InsightRequest, c op.Caller) error {
 	if val == "" {
 		return nil
 	}
-	if action != "object.resolve" || len(val) != len(q.MAC)+len(q.IP)+len(q.Name) || len(val) > 253 || strings.TrimSpace(val) != val {
+	if (action != "object.resolve" && action != "endpoint.lookup" && action != "route.lookup" && action != "route.receipts") || len(val) != len(q.MAC)+len(q.IP)+len(q.Name) || len(val) > 253 || strings.TrimSpace(val) != val {
 		return op.ErrArguments
 	}
 	if !c.Fields[perm] {
@@ -89,7 +89,10 @@ func normalizeSelection(action string, q *InsightRequest, c op.Caller) error {
 		if err != nil || ip.Zone() != "" {
 			return op.ErrArguments
 		}
-		q.IP = ip.String()
+		if (action == "route.lookup" || action == "route.receipts") && !ip.Is4() {
+			return op.ErrArguments
+		}
+		q.IP = ip.Unmap().String()
 	}
 	return nil
 }

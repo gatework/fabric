@@ -253,6 +253,9 @@ func leaf(rep *Report, a topology.Audit, byName map[string]*device.Switch) {
 		rep.PeerIssues = peerIssues(a, peer, rep.Peer)
 		verifyDomain(rep, sw, pair.Domain)
 		verifyDomain(rep, peer, pair.Domain)
+		if peer != nil && sw.Configured() && peer.Configured() && sw.Config.VPC.PairHealth(peer.Config.VPC) == device.VPCFailed {
+			rep.Blockers = append(rep.Blockers, "双端 vPC 域、peer-link 模式或虚拟链路端点不匹配")
+		}
 	}
 	var standby device.Memberships
 	if peer != nil {
@@ -298,15 +301,16 @@ func verifyDomain(rep *Report, side *device.Switch, domain int) {
 		return
 	}
 	v := side.State.VPC
-	switch v.DomainHealth(side.Config) {
-	case device.VPCUnknown:
-		rep.Missing = append(rep.Missing, side.Name+" 的 vPC peer-link 配置与运行证据")
-	case device.VPCFailed:
-		rep.Blockers = append(rep.Blockers, side.Name+" 的 vPC 域或 peer-link 异常")
-	case device.VPCReady:
-		if v.DomainID != domain || !v.ReadyForChange(side.Config) {
-			rep.Blockers = append(rep.Blockers, side.Name+" 的 vPC 域或本地成员冗余未通过复核")
-		}
+	link, members := v.DomainHealth(side.Config), v.MemberBindingHealth(side.Config)
+	if link == device.VPCUnknown || members == device.VPCUnknown {
+		rep.Missing = append(rep.Missing, side.Name+" 的 vPC peer-link 或成员配置与运行证据")
+	}
+	// An independent missing row cannot clear a known forwarding failure.
+	switch {
+	case link == device.VPCFailed || members == device.VPCFailed || v != nil && v.DomainID > 0 && v.DomainID != domain:
+		rep.Blockers = append(rep.Blockers, side.Name+" 的 vPC 域、peer-link 或成员绑定异常")
+	case v != nil && v.DomainID > 0 && slices.ContainsFunc(v.Members, func(m device.VPCMember) bool { return !m.Forwarding() }):
+		rep.Blockers = append(rep.Blockers, side.Name+" 的 vPC 本地成员冗余未通过复核")
 	}
 }
 
@@ -385,7 +389,11 @@ func peerIssues(a topology.Audit, peer *device.Switch, name string) []string {
 // canTakeOver verifies every forwarding VLAN of this port on both legs.
 // A confirmed failure takes precedence over missing data on another VLAN.
 func canTakeOver(sw, peer *device.Switch, domain int, p Port) (active, known bool) {
-	known = len(p.VLANs) != 0
+	pair := sw.Config.VPC.PairHealth(peer.Config.VPC)
+	if pair == device.VPCFailed {
+		return false, true
+	}
+	known = pair == device.VPCReady && len(p.VLANs) != 0
 	for _, n := range p.VLANs {
 		if n < int(fabric.MinVLAN) || n > int(fabric.MaxVLAN) {
 			known = false

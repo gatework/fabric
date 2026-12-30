@@ -23,20 +23,29 @@ func endpointAddress(text string) (string, bool) {
 	if err != nil || addr.Zone() != "" {
 		return "", false
 	}
+	// ParseAddr requires canonical dotted decimal for IPv4. Keep that text
+	// directly in dense forwarding tables, but still unmap IPv4-in-IPv6.
+	plainIPv4 := addr.Is4()
 	addr = addr.Unmap()
 	if addr.IsUnspecified() || addr.IsMulticast() {
 		return "", false
+	}
+	if plainIPv4 {
+		return text, true
 	}
 	return addr.String(), true
 }
 
 func parseNVEPeers(ctx context.Context, st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
-	st.NVEPeers = []device.NVEPeer{}
-	counts := map[string]int{}
+	capacity := rowCapacity(text)
+	st.NVEPeers = make([]device.NVEPeer, 0, capacity)
+	counts := make(map[string]int, capacity)
+	var fields []string
 	for line := range showLines(ctx, text) {
 		t := strings.TrimSpace(line.Text)
-		f := strings.Fields(t)
+		fields = slices.AppendSeq(fields[:0], strings.FieldsSeq(t))
+		f := fields
 		switch {
 		case t == "" || dashes(t):
 		case strings.HasPrefix(t, "Interface") && strings.Contains(t, "Peer-IP"):
@@ -77,8 +86,9 @@ var nveVNIRow = regexp.MustCompile(`^(nve\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+
 
 func parseNVEVNIs(ctx context.Context, st *device.State, text string) *result {
 	r := &result{empty: blank(text)}
-	st.NVEVNIs = []device.NVEVNI{}
-	counts := map[fabric.VNI]int{}
+	capacity := rowCapacity(text)
+	st.NVEVNIs = make([]device.NVEVNI, 0, capacity)
+	counts := make(map[fabric.VNI]int, capacity)
 	legend := true
 	for line := range showLines(ctx, text) {
 		t := strings.TrimSpace(line.Text)

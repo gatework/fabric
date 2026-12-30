@@ -15,7 +15,7 @@ import (
 func TestRulesUpgradePreservesEvidenceAndPriorEvaluation(t *testing.T) {
 	t.Parallel()
 	ctx := testCaller(t, "owner", false)
-	const oldPolicy = "fabric.test.prior"
+	const oldPolicy = "fabric.operational.v5"
 	root := t.TempDir()
 	at := time.Now().UTC().Add(-time.Minute)
 	m := member(t, 0, "Down", at, false)

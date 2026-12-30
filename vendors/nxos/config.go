@@ -29,20 +29,18 @@ func ParseConfig(ctx context.Context, text string) (*device.Config, error) {
 	if !utf8.ValidString(text) {
 		return nil, fmt.Errorf("%w: invalid UTF-8", ErrMalformed)
 	}
-	content, err := parse.New(ctx, text, configLimits)
-	if err != nil {
-		return nil, capture.ParseError("nxos: configuration", err)
-	}
 	cfg := device.NewConfig()
-	cfg.Fingerprint = string(evidence.DigestString(fingerprintText(text)))
 	cfg.Management.DomainLookup = true
 	p := configParser{cfg: cfg}
-	p.parse(content)
-	if err := ctx.Err(); err != nil {
+	if err := p.parse(ctx, text); err != nil {
 		return nil, capture.ParseError("nxos: configuration", err)
 	}
 	if p.malformed {
 		return nil, fmt.Errorf("%w: invalid overlay configuration", ErrMalformed)
+	}
+	cfg.Fingerprint = string(evidence.DigestString(fingerprintText(text)))
+	if err := ctx.Err(); err != nil {
+		return nil, capture.ParseError("nxos: configuration", err)
 	}
 	return cfg, nil
 }
@@ -54,13 +52,22 @@ type configParser struct {
 	infra     *set.Builder[uint16] // nil until the first valid infra-vlans clause
 }
 
-func (p *configParser) parse(content *parse.Content) {
-	for _, n := range buildTree(content) {
-		p.top(n)
+// Configuration needs a single forward pass. Apply the same physical line
+// and byte limits as parse.New without retaining its index and raw digest.
+func (p *configParser) parse(ctx context.Context, text string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(text) > configLimits.MaxBytes {
+		return &parse.LimitError{Resource: "bytes", Limit: configLimits.MaxBytes, Observed: len(text)}
+	}
+	if err := walkBlocks(ctx, text, p.top); err != nil {
+		return err
 	}
 	if p.infra != nil {
 		p.cfg.NVEInfraVLANs = new(p.infra.Build())
 	}
+	return ctx.Err()
 }
 
 func (p *configParser) unparsed(n *node) {

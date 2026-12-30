@@ -57,10 +57,10 @@ func pair(keepalive bool) (*fabric.Region, topology.Audit, []*device.Switch) {
 	l2 := &device.Switch{Name: "L2", Role: fabric.RoleLeaf}
 	l2.State.VPC = &device.VPCStatus{DomainID: 1, PeerOK: true, KeepaliveOK: keepalive, KeepaliveStatus: "peer is not reachable", ConsistencyOK: true,
 		PerVLANConsistent: true, Type2Consistent: true, VirtualPeerLink: true, Members: []device.VPCMember{{ID: 10, Port: "Po10", Consistent: true, Up: true, VLANs: "100-101"}}}
-	l1.Config.VPC = &device.VPCDomain{ID: 1, VirtualPeerLink: "192.0.2.2"}
+	l1.Config.VPC = &device.VPCDomain{ID: 1, VirtualPeerLink: "192.0.2.2", VirtualPeerLinkSource: "192.0.2.1"}
 	l1.Config.VLANs = map[fabric.VLAN]device.VLAN{100: {VNI: 10100}}
 	l2.Config = l1.Config.Clone()
-	l2.Config.VPC.VirtualPeerLink = "192.0.2.1"
+	l2.Config.VPC.VirtualPeerLink, l2.Config.VPC.VirtualPeerLinkSource = "192.0.2.1", "192.0.2.2"
 	l2.State.PortChannels = slices.Clone(l1.State.PortChannels)
 	v := *l2.State.VPC
 	v.Members = slices.Clone(v.Members)
@@ -360,5 +360,110 @@ func TestTakeoverRequiresMatchingRoutingOwner(t *testing.T) {
 		if err != nil || rep.Verdict != tc.want || len(rep.Takeover) != 2 || rep.Takeover[1].VRF != "PROD" {
 			t.Fatalf("domain=%q state=%q standby %+v %v", tc.domain, tc.state, rep, err)
 		}
+	}
+}
+
+func TestMissingVirtualSourceCannotProveTakeover(t *testing.T) {
+	t.Parallel()
+	r, a, sws := pairWithVNI(true)
+	sws[1].Config.VPC.VirtualPeerLinkSource = ""
+	rep, err := maintenance.Assess(r, a, sws, "L1")
+	_, dual := rep.Endpoints()
+	if err != nil || rep.Verdict != maintenance.VerdictUnknown || dual != 0 || len(rep.Missing) == 0 {
+		t.Fatalf("unverified takeover verdict %v dual %d missing %v err %v", rep.Verdict, dual, rep.Missing, err)
+	}
+}
+
+func TestMaintenancePeerConsistency(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		edit func(*device.Switch)
+		want maintenance.Verdict
+	}{
+		{"different endpoints", func(s *device.Switch) { s.Config.VPC.VirtualPeerLink = "192.0.2.9" }, maintenance.VerdictBlocked},
+		{"missing binding", func(s *device.Switch) { s.Config.Interfaces["port-channel13"] = device.Interface{VPC: 13} }, maintenance.VerdictUnknown},
+		{"missing binding and down member", func(s *device.Switch) {
+			s.Config.Interfaces["port-channel13"] = device.Interface{VPC: 13}
+			s.State.VPC.Members[0].Up = false
+		}, maintenance.VerdictBlocked},
+		{"missing endpoint and inconsistent member", func(s *device.Switch) {
+			s.Config.VPC.VirtualPeerLinkSource = ""
+			s.State.VPC.Members[0].Consistent = false
+		}, maintenance.VerdictBlocked},
+		{"missing endpoint", func(s *device.Switch) { s.Config.VPC.VirtualPeerLinkSource = "" }, maintenance.VerdictUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, a, sws := pairWithVNI(true)
+			tc.edit(sws[1])
+			rep, err := maintenance.Assess(r, a, sws, "L1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, dual := rep.Endpoints()
+			if rep.Verdict != tc.want || dual != 0 {
+				t.Errorf("got verdict %s, dual=%d, blockers=%v, missing=%v; want %s, dual=0", rep.Verdict, dual, rep.Blockers, rep.Missing, tc.want)
+			}
+		})
+	}
+}
+
+func TestKnownMemberFailureBlocksWithNoLearnedHosts(t *testing.T) {
+	t.Parallel()
+	r, a, sws := pairWithVNI(true)
+	sws[0].State.MACs = nil
+	sws[1].Config.Interfaces["port-channel13"] = device.Interface{VPC: 13}
+	sws[1].State.VPC.Members[0].Up = false
+	rep, err := maintenance.Assess(r, a, sws, "L1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Verdict != maintenance.VerdictBlocked || len(rep.Blockers) == 0 || len(rep.Missing) == 0 {
+		t.Errorf("verdict=%s blockers=%v missing=%v", rep.Verdict, rep.Blockers, rep.Missing)
+	}
+}
+
+func TestPhysicalPeerLinkAndMemberEvidence(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		edit func(*device.VPCStatus)
+		want maintenance.Verdict
+	}{
+		{"up", func(*device.VPCStatus) {}, maintenance.VerdictRisky},
+		{"missing link", func(v *device.VPCStatus) { v.PeerLinks = nil }, maintenance.VerdictUnknown},
+		{"missing member", func(v *device.VPCStatus) { v.Members = nil }, maintenance.VerdictUnknown},
+		{"missing link and down member", func(v *device.VPCStatus) {
+			v.PeerLinks = nil
+			v.Members[0].Up = false
+		}, maintenance.VerdictBlocked},
+		{"missing link VLANs and excluded member VLAN", func(v *device.VPCStatus) {
+			v.PeerLinks[0].VLANs = ""
+			v.Members[0].VLANs = "200"
+		}, maintenance.VerdictBlocked},
+		{"missing member and excluded link VLAN", func(v *device.VPCStatus) {
+			v.Members = nil
+			v.PeerLinks[0].VLANs = "200"
+		}, maintenance.VerdictBlocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, a, sws := pairWithVNI(true)
+			for _, sw := range sws {
+				sw.Config.VPC = &device.VPCDomain{ID: 1}
+				sw.Config.Interfaces["port-channel20"] = device.Interface{PeerLink: true}
+				sw.State.VPC.VirtualPeerLink = false
+				sw.State.VPC.PeerLinks = []device.VPCLink{{Port: "Po20", Up: true, VLANs: "100"}}
+			}
+			tc.edit(sws[1].State.VPC)
+			rep, err := maintenance.Assess(r, a, sws, "L1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Verdict != tc.want || (len(rep.DualHomed) > 0) != (tc.want == maintenance.VerdictRisky) {
+				t.Errorf("got %s dual=%d blockers=%v missing=%v, want %s", rep.Verdict, len(rep.DualHomed), rep.Blockers, rep.Missing, tc.want)
+			}
+		})
 	}
 }
