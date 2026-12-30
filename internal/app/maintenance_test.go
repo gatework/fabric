@@ -17,7 +17,7 @@ import (
 func TestMaintenanceCurrentVerdictUsesCommandTimes(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	const fiveMinutes = 5 * time.Minute
+	const runtimeWindow = 5 * time.Minute
 	for _, test := range []struct {
 		name      string
 		dimension evidence.Dimension
@@ -28,8 +28,8 @@ func TestMaintenanceCurrentVerdictUsesCommandTimes(t *testing.T) {
 		{"configuration outside runtime window", device.DimConfig, riskMaxAge, ""},
 		{"configuration expired", device.DimConfig, riskMaxAge + 1, "maintenance_evidence_stale"},
 		{"future", device.DimMACs, -1, "maintenance_evidence_stale"},
-		{"exact window", device.DimMACs, fiveMinutes, ""},
-		{"runtime skew", device.DimMACs, fiveMinutes + 1, "runtime_clock_skew"},
+		{"exact window", device.DimMACs, runtimeWindow, ""},
+		{"runtime skew", device.DimMACs, runtimeWindow + 1, "runtime_clock_skew"},
 		{"no time", device.DimMACs, 0, "maintenance_evidence_missing"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
