@@ -37,6 +37,7 @@ type oneRequest struct {
 }
 
 type onePublication struct {
+	Scope      string   `json:"scope"`
 	Source     string   `json:"source_collection_id"`
 	Collection string   `json:"collection_id,omitempty"`
 	Subject    string   `json:"subject_id"`
@@ -153,7 +154,7 @@ func (q *oneRequest) collect(ctx context.Context, s scope, d nd.Device, reg *op.
 			return nil, err
 		}
 	}
-	out := onePublication{Source: q.Collection, Collection: id, Subject: q.Subject, Dimensions: q.Dimensions}
+	out := onePublication{Scope: "single_device_only", Source: q.Collection, Collection: id, Subject: q.Subject, Dimensions: q.Dimensions}
 	status := "ok"
 	issues := []obj{}
 	refs := []string{}

@@ -64,6 +64,11 @@ func newPath(e env) *cobra.Command {
 
 func renderPath(cmd *cobra.Command, e env, args []string, fleet *inventory.Fleet, src, dst endpoint.Scope, asJSON bool) error {
 	degraded := fleet.ReadFailed || fleet.RuntimeSkewed() || slices.ContainsFunc(fleet.Freshness, degradedLocationSource)
+	if !asJSON {
+		if err := resolvePathDomains(e, fleet, args, &src, &dst); err != nil {
+			return err
+		}
+	}
 	t, err := assure.PathFabric(fleet).TraceIn(args[0], args[1], src, dst)
 	switch {
 	case errors.Is(err, reach.ErrIncomplete), errors.Is(err, reach.ErrAmbiguous), errors.Is(err, reach.ErrNotFound):
@@ -94,6 +99,11 @@ func renderPath(cmd *cobra.Command, e env, args []string, fleet *inventory.Fleet
 			return err
 		}
 	} else {
+		detail, _ := cmd.Flags().GetBool("detail")
+		if !detail && len(t.Hops) > 5 {
+			_ = term.Printf(e.stdout, "路径检查  %s  共 %d 步，使用 --detail 查看全部检查\n", workflowText(t.VerdictCode), len(t.Hops))
+			t.Hops = traceHighlights(t.Hops)
+		}
 		printTrace(e.stdout, t)
 	}
 	if t.Verdict == topology.VerdictUnknown {
@@ -127,6 +137,12 @@ func printTrace(w io.Writer, t reach.Trace) {
 		core = fmt.Sprintf("══ %s ══▶ %s（候选 %d）══▶", seg, strings.Join(t.Spines, " | "), len(t.Spines))
 	}
 	switch {
+	case t.BranchSummary != nil:
+		header := *t.BranchSummary
+		if t.Verdict != header.Verdict {
+			header = t.Hops[len(t.Hops)-1]
+		}
+		_ = term.Printf(w, "%s [%s] → %s [%s]  %s · %s\n", endLabel(a), a.Region, endLabel(b), b.Region, header.Step, header.Evidence)
 	case a.Region != b.Region:
 		_ = term.Printf(w, "%s [%s/%s]  ?  [%s/%s] %s\n", endLabel(a), a.Region, a.Switch, b.Region, b.Switch, endLabel(b))
 	case t.Mode == reach.ModeLocal || a.Switch == b.Switch:
@@ -161,4 +177,52 @@ func printTrace(w io.Writer, t reach.Trace) {
 		_ = term.Printf(w, "结论：✓ 双向路径模型内检查通过（%s）\n", t.Mode)
 	}
 	_ = term.Printf(w, "范围  基于接入、L2RIB 与拓扑证据。未核实实际选路、硬件转发及 ACL 和防火墙策略。MTU 仅核对配置。\n")
+}
+
+// Retain the last step for the overall branch or evidence downgrade.
+func traceHighlights(hops []reach.Hop) []reach.Hop {
+	var highlights []reach.Hop
+	for _, h := range hops[:len(hops)-1] {
+		if h.Verdict != topology.VerdictOK || h.Hint != "" {
+			highlights = append(highlights, h)
+			if len(highlights) == 4 {
+				break
+			}
+		}
+	}
+	return append(highlights, hops[len(hops)-1])
+}
+
+func selectDomain(e env, res endpoint.GroupedResult, scope endpoint.Scope) (endpoint.Scope, bool, error) {
+	if len(res.Groups) < 2 || len(res.Groups) > 12 || e.linked || e.operatorNetwork != "" || !interactiveTerminal(e) {
+		return scope, false, nil
+	}
+	for i, g := range res.Groups {
+		if err := term.Printf(e.stderr, "  %d  %s  %s  VRF %s  VNI %d  VLAN %d\n", i+1, term.SingleLine(res.Query), term.SingleLine(g.Region), term.SingleLine(g.VRF), g.VNI, g.VLAN); err != nil {
+			return scope, false, err
+		}
+	}
+	n, err := promptSelection(e, len(res.Groups))
+	if n == 0 || err != nil {
+		return scope, false, err
+	}
+	g := res.Groups[n-1]
+	scope.Region, scope.VRF, scope.VNI = g.Region, g.VRF, g.VNI
+	if g.VNI == 0 {
+		scope.VLAN = g.VLAN
+	}
+	return scope, true, nil
+}
+
+func resolvePathDomains(e env, fleet *inventory.Fleet, args []string, src, dst *endpoint.Scope) error {
+	if e.linked || e.operatorNetwork != "" || !interactiveTerminal(e) {
+		return nil
+	}
+	index := assure.Endpoints(fleet)
+	for i, scope := range []*endpoint.Scope{src, dst} {
+		if _, err := groupedLocation(e, index, args[i], scope, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }

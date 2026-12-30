@@ -5,12 +5,46 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gatework/fabric/operator"
 	"github.com/gatework/netops/v2/evidence"
 )
+
+func TestResourceOperations(t *testing.T) {
+	t.Parallel()
+	names := []string{"assign", "network.add", "network.remove", "tenant.add", "switch.add", "switch.remove", "port.release"}
+	found := 0
+	for _, op := range operator.OperationsForEnvironment("lab", t.TempDir()) {
+		name := strings.TrimSuffix(strings.TrimPrefix(op.ID, "fabric."), ".save")
+		if !slices.Contains(names, name) {
+			continue
+		}
+		found++
+		save := strings.HasSuffix(op.ID, ".save")
+		flags := op.InputSchema["properties"].(map[string]any)
+		required, _ := op.InputSchema["required"].([]string)
+		if save != slices.Contains(op.Route, "--save") || save != slices.Contains(required, "revision") || save != slices.Contains(required, "confirm") || save != (flags["confirm"] != nil) || save != (flags["idempotency-key"] != nil) || save != (op.Effect == "plan+save") || !save && op.Effect != "read" || flags["save"] != nil {
+			t.Fatalf("invalid %s contract %v %v %v", op.ID, op.Route, op.Effect, op.InputSchema)
+		}
+		if name == "assign" {
+			for _, key := range []string{"network", "server", "dual", "vpc-domain", "plane", "region", "tenant", "vlan", "snapshot"} {
+				if flags[key] == nil {
+					t.Errorf("%s missing %q", op.ID, key)
+				}
+			}
+			schema, err := json.Marshal(op.OutputSchema)
+			if err != nil || !bytes.Contains(schema, []byte("recommendation")) || !bytes.Contains(schema, []byte("handoff")) {
+				t.Fatalf("missing recommendation %s %v", schema, err)
+			}
+		}
+	}
+	if found != 2*len(names) {
+		t.Fatalf("found %d resource routes", found)
+	}
+}
 
 func TestResourceIntentAuthorityAndNativeOutput(t *testing.T) {
 	home, artifacts := t.TempDir(), t.TempDir()
@@ -78,17 +112,27 @@ func TestResourceIntentAuthorityAndNativeOutput(t *testing.T) {
 		t.Fatalf("unexpected preview: %s", result)
 	}
 	revision := string(evidence.DigestOf(original))
-	draft["revision"] = revision
+	draft["revision"], draft["confirm"] = revision, revision
 	run("lab", "tenant.add.save", draft, false)
-	run("lab", "network.remove.save", map[string]any{"region": "dc1", "vlan": 65536 + 200, "revision": revision}, false)
+	run("lab", "network.remove.save", map[string]any{"region": "dc1", "vlan": 65536 + 200, "revision": revision, "confirm": revision}, false)
 	change := map[string]any{"region": "dc1", "name": "NEW"}
 	result, _ := run("lab", "network.add", change, true)
-	var preview struct{ Revision string }
+	var preview struct {
+		Revision      string
+		PreviewDigest string `json:"preview_digest"`
+	}
 	if err := json.Unmarshal(result, &preview); err != nil || preview.Revision != revision {
 		t.Fatalf("preview returned wrong revision: %s", result)
 	}
 	run("lab", "network.add.save", change, false)
 	change["revision"] = preview.Revision
+	run("lab", "network.add.save", change, false)
+	change["confirm"] = revision
+	changed, _ := run("lab", "network.add.save", change, false)
+	if !bytes.Contains(changed, []byte("preview_changed")) {
+		t.Fatalf("missing drift refusal %s", changed)
+	}
+	change["confirm"] = preview.PreviewDigest
 	run("other", "network.add.save", change, false)
 	if _, err := os.Stat(formal + ".bak"); !os.IsNotExist(err) || !bytes.Equal(read(formal), original) {
 		t.Fatal("a preview or refused save modified the formal intent")
@@ -100,11 +144,13 @@ func TestResourceIntentAuthorityAndNativeOutput(t *testing.T) {
 	}
 	first := read(formal)
 	var saved, replay struct {
-		Request   string `json:"request_id"`
-		Digest    string `json:"intent_digest"`
-		Committed bool   `json:"committed"`
+		PreviewDigest string `json:"preview_digest"`
+		Confirmed     bool
+		Request       string `json:"request_id"`
+		Digest        string `json:"intent_digest"`
+		Committed     bool   `json:"committed"`
 	}
-	if err := json.Unmarshal(result, &saved); err != nil || saved.Request == "" || !saved.Committed {
+	if err := json.Unmarshal(result, &saved); err != nil || saved.Request == "" || !saved.Committed || !saved.Confirmed || saved.PreviewDigest != preview.PreviewDigest {
 		t.Fatalf("missing save receipt %s", result)
 	}
 	result, _ = run("lab", "network.add.save", change, true)
@@ -116,7 +162,7 @@ func TestResourceIntentAuthorityAndNativeOutput(t *testing.T) {
 	current := string(evidence.DigestOf(first))
 	edited := append(bytes.Clone(first), []byte("\n# revised by operator\n")...)
 	write(formal, edited)
-	result, _ = run("lab", "assign.save", map[string]any{"switch": "DC1-LEF01", "port": "Eth1/8", "vlans": "100", "revision": current}, false)
+	result, _ = run("lab", "assign.save", map[string]any{"switch": "DC1-LEF01", "port": "Eth1/8", "vlans": "100", "revision": current, "confirm": preview.PreviewDigest}, false)
 	if !bytes.Contains(result, []byte("intent_changed")) || !bytes.Equal(read(formal), edited) || !bytes.Equal(read(formal+".bak"), original) {
 		t.Fatalf("stale assignment changed the formal intent or backup: %s", result)
 	}

@@ -14,7 +14,7 @@ func TestRollbackPlanUsageMatchesCLI(t *testing.T) {
 		for _, item := range ops {
 			if item.ID == "fabric.change.rollback_plan" {
 				found = true
-				if item.Usage != strings.Join(item.Route, " ") || item.Usage != "fabric change --plan --rollback-from EXECUTION_ID --switch IP" {
+				if item.Usage != strings.Join(item.Route, " ") || item.Usage != "fabric change --plan --save-plan --live --rollback-from EXECUTION_ID --switch IP" {
 					t.Errorf("rollback usage %q disagrees with CLI route %q", item.Usage, item.Route)
 				}
 			}
@@ -75,5 +75,33 @@ func TestLinkedApplyExposesOnlyHumanHandoff(t *testing.T) {
 		if !found {
 			t.Fatal("missing human handoff")
 		}
+	}
+}
+
+func TestChangePlanRoutesKeepPreviewAndSaveSeparate(t *testing.T) {
+	t.Parallel()
+	want := map[string]struct{ permission, route string }{
+		"fabric.change.plan_preview":  {"plan", "fabric change --plan"},
+		"fabric.change.plan":          {"plan+save", "fabric change --plan --save-plan"},
+		"fabric.change.rollback_plan": {"verify+plan+save", "fabric change --plan --save-plan --live --rollback-from EXECUTION_ID --switch IP"},
+	}
+	for _, item := range OperationsForEnvironment("lab", t.TempDir()) {
+		if item.ID == "fabric.change.apply" && (strings.Contains(item.Usage, "--apply") || !strings.Contains(item.Usage, "--show PLAN_ID")) {
+			t.Errorf("handoff bypasses review: %q", item.Usage)
+		}
+		expect, ok := want[item.ID]
+		if !ok {
+			continue
+		}
+		delete(want, item.ID)
+		permission, scope := item.ManagedAccess()
+		fields, _ := item.InputSchema["properties"].(map[string]any)
+		if permission != expect.permission || item.Effect != permission || scope != "environment" || item.Usage != expect.route ||
+			fields["save-startup"] == nil || fields["save"] != nil || fields["save-plan"] != nil || fields["live"] != nil {
+			t.Errorf("%s got %q %s/%s fields=%v", item.ID, item.Usage, permission, scope, fields)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing routes: %v", want)
 	}
 }

@@ -257,7 +257,7 @@ func TestNoReadyTakeoverWithSkewedObservations(t *testing.T) {
 	}
 	r.gap(Gap{Code: "runtime_clock_skew"})
 	steps := r.maintenanceSteps(maintenance.Report{Verdict: maintenance.VerdictReady})
-	if r.page.Review.Verdict != "unknown" || steps[2].Item != "takeover" || steps[2].Status != "unknown" {
+	if r.page.Review.Verdict != "unknown" || r.page.Review.SampledCode != "ready" || r.page.Review.CurrentCode != "unknown" || steps[2].Item != "takeover" || steps[2].Status != "unknown" {
 		t.Fatal(r.page.Review, steps)
 	}
 }

@@ -61,7 +61,7 @@ func newDiff(e env) *cobra.Command {
 					return err
 				}
 			} else {
-				printDiff(e.stdout, rep, from, verbose || only != "")
+				printDiff(cmd, e.stdout, rep, verbose || only != "")
 			}
 			if readErr != nil {
 				return readErr
@@ -83,7 +83,7 @@ func newDiff(e env) *cobra.Command {
 	return c
 }
 
-func printDiff(w io.Writer, r delta.Report, from string, detail bool) int {
+func printDiff(cmd *cobra.Command, w io.Writer, r delta.Report, detail bool) int {
 	changed := r.Changed()
 	stateKnown, configChanged, stateChanged, presence := 0, 0, 0, 0
 	for _, s := range r.Switches {
@@ -134,7 +134,9 @@ func printDiff(w io.Writer, r delta.Report, from string, detail bool) int {
 			printSwitchDiff(w, s)
 		}
 	} else {
-		_ = term.Printf(w, "\n下一步：fabric diff --from %s --switch <名称> 查看明细 · -v 列出全部\n", from)
+		if ids := cmd.Flags().Lookup("from").Annotations["gatework.dev/snapshot-id"]; len(ids) == 1 {
+			_ = term.Printf(w, "\n下一步  %s  查看明细，追加 -v 列出全部\n", nextCommand(cmd, "diff", "--from", ids[0], "--switch", changed[0].Name))
+		}
 	}
 	return len(changed)
 }

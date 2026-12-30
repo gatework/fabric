@@ -208,27 +208,24 @@ func collectPoint(c *cobra.Command, e env, q app.RouteQuery, dry bool) error {
 	if err != nil {
 		return err
 	}
-	targets := slices.DeleteFunc(inv.All(), func(d device.Device) bool { return !q.Matches(d) })
-	if len(targets) != 1 || strings.TrimSpace(targets[0].Name) == "" {
+	intentPath, _ := ctx.Value(routeIntentKey{}).(string)
+	intent, err := bootstrap.ReadIntent(ctx, intentPath)
+	if err != nil {
+		return err
+	}
+	d, area, ok := q.SelectPoint(intent, inv.All())
+	if !ok || strings.TrimSpace(d.Name) == "" {
 		return fmt.Errorf("%w: --switch 与 --fabric 须唯一匹配有主机名的 NX-OS 设备", ncli.ErrUsage)
 	}
+	targets := []device.Device{d}
 	if err := authorizeCollection(ctx, targets); err != nil {
 		return err
 	}
 	if err := collection.ValidateTargets(ctx, targets); err != nil {
 		return err
 	}
-	d := targets[0]
 	if dry {
-		cmd, err := nxos.IPRouteCommand(q.IP, q.VRF)
-		if err != nil {
-			return err
-		}
-		if jsonRequested(c) {
-			return writeJSON(c, map[string]any{"targets": targets, "ip": q.IP, "vrf": q.VRF, "commands": []string{nxos.RunningConfig, cmd}, "dry_run": true})
-		}
-		_, err = fmt.Fprintf(c.OutOrStdout(), "预览 · %s %s · 单台只读，未连接设备\n  %s\n  %s\n", d.Site, d.Name, nxos.RunningConfig, cmd)
-		return err
+		return previewPoint(c, q, d, area)
 	}
 	ctx, finish, err := nboot.BeginRefresh(ctx, profile, "fabric", 1, false)
 	if err != nil {
@@ -256,4 +253,17 @@ func collectPoint(c *cobra.Command, e env, q app.RouteQuery, dry bool) error {
 		return exit(ExitIncomplete, "点查回显不完整，已保存本次回执")
 	}
 	return nil
+}
+
+func previewPoint(c *cobra.Command, q app.RouteQuery, d device.Device, area string) error {
+
+	cmd, err := nxos.IPRouteCommand(q.IP, q.VRF)
+	if err != nil {
+		return err
+	}
+	if jsonRequested(c) {
+		return writeJSON(c, map[string]any{"targets": []device.Device{d}, "region": area, "ip": q.IP, "vrf": q.VRF, "commands": []string{nxos.RunningConfig, cmd}, "dry_run": true})
+	}
+	_, err = fmt.Fprintf(c.OutOrStdout(), "预览 · %s %s · 单台只读，未连接设备\n  %s\n  %s\n", area, d.Name, nxos.RunningConfig, cmd)
+	return err
 }

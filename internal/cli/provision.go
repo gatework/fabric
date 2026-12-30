@@ -26,23 +26,26 @@ import (
 // changeFlags are shared by every intent-changing command.
 type changeFlags struct {
 	idempotency string
+	confirm     string
 	intent      string
 	revision    string
 	snapshot    string
 	output      string
-	dryRun      bool
+	save        bool
 	record      recordFlags
 }
 
 func (f *changeFlags) bind(c *cobra.Command) {
-	f.bindInputs(c)
-	c.Flags().BoolVar(&f.dryRun, "dry-run", false, "只显示变更，不写意图与计划")
-}
-
-func (f *changeFlags) bindInputs(c *cobra.Command) {
-	c.Flags().StringVar(&f.intent, "intent", "", "意图文件（就地更新，旧版本保存为 .bak）")
-	c.Flags().StringVar(&f.idempotency, "idempotency-key", "", "保存请求唯一键，重试时保持不变")
+	c.Args = cobra.NoArgs
+	c.Short += "（默认预览）"
+	c.Flags().Bool("dry-run", false, "显式预览，不更新意图或计划（默认行为）")
+	c.Flags().BoolVar(&f.save, "save", false, "按预览版本保存本地意图及计划，不执行设备变更")
+	c.MarkFlagsMutuallyExclusive("save", "dry-run")
+	ncli.SetFlagContract(c.Flags().Lookup("save"), ncli.FlagContract{Requires: []string{"revision", "confirm"}, Effect: "plan+save"})
+	c.Flags().StringVar(&f.intent, "intent", "", "预览用意图文件，显式保存时保留原文件 .bak")
+	c.Flags().StringVar(&f.idempotency, "idempotency-key", "", "保存请求唯一键，脚本保存必填，重试时保持不变")
 	c.Flags().StringVar(&f.revision, "revision", "", "预览回执中的意图文件 SHA-256；文件改变时拒绝保存")
+	c.Flags().StringVar(&f.confirm, "confirm", "", "预览回执的 preview_digest，确认同一资源申请，仅用于本地保存")
 	c.Flags().StringVar(&f.snapshot, "snapshot", "", "固定快照 ID：校验现网冲突，并为受影响的交换机生成计划")
 	c.Flags().StringVarP(&f.output, "output", "o", "plans", "旧选项，计划位置由环境管理")
 	_ = c.MarkFlagRequired("intent")
@@ -100,7 +103,10 @@ func intentSaveError(cmd *cobra.Command, err error) error {
 
 func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) error {
 	var k review.SaveKey
-	if !f.dryRun {
+	if err := f.validateMode(cmd, e); err != nil {
+		return err
+	}
+	if f.save {
 		key, replayed, err := f.submission(cmd, e, nil)
 		if replayed || err != nil {
 			return err
@@ -143,19 +149,18 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 		}
 		return err
 	}
-	if f.dryRun {
+	preview, err := f.checkPreview(cmd, e, file, rec, nil, out)
+	if err != nil {
+		return err
+	}
+	if !f.save {
 		if machine {
-			return f.writeResult(cmd, out, review.ProvisionReceipt{Revision: file.revision})
+			return f.writeResult(cmd, out, preview)
 		}
-		_, _ = fmt.Fprintln(e.stdout, "\n预览模式：意图与计划均未写入。")
-		return nil
+		return printSaveHint(cmd, e.stdout, preview, string(snapshotDigest(f.snapshot)), provisionHandoff(cmd, out, preview))
 	}
-	bundle := out.Bundle
-	if bundle != nil && len(bundle.Items) == 0 {
-		bundle = nil
-	}
-	receipt, err := review.SaveProvisionFor(cmd.Context(), k, file.path, f.planRoot(cmd), file.original, out.Intent, bundle)
-	if err := e.finishProvision(cmd, receipt, err); err != nil {
+	receipt, err := f.saveConfirmed(cmd, e, k, file, out)
+	if err != nil || receipt.Replayed {
 		return err
 	}
 	if machine {
@@ -164,14 +169,21 @@ func (f *changeFlags) run(cmd *cobra.Command, e env, req provision.Request) erro
 	path := receipt.Path
 	_, _ = fmt.Fprintf(e.stdout, "\n意图已更新：%s（旧版本 %s.bak）\n", f.intent, file.path)
 	if path != "" {
-		_, _ = fmt.Fprintf(e.stdout, "计划 %s 已写入 %s\n下发：fabric change --apply %s --confirm %s\n", bundle.ID, path, bundle.ID, bundle.ID)
+		_, _ = fmt.Fprintf(e.stdout, "计划 %s 已写入 %s\n", receipt.PlanID, path)
 	}
-	return nil
+	return printProvisionHandoff(e.stdout, provisionHandoff(cmd, out, receipt))
 }
 
 func (f *changeFlags) writeResult(cmd *cobra.Command, out *review.Provisioned, r review.ProvisionReceipt) error {
 	doc := map[string]any{
-		"changes": out.Result, "dry_run": f.dryRun, "saved": r.Saved, "plan_path": r.Path, "unobserved": out.Unobserved, "revision": r.Revision,
+		"changes": out.Result, "dry_run": !f.save, "saved": r.Saved, "plan_path": r.Path, "unobserved": out.Unobserved, "revision": r.Revision,
+		"handoff": provisionHandoff(cmd, out, r),
+	}
+	if r.PreviewDigest != "" {
+		doc["preview_digest"], doc["confirmed"] = r.PreviewDigest, r.Confirmed
+	}
+	if id := snapshotDigest(f.snapshot); id.Valid() {
+		doc["snapshot"] = id
 	}
 	if r.Committed {
 		doc["request_id"] = r.RequestID
@@ -226,7 +238,7 @@ func newNetwork(e env) *cobra.Command {
 	var gateway string
 	add := &cobra.Command{
 		Use:   "add",
-		Short: "新增分布式网关：VLAN + L2VNI + anycast 网关，默认下发到区域内全部 VTEP",
+		Short: "新增分布式网关：VLAN + L2VNI + anycast 网关，默认范围为区域内全部 VTEP",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := validateNetworkIDs(vlan, vni); err != nil {
 				return err
@@ -496,7 +508,7 @@ func printFreePorts(w io.Writer, name string, free []provision.FreePort) {
 				quiet = append(quiet, p.Interface)
 			}
 		default:
-			reserved = append(reserved, p.Interface+" "+p.Status)
+			reserved = append(reserved, p.Interface+" "+p.Status+"（"+targetReason(p.Reason)+"）")
 		}
 	}
 	_, _ = fmt.Fprintf(w, "%s：可直接分配 %d 个，已接入未纳管 %d 个，已预留或证据不足的端口 %d 个\n", name, len(quiet), len(connected), len(reserved))

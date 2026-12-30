@@ -15,8 +15,9 @@ import (
 
 // SaveKey identifies a single submission. Only digests are persisted.
 type SaveKey struct {
-	ID    evidence.Digest
-	Input evidence.Digest
+	ID            evidence.Digest
+	Input         evidence.Digest
+	PreviewDigest string `json:"preview_digest,omitempty"`
 }
 
 // NewSaveKey binds the caller's key to the environment and the semantic inputs.
@@ -81,6 +82,10 @@ func SavedProvision(ctx context.Context, intent, plans string, k SaveKey) (Provi
 		return ProvisionReceipt{}, false, ErrSaveConflict
 	}
 	r := saved.Receipt
+	if r.PreviewDigest != k.PreviewDigest || saved.Key.PreviewDigest != k.PreviewDigest ||
+		r.Confirmed != (r.PreviewDigest != "") || r.Confirmed && !evidence.Digest(r.PreviewDigest).Valid() {
+		return ProvisionReceipt{}, false, ErrTampered
+	}
 	if !evidence.Digest(r.Revision).Valid() || !evidence.Digest(r.IntentDigest).Valid() {
 		return ProvisionReceipt{}, false, ErrTampered
 	}
@@ -125,16 +130,32 @@ func RecordPublication(ctx context.Context, intent string, r ProvisionReceipt) (
 		return err
 	}
 	defer func() { err = errors.Join(err, lock.Close()) }()
-	var record saveRecord
-	k := SaveKey{ID: evidence.Digest(r.RequestID)}
-	data, _, err := disk.ReadFile(ctx, k.file(path), 16<<10)
+	record, err := matchingSaveRecord(ctx, path, r)
 	if err != nil {
 		return err
 	}
-	if json.Unmarshal(data, &record) != nil || record.Key.ID != k.ID || record.Receipt.PlanID != r.PlanID ||
-		record.Receipt.IntentDigest != r.IntentDigest || record.Receipt.Revision != r.Revision {
-		return ErrTampered
-	}
+	r.PreviewDigest, r.Confirmed = record.Receipt.PreviewDigest, record.Receipt.Confirmed
 	r.Indexed = r.PlanID != ""
 	return record.Key.persist(ctx, path, r)
+}
+
+// Caller holds the intent lock. A repair may recover the recorded confirmation
+// only after verifying that the request ID and both revisions identify it.
+func matchingSaveRecord(ctx context.Context, path string, r ProvisionReceipt) (saveRecord, error) {
+	var record saveRecord
+	k := SaveKey{ID: evidence.Digest(r.RequestID)}
+	if !k.ID.Valid() {
+		return record, ErrTampered
+	}
+	data, _, err := disk.ReadFile(ctx, k.file(path), 16<<10)
+	if err != nil {
+		return record, err
+	}
+	if json.Unmarshal(data, &record) != nil || record.Key.ID != k.ID || record.Receipt.PlanID != r.PlanID ||
+		record.Receipt.RequestID != r.RequestID || record.Receipt.IntentDigest != r.IntentDigest || record.Receipt.Revision != r.Revision ||
+		record.Receipt.PreviewDigest != record.Key.PreviewDigest || record.Receipt.Confirmed != (record.Key.PreviewDigest != "") ||
+		record.Receipt.Confirmed && !evidence.Digest(record.Key.PreviewDigest).Valid() {
+		return record, ErrTampered
+	}
+	return record, nil
 }

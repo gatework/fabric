@@ -266,9 +266,13 @@ func matchesReceipt(attempt string, it *review.Item, r SwitchResult, rec apply.R
 
 // Verification compares a fresh configuration and adjacency set with one execution.
 type Verification struct {
-	Switch string `json:"switch"`
-	Status string `json:"status"`
-	Detail string `json:"detail,omitempty"`
+	Execution Outcome `json:"execution,omitempty"`
+	Running   string  `json:"running"`
+	Health    string  `json:"health"`
+	Startup   string  `json:"startup"`
+	Switch    string  `json:"switch"`
+	Status    string  `json:"status"`
+	Detail    string  `json:"detail,omitempty"`
 }
 
 // Verify uses read sessions only and never changes the original execution record.
@@ -288,10 +292,13 @@ func Verify(ctx context.Context, root string, b *review.Bundle, rep Report, a *j
 	ok := eligible && len(b.Items) > 0
 	for _, it := range b.Items {
 		r, found := members[it.Member.Name]
-		v := Verification{Switch: it.Member.Name, Status: "unconfirmed"}
+		v := Verification{Switch: it.Member.Name, Status: "unconfirmed", Running: "not_verified", Health: "not_verified", Startup: "not_requested"}
+		if b.Save {
+			v.Startup = "not_verified"
+		}
 		if !eligible || !found || r.Mgmt != it.Mgmt || r.Before == nil || r.Record == nil {
 			v.Detail = "no bound execution evidence"
-		} else if err := verifySwitch(ctx, root, b, it, r, a, dial); err != nil {
+		} else if err := verifySwitch(ctx, root, b, it, r, a, dial, &v); err != nil {
 			v.Detail = err.Error()
 		} else {
 			v.Status = "verified"
@@ -302,7 +309,7 @@ func Verify(ctx context.Context, root string, b *review.Bundle, rep Report, a *j
 	return out, ok
 }
 
-func verifySwitch(ctx context.Context, root string, b *review.Bundle, it *review.Item, r SwitchResult, a *journal.Attempt, dial Dialer) error {
+func verifySwitch(ctx context.Context, root string, b *review.Bundle, it *review.Item, r SwitchResult, a *journal.Attempt, dial Dialer, v *Verification) error {
 	p := it.Plan
 	rec, err := a.Record(ctx, p.Meta().ID, p.Target().ID)
 	if err != nil {
@@ -311,6 +318,7 @@ func verifySwitch(ctx context.Context, root string, b *review.Bundle, it *review
 	if !matchesReceipt(a.ID, it, r, rec) || !wroteConfiguration(rec) && !runningSatisfied(rec) || r.Saved && !b.Save {
 		return review.ErrTampered
 	}
+	v.Execution = r.Outcome
 	addr, err := netip.ParseAddr(it.Mgmt)
 	if err != nil {
 		return err
@@ -330,6 +338,7 @@ func verifySwitch(ctx context.Context, root string, b *review.Bundle, it *review
 	if rec.Observed.Valid() && cfg.Fingerprint != string(rec.Observed) {
 		return fmt.Errorf("configuration changed since recorded readback")
 	}
+	v.Running = "verified"
 	after, err := health(ctx, sw, cfg, it, b)
 	if err != nil {
 		return err
@@ -337,10 +346,14 @@ func verifySwitch(ctx context.Context, root string, b *review.Bundle, it *review
 	if err := verifyHealth(b, it, *before, after, cfg); err != nil {
 		return err
 	}
-	// A missing save ACK can only be resolved by fresh independent evidence.
-	// Never promote a past read-only comparison into a save receipt.
-	if b.Save && !r.Saved && !startupMatches(ctx, sw, rec.Observed, it.SaveProcedure) {
-		return fmt.Errorf("running configuration verified; startup save unconfirmed")
+	v.Health = "verified"
+	// A past save ACK describes the execution, not today's startup contents.
+	// A read-only check never changes the original execution receipt.
+	if b.Save {
+		if !startupMatches(ctx, sw, rec.Observed, it.SaveProcedure) {
+			return fmt.Errorf("running configuration verified; startup save unconfirmed")
+		}
+		v.Startup = "verified"
 	}
 	return nil
 }

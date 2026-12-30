@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -42,31 +41,7 @@ func reviewed(ctx context.Context, root, id string) (*review.Bundle, error) {
 
 func (f *changeOptions) show(cmd *cobra.Command, e env) error {
 	if evidence.Digest(f.showID).Valid() {
-		b, err := reviewed(cmd.Context(), f.plans, f.showID)
-		if err != nil {
-			return err
-		}
-		if operator.ReviewingChange(cmd.Context()) {
-			perm, err := permissionForPlan(cmd.Context(), f.plans, f.ledger, b)
-			if err != nil {
-				return err
-			}
-			ds, err := e.reviewedDevices(cmd.Context(), b)
-			if err != nil {
-				return err
-			}
-			return operator.ReviewChange(cmd.Context(), b.ID, ds, string(perm), reviewBundle(b))
-		}
-		if f.repairIndex {
-			if err := e.indexSavedPlan(cmd, b.ID); err != nil {
-				return err
-			}
-		}
-		if jsonRequested(cmd) {
-			return writeChange(cmd, "show", reviewBundle(b))
-		}
-		printBundle(e, b)
-		return showScripts(e, b)
+		return f.showPlan(cmd, e)
 	}
 	a, err := njournal.OpenAttempt(cmd.Context(), f.ledger, f.showID)
 	if err != nil {
@@ -81,14 +56,60 @@ func (f *changeOptions) show(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	if jsonRequested(cmd) {
-		return writeChange(cmd, "show", rep)
+	history, err := verificationHistory(cmd.Context(), f.ledger, a.ID, b)
+	if err != nil {
+		return fmt.Errorf("执行 %s 的独立复验记录无法核实：%w", a.ID, err)
 	}
-	review := renderPIR(rep, f.format == "markdown")
+	if jsonRequested(cmd) {
+		return writeChange(cmd, "show", executionReview{rep, history, serviceNotVerified})
+	}
+	md := f.format == "markdown"
+	review := renderPIR(rep, md) + renderVerifications(a.ID, history, md)
 	if e.operatorNetwork != "" && f.format == "markdown" {
 		return writeChange(cmd, "show", map[string]string{"execution_id": a.ID, "markdown": review})
 	}
 	_, err = fmt.Fprint(e.stdout, review)
+	return err
+}
+
+func (f *changeOptions) showPlan(cmd *cobra.Command, e env) error {
+	b, err := reviewed(cmd.Context(), f.plans, f.showID)
+	if err != nil {
+		return err
+	}
+	if operator.ReviewingChange(cmd.Context()) {
+		perm, err := permissionForPlan(cmd.Context(), f.plans, f.ledger, b)
+		if err != nil {
+			return err
+		}
+		ds, err := e.reviewedDevices(cmd.Context(), b)
+		if err != nil {
+			return err
+		}
+		return operator.ReviewChange(cmd.Context(), b.ID, ds, string(perm), reviewBundle(b))
+	}
+	if f.repairIndex {
+		if err := e.indexSavedPlan(cmd, b.ID); err != nil {
+			return err
+		}
+	}
+	h := planHandoff(b)
+	switch h.Action {
+	case "cli_review":
+		h.Message = "由获授权的 CLI 操作员核对计划摘要、风险、执行窗口和审批后手动确认。"
+	case "motor_review":
+		h.Message = "由 Motor 重新规划、审批和执行，禁止本地下发。"
+	}
+	if jsonRequested(cmd) {
+		result := reviewBundle(b)
+		result.Handoff = &h
+		return writeChange(cmd, "show", result)
+	}
+	printBundle(e, b)
+	if err := showScripts(e, b); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(e.stdout, h.Message)
 	return err
 }
 
@@ -269,12 +290,15 @@ func (f *changeOptions) verify(cmd *cobra.Command, e env) error {
 		}
 	}
 	if jsonRequested(cmd) {
-		if err := writeChange(cmd, "verify", map[string]any{"verification_id": verification, "execution_id": a.ID, "plan_id": a.Plan, "switches": result}); err != nil {
+		if err := writeChange(cmd, "verify", map[string]any{"verification_id": verification, "execution_id": a.ID, "plan_id": a.Plan, "switches": result, "verified_at": now, "service_status": serviceNotVerified}); err != nil {
 			return err
 		}
 	} else {
+		if _, err := fmt.Fprintf(e.stdout, "设备复验回执 %s，执行 %s。%s\n", verification, a.ID, serviceReminder); err != nil {
+			return err
+		}
 		for _, r := range result {
-			if _, err := fmt.Fprintln(e.stdout, r.Switch, r.Status, r.Detail); err != nil {
+			if _, err := fmt.Fprintln(e.stdout, r.Switch, r.Status, verificationChecks(r.Running, r.Health, r.Startup), r.Detail); err != nil {
 				return err
 			}
 		}
@@ -283,35 +307,6 @@ func (f *changeOptions) verify(cmd *cobra.Command, e env) error {
 		return exit(term.ExitUndecided, "执行结果尚未全部核实")
 	}
 	return nil
-}
-
-// saveVerification appends a payload-free verdict. It never overwrites the
-// original execution report or promotes a verification into a fresh capture.
-func saveVerification(ctx context.Context, root, attempt, plan string, results []deploy.Verification, at time.Time) (string, error) {
-	st, err := store.OpenExisting(root)
-	if err != nil {
-		return "", err
-	}
-	type verdict struct {
-		Switch string `json:"switch"`
-		Status string `json:"status"`
-	}
-	rows := make([]verdict, 0, len(results))
-	for _, r := range results {
-		rows = append(rows, verdict{r.Switch, r.Status})
-	}
-	body, err := json.Marshal(struct {
-		Execution string    `json:"execution_id"`
-		Plan      string    `json:"plan_id"`
-		At        time.Time `json:"verified_at"`
-		Switches  []verdict `json:"switches"`
-	}{attempt, plan, at, rows})
-	if err != nil {
-		return "", err
-	}
-	id := string(evidence.DigestString(string(body)))
-	_, err = st.Write(ctx, filepath.Join(store.AttemptDir(root, "fabric", attempt, "fabric"), "verifications", id+".json"), body)
-	return id, err
 }
 
 func outcomeText(o deploy.Outcome) string {
@@ -337,12 +332,12 @@ func outcomeText(o deploy.Outcome) string {
 
 func reportDeploy(cmd *cobra.Command, e env, journal string, rep deploy.Report) error {
 	if jsonRequested(cmd) {
-		if err := writeChange(cmd, "apply", map[string]any{"execution_id": journal, "report": rep}); err != nil {
+		if err := writeChange(cmd, "apply", map[string]any{"execution_id": journal, "report": rep, "service_status": serviceNotVerified}); err != nil {
 			return err
 		}
 	} else {
 		printDeploy(e, rep)
-		_, _ = fmt.Fprintf(e.stdout, "执行记录：%s\n", journal)
+		_, _ = fmt.Fprintf(e.stdout, "执行记录：%s\n%s\n", journal, serviceReminder)
 	}
 	if !rep.OK() {
 		for _, r := range rep.Results {
@@ -376,7 +371,7 @@ func recoveryAdvice(attempt string, r deploy.SwitchResult) string {
 		return ""
 	}
 	if r.CanPlanRestore() {
-		return "生成恢复计划：fabric change --plan --rollback-from " + attempt + " --switch " + r.Mgmt
+		return "生成恢复计划：fabric change --plan --save-plan --live --rollback-from " + attempt + " --switch " + r.Mgmt
 	}
 	return "先只读复核 fabric change --verify " + attempt + "，凭据不足时按现场流程人工恢复"
 }
@@ -443,7 +438,7 @@ func (f *changeOptions) planRollback(cmd *cobra.Command, e env) error {
 		return fmt.Errorf("恢复计划申请人必须与当前操作人一致")
 	}
 	record.Requester = actor
-	procedure, err := bootstrap.SaveProcedure(f.save)
+	procedure, err := bootstrap.SaveProcedure(f.saveStartup)
 	if err != nil {
 		return err
 	}
@@ -461,9 +456,12 @@ func (f *changeOptions) planRollback(cmd *cobra.Command, e env) error {
 	if err := e.indexSavedPlan(cmd, restore.ID); err != nil {
 		return err
 	}
+	h := planHandoffFor(cmd, restore)
 	if jsonRequested(cmd) {
-		return writeJSON(cmd, reviewBundle(restore))
+		result := reviewBundle(restore)
+		result.Handoff = &h
+		return writeJSON(cmd, result)
 	}
-	_, err = fmt.Fprintln(e.stdout, restore.ID, restore.Items[0].Review)
+	_, err = fmt.Fprintln(e.stdout, restore.ID, restore.Items[0].Review, h.Message)
 	return err
 }

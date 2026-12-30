@@ -10,6 +10,7 @@ import (
 
 	"github.com/gatework/netops/v2/authz"
 
+	"github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/internal/review"
 )
 
@@ -27,7 +28,7 @@ func boundPlan(t *testing.T, owner string) (env, *review.Bundle, string) {
 		t.Fatal(err)
 	}
 	plans := t.TempDir()
-	code := run(t.Context(), []string{"change", "--plan", "--snapshot", id, "--intent", "../../testdata/intent.yaml", "--plans", plans, "--environment", e.environmentName, "--switch", "DC1-LEF01,DC1-LEF02"}, e)
+	code := run(t.Context(), []string{"change", "--plan", "--save-plan", "--snapshot", id, "--intent", "../../testdata/intent.yaml", "--plans", plans, "--environment", e.environmentName, "--switch", "DC1-LEF01,DC1-LEF02"}, e)
 	if code != ExitOK {
 		t.Fatalf("plan: %d %s %s", code, diag.String(), out.String())
 	}
@@ -152,6 +153,26 @@ func TestMotorAndUnknownOwnersAllowPreviewOnly(t *testing.T) {
 			if err != nil || len(dirs) > 0 {
 				t.Fatalf("started journal for %q: %v %v", owner, dirs, err)
 			}
+		}
+	}
+}
+
+func TestPlanHandoffDistinguishesMissingAndMixedOwners(t *testing.T) {
+	t.Parallel()
+	f := &fleet.Fleet{Owners: map[string]string{"1": "cli", "2": "motor", "3": "motor"}}
+	for _, tc := range []struct {
+		addresses      []string
+		owner, message string
+	}{
+		{[]string{"1"}, "cli", "--show plan --environment lab"},
+		{[]string{"2", "3"}, "motor", "Motor"},
+		{[]string{"1", "2", "3"}, "mixed", "拆分"},
+		{[]string{"1", "2", "unknown"}, "", "未绑定"},
+	} {
+		b := &review.Bundle{ID: "plan", Environment: "lab", ExecutionOwner: f.OwnerFor(tc.addresses)}
+		h := planHandoff(b)
+		if h.Owner != tc.owner || !strings.Contains(h.Message, tc.message) || strings.Contains(h.Message, "--apply") {
+			t.Errorf("addresses=%v handoff=%+v", tc.addresses, h)
 		}
 	}
 }

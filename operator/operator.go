@@ -71,8 +71,9 @@ func tasks() []task {
 		{path: "settings.import", action: "preview", effect: "read", flags: "replace", files: "file", required: "file", fixed: []string{"--dry-run"}},
 		{path: "snapshot.list", effect: "read"},
 		{path: "snapshot.show", effect: "read", operands: "target"},
-		{path: "change", action: "plan", effect: "plan+save", flags: "region switch snapshot subnet-bits prune save wave-size no-canary " + changeRecord, files: "intent baseline"},
-		{path: "change", action: "rollback_plan", effect: "verify+plan+save", flags: "switch rollback-from save " + changeRecord, required: "rollback-from switch", fixed: []string{"--plan"}, description: "回读原执行设备并生成 checkpoint 恢复计划，需要 verify、plan 和 save 授权。"},
+		{path: "change", action: "plan_preview", effect: "plan", flags: "region switch snapshot subnet-bits prune save-startup wave-size no-canary " + changeRecord, files: "intent baseline", fixed: []string{"--plan"}, description: "离线预览完整变更计划，不保存、不连接设备。"},
+		{path: "change", action: "plan", effect: "plan+save", flags: "region switch snapshot subnet-bits prune save-startup wave-size no-canary " + changeRecord, files: "intent baseline", fixed: []string{"--save-plan"}, description: "离线规划并保存本地计划供审阅，不连接设备。"},
+		{path: "change", action: "rollback_plan", effect: "verify+plan+save", flags: "switch rollback-from save-startup " + changeRecord, required: "rollback-from switch", fixed: []string{"--plan", "--save-plan", "--live"}, description: "回读原执行设备并生成 checkpoint 恢复计划，需要 verify、plan 和 save 授权。"},
 		{path: "change", action: "show", effect: "read", flags: "format"},
 		{path: "change", action: "apply", effect: "operator_cli"},
 		{path: "change", action: "verify", effect: "verify"},
@@ -112,7 +113,7 @@ func catalog(s scope) []op.Operation {
 	ops = append(ops, replay.Operations(ops, "fabric", s.environment, s.bound)...)
 	ops = append(ops, modelOperation(s), reprojectOperation(s))
 	ops = append(ops, atomicOperations(s)...)
-	ops = append(ops, refreshOne(s, ops))
+	ops = append(ops, workflowOperation(s), refreshOne(s, ops), workflowRefreshOperation(s, ops, false), workflowRefreshOperation(s, ops, true))
 	for i := range ops {
 		ops[i] = ops[i].WithResultVersions(resultVersion(ops[i].ID))
 	}
@@ -167,15 +168,21 @@ func configure(item *op.Operation, s scope, t task) {
 	if t.action == "verify" {
 		fields["reference"] = map[string]any{"type": "string", "pattern": "^[a-f0-9]{32}$"}
 	}
+	if t.path == "change" && (t.action == "plan_preview" || t.action == "plan") {
+		item.Route = []string{"fabric", "change", "--plan"}
+		if t.action == "plan" {
+			item.Route = append(item.Route, "--save-plan")
+		}
+	}
 	if t.action == "rollback_plan" {
 		fields["rollback-from"] = map[string]any{"type": "string", "pattern": "^[a-f0-9]{32}$"}
 		fields["switch"] = map[string]any{"type": "array", "minItems": 1, "maxItems": 1, "items": map[string]any{"type": "string"}}
-		item.Route = []string{"fabric", "change", "--plan", "--rollback-from", "EXECUTION_ID", "--switch", "IP"}
+		item.Route = []string{"fabric", "change", "--plan", "--save-plan", "--live", "--rollback-from", "EXECUTION_ID", "--switch", "IP"}
 	}
 	if len(t.fixed) > 0 {
 		item.Usage = strings.Join(item.Route, " ")
 	}
-	for _, name := range []string{"previous", "revision"} {
+	for _, name := range []string{"previous", "revision", "confirm"} {
 		if field, ok := fields[name].(map[string]any); ok {
 			field["pattern"] = "^[a-f0-9]{64}$"
 		}
@@ -202,7 +209,8 @@ func handoff(item *op.Operation, s scope, path string, fields map[string]any) {
 	if path == "change" {
 		operand = "reference"
 		fields[operand] = map[string]any{"type": "string", "pattern": "^[a-f0-9]{64}$", "x-gatework-cli-placeholder": "PLAN_ID"}
-		item.Route = []string{"fabric", "change", "--apply", "PLAN_ID", "--confirm", "PLAN_ID"}
+		item.Route = []string{"fabric", "change", "--show", "PLAN_ID"}
+		item.Description = "交由人工审阅计划并核对执行归属、风险与审批，不自动下发。"
 	} else {
 		operand = "file"
 		fields["file"] = map[string]any{"type": "string", "minLength": 1, "pattern": `^[^./\\\x00\r\n][^/\\\x00\r\n]*(/[^./\\\x00\r\n][^/\\\x00\r\n]*)*$`, "x-gatework-cli-placeholder": "FILE"}

@@ -20,6 +20,11 @@ import (
 func taskFixture(t *testing.T) string {
 	t.Helper()
 	at := time.Now().UTC().Add(-time.Minute)
+	return publishTask(t, t.TempDir(), "batch", at)
+}
+
+func publishTask(t *testing.T, root, id string, at time.Time) string {
+	t.Helper()
 	m := domainMember(t, 1, at,
 		domainTable{device.DimConfig, domainRead(t, "leaf.cfg")},
 		domainTable{device.DimNVEVNIs, domainRead(t, "nve_vni.txt")},
@@ -33,7 +38,7 @@ func taskFixture(t *testing.T) string {
 		domainTable{device.DimL2Routes, domainRead(t, "l2routes.txt")},
 		domainTable{device.DimMACIPs, domainRead(t, "macip_new.txt")},
 		domainTable{device.DimCDP, domainRead(t, "cdp.txt")})
-	return domainPublish(t, t.TempDir(), "batch", at, m)
+	return domainPublish(t, root, id, at, m)
 }
 
 func TestFrozenTasks(t *testing.T) {

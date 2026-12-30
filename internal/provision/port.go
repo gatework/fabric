@@ -235,6 +235,7 @@ func (q ReleasePort) Apply(in *fabric.Intent, _ *Observation) (Result, error) {
 // FreePort is a port that can be assigned.
 type FreePort struct {
 	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"`
 	Interface string `json:"interface"`
 	Status    string `json:"status"`
 	// MACs counts addresses learned on the port: a port that learns is
@@ -263,7 +264,8 @@ func Free(in *fabric.Intent, obs *Observation, name string) ([]FreePort, error) 
 		if i.Kind != device.KindEthernet || strings.Contains(port, ".") || portFree(r, obs, name, port) != nil {
 			continue
 		}
-		fp := FreePort{Available: ports.Check(port, "", "") == nil, Interface: port, MACs: st.LearnedOn(port), Described: i.Description != ""}
+		reason := portExclusion(ports.Check(port, "", ""))
+		fp := FreePort{Available: reason == "", Reason: reason, Interface: port, MACs: st.LearnedOn(port), Described: i.Description != ""}
 		if p, ok := st.Port(port); ok {
 			fp.Status = p.Status
 		}

@@ -121,3 +121,45 @@ func TestIPv4RouteCommandContract(t *testing.T) {
 		t.Fatalf("stale route verdict: %v %s", err, &out)
 	}
 }
+
+func TestCollectRouteUsesLogicalAreaWithoutMutatingSite(t *testing.T) {
+	t.Parallel()
+	var out, diag bytes.Buffer
+	e := testEnv(&out, &diag)
+	e.home = t.TempDir()
+	e.environ = map[string]string{}
+	dir := filepath.Join(e.home, ".gatework", "environments")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.ReadFile(testIntent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"lab.yml":     "inventory: devices.yml\n",
+		"devices.yml": "devices:\n - {id: first, name: DC1-LEF01, platform: cisco_nxos, mgmt: 198.51.100.11, site: campus}\n - {id: second, name: DC1-LEF01, platform: cisco_nxos, mgmt: 192.0.2.2, site: campus}\n",
+		"intent.yml":  string(src), "settings.yml": "intent: intent.yml\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := []string{"collect", "route", "198.51.100.30", "--switch", "DC1-LEF01", "--vrf", "PROD", "--settings", filepath.Join(dir, "settings.yml"), "--environment", "lab", "--dry-run", "--json", "--fabric", "dc1"}
+	code := run(t.Context(), args, e)
+	var doc struct {
+		Result struct {
+			Targets []device.Device
+			Region  string
+		}
+	}
+	if code != ExitOK || json.Unmarshal(out.Bytes(), &doc) != nil || len(doc.Result.Targets) != 1 || doc.Result.Targets[0].Site != "campus" || doc.Result.Region != "dc1" {
+		t.Fatalf("dry run %d: %s %s", code, &out, &diag)
+	}
+	out.Reset()
+	diag.Reset()
+	args[len(args)-1] = "campus"
+	if run(t.Context(), args, e) == ExitOK {
+		t.Fatal("accepted physical site as logical area")
+	}
+}

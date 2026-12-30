@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -12,7 +13,6 @@ import (
 	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/fabric/internal/app"
-	"github.com/gatework/fabric/internal/assure"
 	inventory "github.com/gatework/fabric/internal/fleet"
 	"github.com/gatework/fabric/internal/maintenance"
 )
@@ -30,14 +30,14 @@ func newImpact(e env) *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: switchArg(e),
 		RunE: ff.query(e, app.MaintenanceDimensions(), func(cmd *cobra.Command, args []string, fleet *inventory.Fleet) error {
-			rep, err := assure.Maintenance(fleet, args[0])
+			rep, err := app.CurrentMaintenance(fleet, args[0], time.Now())
 			if err != nil {
 				return exit(ExitError, "%v（可用 Tab 补全交换机名）", err)
 			}
 			if asJSON {
 				err = ncli.WriteCommandResult(cmd, rep, fleet.Freshness)
 			} else {
-				printImpact(e.stdout, rep, verbose)
+				printImpact(cmd, e.stdout, rep, verbose)
 			}
 			if err != nil {
 				return err
@@ -72,12 +72,8 @@ func verdictIcon(v maintenance.Verdict) string {
 	}
 }
 
-func printImpact(w io.Writer, r maintenance.Report, verbose bool) {
-	where := fmt.Sprintf("%s，区域 %s", r.Role, r.Region)
-	if r.Peer != "" {
-		where += "，vPC 对端 " + r.Peer
-	}
-	_ = term.Printf(w, "%s 维护影响评估（%s）：%s %s\n", r.Switch, where, verdictIcon(r.Verdict), r.Verdict)
+func printImpact(cmd *cobra.Command, w io.Writer, r app.MaintenanceImpact, verbose bool) {
+	printImpactWindow(w, r)
 	for _, s := range r.Missing {
 		_ = term.Printf(w, "  ? 缺少证据：%s\n", s)
 	}
@@ -94,9 +90,9 @@ func printImpact(w io.Writer, r maintenance.Report, verbose bool) {
 	if len(r.DualHomed) > 0 {
 		_, dual := r.Endpoints()
 		if verbose {
-			printImpactPorts(w, "双归终端（由 "+r.Peer+" 接管）", r.DualHomed, true)
+			printImpactPorts(w, "双归终端（依赖 "+r.Peer+" 接管）", r.DualHomed, true)
 		} else {
-			_ = term.Printf(w, "  双归终端：%d 个 vPC 端口、%d 个 MAC 由 %s 接管（-v 列出）\n", len(r.DualHomed), dual, r.Peer)
+			_ = term.Printf(w, "  双归终端：%d 个 vPC 端口、%d 个 MAC 依赖 %s 接管（-v 列出）\n", len(r.DualHomed), dual, r.Peer)
 		}
 	}
 	if len(r.Exits) > 0 {
@@ -133,7 +129,34 @@ func printImpact(w io.Writer, r maintenance.Report, verbose bool) {
 			_ = term.Printf(w, "  %d. %s\n", i+1, s)
 		}
 	}
-	_ = term.Printf(w, "\n下一步：fabric topology --switch %s · fabric switch show %s\n", r.Switch, r.Switch)
+	_ = term.Printf(w, "\n下一步：%s · %s\n", nextCommand(cmd, "topology", "--switch", r.Switch), nextCommand(cmd, "switch show", r.Switch))
+}
+
+func printImpactWindow(w io.Writer, r app.MaintenanceImpact) {
+	where := fmt.Sprintf("%s，区域 %s", r.Role, r.Region)
+	if r.Peer != "" {
+		where += "，vPC 对端 " + r.Peer
+	}
+	_ = term.Printf(w, "%s 维护影响评估（%s）\n", r.Switch, where)
+	_ = term.Printf(w, "  当前：%s %s　采样时：%s\n", verdictIcon(r.Verdict), r.Verdict, r.Sampled)
+	if !r.ObservedFrom.IsZero() {
+		_ = term.Printf(w, "  采样区间：%s 至 %s，评估时间：%s\n", r.ObservedFrom.Format(time.RFC3339), r.ObservedTo.Format(time.RFC3339), r.AssessedAt.Format(time.RFC3339))
+	}
+	for _, code := range r.TimeGaps {
+		switch code {
+		case "complete_region_required":
+			_ = term.Printf(w, "  ? 采样未覆盖意图声明的完整区域。\n")
+		case "maintenance_evidence_missing":
+			_ = term.Printf(w, "  ? 区域内缺少完整的维护采样证据。\n")
+		case "maintenance_evidence_stale":
+			_ = term.Printf(w, "  ? 证据已超过 15 分钟或采样时间在未来。\n")
+		case "runtime_clock_skew":
+			_ = term.Printf(w, "  ? 运行状态采样跨度超过 5 分钟。\n")
+		}
+	}
+	if len(r.TimeGaps) > 0 {
+		_ = term.Printf(w, "  暂缓维护。经授权后重新采集同一区域，再用新批次复核。\n")
+	}
 }
 
 func printImpactPorts(w io.Writer, title string, ports []maintenance.Port, verbose bool) {

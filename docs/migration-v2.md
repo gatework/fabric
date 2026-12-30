@@ -94,7 +94,8 @@ fabric path 10.10.100.20 10.10.101.30 --src-region dc1 --src-vrf PROD --dst-regi
 
 ## 变更计划、执行与恢复
 
-- `change --plan --save` 把每台设备的 `items[].save_procedure` 摘要纳入计划 ID。checkpoint 恢复计划同样处理。普通变更和恢复计划的 `--ttl` 必须大于零，默认 24 小时，到期时刻即拒绝执行。`assign --save` 保存的是本地意图。
+- `change --plan` 默认预览，增加 `--save-plan` 才保存本地计划。参阅[变更脚本迁移](change-migration.md)。
+- `change --plan --save-plan --save-startup` 把每台设备的 `items[].save_procedure` 摘要纳入计划 ID。checkpoint 恢复计划同样处理。普通变更和恢复计划的 `--ttl` 必须大于零，默认 24 小时，到期时刻即拒绝执行。`assign --save` 保存的是本地意图。
 - 计划写入成功但索引登记失败时，保留 `plan_id`，按 `plan_index_pending` 的 `repair_route` 校验并修复索引。无需重复改动意图。
 - MCP 的 `fabric.change.apply` 仅提供人工交接。服务端不能启用 Fabric 的托管写回调。仅在独立 CLI 环境中，由获授权的操作员在本地以 `fabric change --show PLAN_ID --json` 审阅命令、目标、风险与保存规程后，再使用 `fabric change --apply PLAN_ID --confirm PLAN_ID`。先检查执行窗口和租约，按需提供风险确认。
 - 执行前核对驱动的实际保存规程和配置基线，变化时在创建 checkpoint 前停止。配置变更和健康检查通过后，再次核对运行配置指纹，按审批规程保存。任何失败或不确定都阻止后续波次。设备写入不得自动重放。

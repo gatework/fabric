@@ -29,6 +29,8 @@ var errReviewGap = errors.New("fabric: incomplete review evidence")
 type ReviewSummary struct {
 	Source        string       `json:"source"`
 	Verdict       string       `json:"verdict"`
+	SampledCode   string       `json:"sampled_verdict_code,omitempty"`
+	CurrentCode   string       `json:"current_verdict_code,omitempty"`
 	Mode          string       `json:"mode,omitempty"`
 	Steps         []ReviewStep `json:"steps,omitempty"`
 	EvidenceCount int          `json:"evidence_count"`
@@ -104,6 +106,8 @@ func (r *reader) reviewInputs(ctx context.Context, m environment.VerifiedMember)
 	switch r.action {
 	case "endpoint.lookup":
 		dims = LocateDimensions()
+	case "maintenance.assess":
+		dims = MaintenanceDimensions()
 	case "peers.inspect", "patrol":
 		dims = assure.SelectedPeerDimensions(r.q.Layer, r.q.Protocol)
 	case "gateway.inspect":
@@ -415,6 +419,7 @@ func (r *reader) maintenanceImpact(f *fleet.Fleet, keys []string) ([]ReviewStep,
 			if err != nil {
 				return nil, environment.ErrReplayUnavailable
 			}
+			r.recordImpact(report)
 			return r.maintenanceSteps(report), nil
 		}
 	}
@@ -422,11 +427,10 @@ func (r *reader) maintenanceImpact(f *fleet.Fleet, keys []string) ([]ReviewStep,
 }
 
 func (r *reader) maintenanceSteps(report maintenance.Report) []ReviewStep {
-	verdict := report.Verdict.Code()
-	if verdict == "ready" && r.page.GapCount != 0 {
-		verdict = "unknown"
-	}
+	verdict := maintenanceVerdict(report.Verdict, r.page.GapCount != 0).Code()
 	r.page.Review.Verdict = verdict
+	r.page.Review.SampledCode = report.Verdict.Code()
+	r.page.Review.CurrentCode = verdict
 	return []ReviewStep{
 		{Item: "single_homed", Count: len(report.SingleHomed), Status: "observed"},
 		{Item: "dual_homed", Count: len(report.DualHomed), Status: "observed"},
@@ -486,7 +490,7 @@ func (r *reader) checkTaskEvidence(sw *device.Switch, m environment.VerifiedMemb
 		} else if len(r.page.Evidence) < 32 {
 			r.attach(key, environment.ObservationID(r.q.Collection, key, pos), EvidenceRef{Dimension: string(dim), Quality: p.quality, Identity: p.identity, ObservedAt: p.at.Format(time.RFC3339Nano)})
 		}
-		if r.action == "maintenance.assess" && (p.at.After(r.now) || r.now.Sub(p.at) > riskMaxAge) {
+		if r.action == "maintenance.assess" && maintenanceStale(p.at, r.now) {
 			r.gap(Gap{Code: "maintenance_evidence_stale", Dimension: string(dim), Subject: r.deviceID(key)})
 		}
 	}

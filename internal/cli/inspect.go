@@ -41,7 +41,7 @@ func newSwitchShow(e env) *cobra.Command {
 			if asJSON {
 				return ncli.WriteCommandResult(cmd, d, fleet.Freshness)
 			}
-			printSwitchDetail(e.stdout, d, verbose)
+			printSwitchDetail(cmd, e.stdout, d, verbose)
 			return nil
 		}),
 	}
@@ -52,7 +52,7 @@ func newSwitchShow(e env) *cobra.Command {
 	return c
 }
 
-func printSwitchDetail(w io.Writer, d assure.SwitchDetail, verbose bool) {
+func printSwitchDetail(cmd *cobra.Command, w io.Writer, d assure.SwitchDetail, verbose bool) {
 	sw, h := d.Switch, d.Health
 	model := ""
 	if sw.Model != "" {
@@ -73,11 +73,11 @@ func printSwitchDetail(w io.Writer, d assure.SwitchDetail, verbose bool) {
 	printVPC(w, sw)
 	printBundles(w, sw)
 	printSwitchFindings(w, sw.Name, d.Findings, limit)
-	next := []string{"fabric topology --switch " + sw.Name}
+	next := []string{nextCommand(cmd, "topology", "--switch", sw.Name)}
 	if len(d.Findings) > 0 {
-		next = append(next, "fabric check --switch "+sw.Name+" -v")
+		next = append(next, nextCommand(cmd, "check", "--switch", sw.Name, "-v"))
 	}
-	next = append(next, "fabric locate <MAC|IP>")
+	next = append(next, nextCommand(cmd, "locate", "MAC_OR_IP"))
 	_ = term.Printf(w, "\n下一步：%s\n", strings.Join(next, " · "))
 }
 

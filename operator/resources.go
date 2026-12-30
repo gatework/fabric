@@ -25,17 +25,17 @@ func resourceTasks() []task {
 	for _, p := range provisions {
 		p.flags += record
 		preview := p
-		preview.files, preview.effect, preview.fixed = "intent", "read", []string{"--dry-run"}
+		preview.files, preview.effect = "intent", "read"
 		preview.description = "仅预览" + p.description + "的意图差异、分配结果及计划"
 		p.description = p.description + "，保存所选环境的正式意图并生成本地计划"
 		tasks = append(tasks, preview, saveResource(p))
 	}
-	assign := task{path: "assign", flags: "switch port member link server plane mode vlans native-vlan port-channel description expect-mac expect-neighbor profile edge mtu extend-networks" + record}
+	assign := task{path: "assign", flags: "switch port member link server network dual region tenant vlan vpc-domain plane mode vlans native-vlan port-channel description expect-mac expect-neighbor profile edge mtu extend-networks" + record}
 	preview := assign
 	preview.files, preview.effect = "intent file", "read"
-	preview.description = "仅预览服务器接线清单、端口分配和各交换机的配置命令"
-	assign.fixed, assign.files = []string{"--save"}, "file"
-	assign.description = "保存服务器接线分配到所选环境的正式意图，生成本地计划"
+	preview.description = "预览服务器接线、端口分配和配置命令。可按 server、network 与 dual 推荐双归，返回排除原因"
+	assign.files = "file"
+	assign.description = "保存接线分配到正式意图，生成本地计划。自动选口须传回预览时的 snapshot 与 revision"
 
 	template := task{path: "template", effect: "plan+save", flags: "snapshot reference style", files: "intent", description: "从配置备份生成可填写的服务器接线模板"}
 	template.fields = map[string]any{"format": map[string]any{
@@ -52,8 +52,10 @@ func resourceTasks() []task {
 
 func saveResource(t task) task {
 	t.action, t.effect, t.finish = "save", "plan+save", savedResource
-	t.flags += " revision idempotency-key"
-	t.required = strings.TrimSpace(t.required + " revision")
+	t.fixed = []string{"--save"}
+	t.flags += " revision confirm idempotency-key"
+	t.required = strings.TrimSpace(t.required + " revision confirm")
+	t.description += "。须复用正式意图预览的 revision、snapshot，并将 preview_digest 作为 confirm。禁止设备下发"
 	return t
 }
 
@@ -114,7 +116,7 @@ func savedResource(_ *invocation, doc map[string]any) (map[string]any, error) {
 	// use plan_id with change.show, verify, or the operator handoff.
 	delete(result, "plan_path")
 	switch result["code"] {
-	case "intent_changed", "intent_publish_pending", "plan_index_pending", "plan_recovery_refused":
+	case "intent_changed", "preview_changed", "owner_unconfirmed", "intent_publish_pending", "plan_index_pending", "plan_recovery_refused":
 		doc["issues"] = []any{map[string]any{"code": result["code"], "message": result["message"]}}
 	}
 	return doc, nil

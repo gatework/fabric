@@ -756,7 +756,9 @@ func writeOutput(cmd *cobra.Command, path string, body []byte) error {
 func writeOutputReceipt(cmd *cobra.Command, path string, body []byte, detail map[string]any) error {
 	if path == "" || path == "-" {
 		if jsonRequested(cmd) {
-			return exit(ExitError, "请用 --output FILE 保存原生文件，stdout 将返回 JSON 回执")
+			receipt := map[string]any{"saved": false, "dry_run": true, "bytes": len(body), "digest": evidence.DigestOf(body), "preview": string(body)}
+			maps.Copy(receipt, detail)
+			return writeJSON(cmd, receipt)
 		}
 		_, err := cmd.OutOrStdout().Write(body)
 		return err
@@ -770,7 +772,7 @@ func writeOutputReceipt(cmd *cobra.Command, path string, body []byte, detail map
 		return exit(ExitIncomplete, "%s", err)
 	}
 	if jsonRequested(cmd) {
-		receipt := map[string]any{"path": path, "bytes": len(body)}
+		receipt := map[string]any{"saved": true, "dry_run": false, "path": path, "bytes": len(body), "digest": evidence.DigestOf(body)}
 		maps.Copy(receipt, detail)
 		return writeJSON(cmd, receipt)
 	}
@@ -862,7 +864,7 @@ func (f *changeOptions) plan(cmd *cobra.Command, e env) error {
 	if err != nil {
 		return err
 	}
-	procedure, err := bootstrap.SaveProcedure(f.save)
+	procedure, err := bootstrap.SaveProcedure(f.saveStartup)
 	if err != nil {
 		return err
 	}
@@ -878,13 +880,8 @@ func (f *changeOptions) plan(cmd *cobra.Command, e env) error {
 	if !machine {
 		printBundle(e, b)
 	}
-	if outcome != nil || len(b.Items) == 0 {
-		if machine {
-			if err := writeChange(cmd, "plan", map[string]any{"plan": reviewBundle(b), "path": ""}); err != nil {
-				return err
-			}
-		}
-		return outcome
+	if !f.savePlan || outcome != nil || len(b.Items) == 0 {
+		return f.unsavedPlan(cmd, e, b, outcome)
 	}
 	st, err := store.Open(filepath.Join(f.plans, b.ID))
 	if err != nil {
@@ -896,11 +893,36 @@ func (f *changeOptions) plan(cmd *cobra.Command, e env) error {
 	if err := e.indexSavedPlan(cmd, b.ID); err != nil {
 		return err
 	}
+	h := planHandoffFor(cmd, b)
 	if machine {
-		return writeChange(cmd, "plan", map[string]any{"plan": reviewBundle(b), "path": st.Root()})
+		return writeChange(cmd, "plan", map[string]any{"plan": reviewBundle(b), "path": st.Root(), "saved": true, "handoff": h})
 	}
-	_, _ = fmt.Fprintf(e.stdout, "\n计划 %s 已写入 %s\n下发：fabric change --apply %s --confirm %s\n", b.ID, st.Root(), b.ID, b.ID)
+	_, _ = fmt.Fprintf(e.stdout, "\n计划 %s 已写入 %s\n%s\n", b.ID, st.Root(), h.Message)
 	return nil
+}
+
+func (f *changeOptions) unsavedPlan(cmd *cobra.Command, e env, b *review.Bundle, outcome error) error {
+	action := "plan"
+	h := planHandoffInfo{Owner: b.ExecutionOwner}
+	if !f.savePlan {
+		action = "plan_preview"
+	}
+	switch {
+	case outcome != nil:
+		h.Action, h.Message = "blocked", "有设备拒绝规划，未保存。请核对拒绝原因后重新预览。"
+	case len(b.Items) == 0:
+		h.Action, h.Message = "unchanged", "设备已符合意图，无需保存或下发。"
+	default:
+		h.Action, h.Message = "preview", "仅预览，未保存。核对后在原命令增加 --save-plan，以保存时生成的计划摘要为准。"
+	}
+	if jsonRequested(cmd) {
+		if err := writeChange(cmd, action, map[string]any{"plan": reviewBundle(b), "path": "", "saved": false, "handoff": h}); err != nil {
+			return err
+		}
+	} else {
+		_, _ = fmt.Fprintln(e.stdout, h.Message)
+	}
+	return outcome
 }
 
 func planOutcome(b *review.Bundle) error {
@@ -919,14 +941,16 @@ func snapshotDigest(dir string) evidence.Digest {
 	return ""
 }
 
+type reviewedPlan struct {
+	*review.Bundle
+	Steps    []change.Envelope `json:"steps"`
+	RiskCode string            `json:"risk_code"`
+	Handoff  *planHandoffInfo  `json:"handoff,omitempty"`
+}
+
 // reviewBundle includes the vendor commands, inverses and dependencies for JSON review.
-func reviewBundle(b *review.Bundle) any {
-	type reviewed struct {
-		*review.Bundle
-		Steps    []change.Envelope `json:"steps"`
-		RiskCode string            `json:"risk_code"`
-	}
-	r := reviewed{Bundle: b, RiskCode: b.Risk.Class.Code()}
+func reviewBundle(b *review.Bundle) reviewedPlan {
+	r := reviewedPlan{Bundle: b, RiskCode: b.Risk.Class.Code()}
 	for _, it := range b.Items {
 		e, _ := it.Plan.Envelope()
 		r.Steps = append(r.Steps, e)

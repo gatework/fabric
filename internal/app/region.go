@@ -170,7 +170,7 @@ func (r *reader) trace(f *fleet.Fleet, src, dst objectRow) ([]ReviewStep, error)
 		// Omit the free-form hop label, which can contain device and IP data.
 		layer, _, _ := strings.Cut(hop.Step, " ")
 		switch layer {
-		case "接入", "网关", "L2VNI", "L3VNI", "本机转发", "EVPN", "NVE", "底层", "MTU", "转发模式", "VRF":
+		case "分支", "冗余降级", "全部分支异常", "分支待核", "冗余正常", "接入", "网关", "L2VNI", "L3VNI", "本机转发", "EVPN", "NVE", "底层", "MTU", "转发模式", "VRF":
 		default:
 			layer = "hop"
 		}

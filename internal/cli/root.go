@@ -152,6 +152,11 @@ func run(ctx context.Context, args []string, e env) (exitCode int) {
 		if err := checkStorageFlags(cmd, layout); err != nil {
 			return err
 		}
+		// The pinned impact workflow reads the archived intent. Only the
+		// legacy explicitly sourced impact view needs a local intent file.
+		if cmd.Name() == "impact" && dailyKey(cmd, e) != "" { //nolint:contextcheck // cmd.Context() includes the resolved settings.
+			delete(cmd.Flags().Lookup("intent").Annotations, cobra.BashCompOneRequiredFlag)
+		}
 		if err := cmd.ValidateRequiredFlags(); err != nil {
 			return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
 		}
@@ -159,11 +164,7 @@ func run(ctx context.Context, args []string, e env) (exitCode int) {
 
 	}
 
-	configureShell(root)
-	root.SetArgs(args)
-	root.SetIn(e.stdin)
-	root.SetOut(e.stdout)
-	root.SetErr(e.stderr)
+	configureShell(root, e, args)
 	cmd, err := ncli.Execute(ctx, root)
 	ncli.ConfigureFailure(output, cmd, args, issueFor(err))
 	if writeErr := delivery.Err(); writeErr != nil {
@@ -173,7 +174,11 @@ func run(ctx context.Context, args []string, e env) (exitCode int) {
 	return reportExit(ctx, e.stderr, output, err)
 }
 
-func configureShell(root *cobra.Command) {
+func configureShell(root *cobra.Command, e env, args []string) {
+	root.SetArgs(args)
+	root.SetIn(e.stdin)
+	root.SetOut(e.stdout)
+	root.SetErr(e.stderr)
 	ncli.Configure(root)
 	configureInvocation(root)
 	// The interactive help accepts an ID. Preserve the published operator schema.
@@ -257,12 +262,12 @@ func newRoot(e env) *cobra.Command {
 		newParse(e), collector, newCache(e, cachecmd.Command), newCache(e, cachecmd.Snapshots), newCheck(e), newBackup(e), newBaseline(e),
 		newAdopt(e), newIntent(e), newChange(e),
 		newNetwork(e), newTenant(e), newSwitch(e), newPort(e), newAssign(e), newTemplate(e),
-		newReference(e), newRisk(e), newEvidence(e), newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e),
+		newReference(e), newWorkflow(e), newWorkflowCommand(e, true), newRisk(e), newEvidence(e), newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e),
 	)
 	(ncli.Workflows{
-		Query:    []string{"topology", "locate", "path", "route", "peers", "gateway"},
+		Query:    []string{"workflow", "topology", "locate", "path", "route", "peers", "gateway"},
 		Inspect:  []string{"patrol", "status", "check", "diff", "impact", "capacity", "backup", "risk"},
-		Collect:  []string{"collect"},
+		Collect:  []string{"collect", "workflow-refresh"},
 		Evidence: []string{"cache", "snapshot", "parse", "evidence"},
 		Intent:   []string{"reference", "adopt", "intent", "baseline", "network", "tenant", "switch", "port", "assign", "template"},
 		Change:   []string{"change"},
@@ -276,6 +281,7 @@ func newRoot(e env) *cobra.Command {
 	}
 	setDefaultArgs(root)
 	configureQueries(root, e)
+	bindDailyWorkflows(root, e)
 	return root
 }
 

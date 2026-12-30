@@ -141,12 +141,16 @@ func SaveProvisionFor(ctx context.Context, k SaveKey, intentPath, plans string, 
 		}
 	}
 	if previous, found, readErr := SavedProvision(ctx, intentPath, plans, k); found || readErr != nil {
+		// A competing submission may have won the lock after CLI preflight.
+		// Its original plan is the only publication the caller may report.
+		previous.Replayed = found && k.PreviewDigest != ""
 		return previous, readErr
 	}
 	if !bytes.Equal(current, original) {
 		return r, ErrIntentChanged
 	}
 	r.RequestID = string(k.ID)
+	r.PreviewDigest, r.Confirmed = k.PreviewDigest, k.PreviewDigest != ""
 	r.Revision, r.IntentDigest = revision, string(evidence.DigestOf(body))
 	defer func() {
 		if !r.Committed && r.Path != "" {
@@ -165,14 +169,7 @@ func SaveProvisionFor(ctx context.Context, k SaveKey, intentPath, plans string, 
 		return r, err
 	}
 	defer func() {
-		if !r.Committed {
-			err = errors.Join(err, os.Remove(k.file(intentPath)))
-			return
-		}
-		if saveErr := k.persist(ctx, intentPath, r); saveErr != nil {
-			err = errors.Join(err, saveErr)
-			r.Phase = "receipt_sync"
-		}
+		err = finalizeProvisionReceipt(ctx, k, intentPath, &r, err)
 	}()
 	receipt, err := disk.WriteFile(ctx, intentPath, body)
 	r.Committed = receipt.Committed
@@ -181,6 +178,17 @@ func SaveProvisionFor(ctx context.Context, k SaveKey, intentPath, plans string, 
 		return r, fmt.Errorf("workflow: persist intent (committed=%t): %w", r.Committed, err)
 	}
 	return publishProvision(ctx, r, r.Path != "")
+}
+
+func finalizeProvisionReceipt(ctx context.Context, k SaveKey, intentPath string, r *ProvisionReceipt, err error) error {
+	if !r.Committed {
+		return errors.Join(err, os.Remove(k.file(intentPath)))
+	}
+	if saveErr := k.persist(ctx, intentPath, *r); saveErr != nil {
+		r.Phase = "receipt_sync"
+		return errors.Join(err, saveErr)
+	}
+	return err
 }
 
 func generatedSaveKey(b *Bundle, original, body []byte, plans string) (SaveKey, error) {
