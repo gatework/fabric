@@ -3,7 +3,6 @@ package cli
 import (
 	"fmt"
 	"io"
-	"maps"
 	"slices"
 	"strings"
 
@@ -49,7 +48,8 @@ func newStatus(e env) *cobra.Command {
 					return err
 				}
 			} else {
-				printStatus(e, rep, topIssues(findings), verbose)
+				printStatus(cmd, e, rep, topIssues(findings), verbose)
+				peerAssumptions(cmd, e, fleet)
 			}
 			// A region entirely absent from the capture has no rule
 			// assessments. Its expected members must still count as missing.
@@ -114,13 +114,13 @@ func topIssues(rep check.Report) map[string]string {
 	return out
 }
 
-func printStatus(e env, rep status.Report, issues map[string]string, verbose bool) {
+func printStatus(cmd *cobra.Command, e env, rep status.Report, issues map[string]string, verbose bool) {
 	w := e.stdout
 	if m := rep.VPCMembers; m.Degraded+m.Unhealthy > 0 {
 		_ = term.Printf(w, "vPC 本地成员冗余降级 %d（经对端转发，一致性成功 %d、不适用 %d），其他成员异常 %d\n",
 			m.Degraded, m.Degraded-m.DegradedNA, m.DegradedNA, m.Unhealthy)
 	}
-	worst, worstScore := "", 101
+	worst, worstScore, area := "", 101, ""
 	unknown := ""
 	for _, r := range rep.Regions {
 		_ = term.Printf(w, "区域 %s：%s（已知评分最低 %d，平均 %d）  正常 %d / 降级 %d / 故障 %d / 未知 %d\n", r.Name, r.Level, r.Worst, r.Mean,
@@ -152,14 +152,15 @@ func printStatus(e env, rep status.Report, issues map[string]string, verbose boo
 					unknown = s.Name
 				}
 			} else if s.Score < worstScore {
-				worst, worstScore = s.Name, s.Score
+				worst, worstScore, area = s.Name, s.Score, r.Name
 			}
 		}
 	}
 	if worst != "" {
-		_ = term.Printf(w, "\n下一步：fabric switch show %s（最低分）· fabric topology · fabric check --severity high\n", worst)
+		_ = term.Printf(w, "\n下一步：%s（最低分）\n", nextCommand(cmd, "switch show", worst))
+		_ = term.Printf(w, "  %s\n", nextCommand(cmd, "peers", "--fabric", area, "--switch", worst, "--issues"))
 	} else if unknown != "" {
-		_ = term.Printf(w, "\n下一步：fabric switch show %s（核对缺失观测）\n", unknown)
+		_ = term.Printf(w, "\n下一步：%s（核对缺失观测）\n", nextCommand(cmd, "switch show", unknown))
 	}
 }
 
@@ -167,11 +168,16 @@ func newLocate(e env) *cobra.Command {
 	var scope endpoint.Scope
 	var vlan, vni string
 	var ff fleetReadFlags
-	var asJSON bool
+	var asJSON, detail bool
 	c := &cobra.Command{
-		Use:   "locate MAC|IP",
-		Short: "终端定位：MAC 或 IP 接在哪台交换机哪个端口，被哪些 VTEP 学到",
+		Use:     "locate MAC|IP",
+		Short:   "终端定位：MAC 或 IP 接在哪台交换机哪个端口，被哪些 VTEP 学到",
+		Long:    "在当前环境按 Fabric 和转发域定位 IP 或 MAC。对照 MAC-IP、L2RIB 和本地 MAC 表，区分接入、对端学习和远端 VTEP。\n--detail 展开所有证据行。与 --json 合用时输出分组结构 fabric.locate.detail.v1。",
+		Example: "  fabric locate 192.0.2.10\n  fabric locate 0050.56ab.cdef --fabric dc1 --vrf PROD --detail",
 		Args: func(cmd *cobra.Command, args []string) error {
+			if detail {
+				ncli.SetResultSchema(cmd, "fabric.locate.detail.v1")
+			}
 			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
 				return err
 			}
@@ -183,27 +189,36 @@ func newLocate(e env) *cobra.Command {
 			return nil
 		},
 		RunE: ff.query(e, app.LocateDimensions(), func(cmd *cobra.Command, args []string, fleet *inventory.Fleet) error {
-			res := assure.Endpoints(fleet).LookupScoped(args[0], scope)
-			if asJSON {
+			index := assure.Endpoints(fleet)
+			var status string
+			degraded := fleet.ReadFailed || fleet.RuntimeSkewed() || slices.ContainsFunc(fleet.Freshness, degradedLocationSource)
+			if asJSON && !detail {
+				res := index.LookupScoped(args[0], scope)
+				status = locateStatus(res.Status, degraded)
+				res.Status = status
 				if err := ncli.WriteCommandResult(cmd, res, fleet.Freshness); err != nil {
 					return err
 				}
 			} else {
-				printLocate(e, res)
-			}
-			if res.Status == "ambiguous" {
-				return term.WithIssue(exit(ExitIncomplete, "定位结果有歧义，请指定 --region、--vrf、--vlan 或 --vni"), term.Issue{Code: "scope_ambiguous"})
-			}
-			if res.Status == "incomplete" {
-				return term.WithIssue(exit(ExitIncomplete, "定位证据不完整"), term.Issue{Code: "evidence_incomplete"})
-			}
-			if res.Status == "conflict" {
-				return exit(ExitFindings, "观测存在冲突")
-			}
-			if len(res.Attached)+len(res.Remote) == 0 {
-				if len(res.Missing) > 0 {
-					return exit(ExitIncomplete, "")
+				res := index.LookupGrouped(args[0], scope)
+				status = locateStatus(res.Status, degraded)
+				res.Status = status
+				if asJSON {
+					if err := ncli.WriteCommandResult(cmd, res, fleet.Freshness); err != nil {
+						return err
+					}
+				} else {
+					printLocate(e.stdout, cmd, res, scope, fleet, detail)
 				}
+			}
+			switch status {
+			case "ambiguous":
+				return term.WithIssue(exit(ExitIncomplete, "定位结果有歧义，请指定 --fabric、--vrf、--vlan 或 --vni"), term.Issue{Code: "scope_ambiguous"})
+			case "incomplete":
+				return term.WithIssue(exit(ExitIncomplete, "定位证据不完整"), term.Issue{Code: "evidence_incomplete"})
+			case "conflict":
+				return exit(ExitFindings, "观测存在冲突")
+			case "not_found":
 				return exit(ExitFindings, "")
 			}
 			return nil
@@ -211,45 +226,13 @@ func newLocate(e env) *cobra.Command {
 	}
 	ff.bindRead(c, false)
 	c.Flags().BoolVar(&asJSON, "json", false, "输出 JSON")
+	c.Flags().BoolVar(&detail, "detail", false, "展开各转发域的全部观测、VTEP 归属与缺证设备")
 	ncli.SetResultSchema(c, "fabric.locate.v2")
 	c.Flags().StringVar(&scope.Region, "region", "", "限制区域")
 	c.Flags().StringVar(&scope.VRF, "vrf", "", "限制 VRF")
 	c.Flags().StringVar(&vlan, "vlan", "", "限制 VLAN")
 	c.Flags().StringVar(&vni, "vni", "", "限制 VNI")
 	return c
-}
-
-func printLocate(e env, res endpoint.Result) {
-	w := e.stdout
-	if len(res.Missing) > 0 {
-		_, _ = fmt.Fprintf(w, "终端观测不完整：%s\n", strings.Join(res.Missing, "、"))
-	}
-	if len(res.Attached)+len(res.Remote) == 0 {
-		_, _ = fmt.Fprintf(w, "未找到 %s\n", res.Query)
-		return
-	}
-	_, _ = fmt.Fprintf(w, "%s：\n", res.Query)
-	for _, l := range res.Attached {
-		_, _ = fmt.Fprintf(w, "  接入  %s %s 端口 %s  VLAN %s / VNI %s  MAC %s %s（%s seq %d）\n", l.Region, l.Switch, orDashCLI(l.Port), l.VLAN, l.VNI, l.MAC, l.IP, l.Producer, l.Sequence)
-	}
-	remote := map[string]map[string]bool{}
-	for _, l := range res.Remote {
-		if l.PeerLearned {
-			_, _ = fmt.Fprintf(w, "  对端学习  %s %s 经 vPC peer-link 学到 VLAN %s 的 MAC %s\n", l.Region, l.Switch, l.VLAN, l.MAC)
-			continue
-		}
-		if remote[l.Region] == nil {
-			remote[l.Region] = map[string]bool{}
-		}
-		remote[l.Region][l.Switch] = true
-	}
-	for _, region := range slices.Sorted(maps.Keys(remote)) {
-		n := len(remote[region])
-		_, _ = fmt.Fprintf(w, "  远端  区域 %s 有 %d 台交换机经 EVPN 学到\n", region, n)
-	}
-	for _, a := range res.Anomalies {
-		_, _ = fmt.Fprintf(w, "  ⚠ %s\n", a)
-	}
 }
 
 func newCapacity(e env) *cobra.Command {

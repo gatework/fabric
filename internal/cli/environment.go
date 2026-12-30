@@ -84,10 +84,10 @@ func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOp
 		return nil, err
 	}
 	q := app.ReadRequest{Scope: scope, Intent: intent, Mode: read.Mode(), Selector: sel, Dimensions: dims, Bits: ff.bits, Compare: cmd.Name() == "diff"}
-	if cmd.Name() == "status" || cmd.Name() == "check" || cmd.Name() == "locate" || cmd.Name() == "capacity" || cmd.Name() == "topology" && intent == nil {
-		q.Region, _ = cmd.Flags().GetString("region")
-		q.Switch, _ = cmd.Flags().GetString("switch")
+	if scope == nil {
+		q.Region, q.Switch, q.SecondRegion = inspectionScope(cmd)
 	}
+	q.Collection, _ = cmd.Flags().GetString("collection")
 	f, err := app.ReadEnvironment(ctx, layout, profile, q)
 	if errors.Is(err, app.ErrPartial) {
 		return f, exit(ExitIncomplete, "部分设备缺少所需证据")
@@ -218,6 +218,10 @@ func resolveSnapshots(ctx context.Context, cmd *cobra.Command, env nboot.Env, co
 			path = set.ConfigDir()
 		}
 		sets[path] = set
+		// Suggestions must retain the public ID, never the private runtime path.
+		if err := cmd.Flags().SetAnnotation(key, "gatework.dev/snapshot-id", []string{set.ID}); err != nil {
+			return err
+		}
 		if err := f.Value.Set(path); err != nil {
 			return err
 		}

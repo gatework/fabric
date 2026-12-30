@@ -22,11 +22,17 @@ var errNotIndexed = errors.New("fabric: projection unavailable")
 // A byte-budget retry only replays the page query in the authorized view.
 func (r *reader) read(ctx context.Context) error {
 	r.page = emptyPage(r.q.Collection)
+	if r.action == "route.lookup" || r.action == "route.receipts" {
+		return r.fitPage(ctx, func() error { return r.routeTask(ctx) })
+	}
 	if r.action == "risk.compare" {
-		return r.fitPage(ctx, func() error { return r.compare(ctx) })
+		return r.compare(ctx)
 	}
 	return environment.Read(ctx, r.path, func(db *sql.DB) error {
 		if err := r.selectMembers(ctx, db); err != nil {
+			if r.action == "evidence.explain" && errors.Is(err, errNotIndexed) {
+				return r.explainPoint(ctx, db)
+			}
 			return err
 		}
 		return r.fitPage(ctx, func() error { return r.readSelected(ctx, db) })
@@ -35,6 +41,8 @@ func (r *reader) read(ctx context.Context) error {
 
 func (r *reader) readSelected(ctx context.Context, db *sql.DB) error {
 	switch r.action {
+	case "peers.inspect", "gateway.inspect", "endpoint.lookup":
+		return r.inspectTask(ctx, db)
 	case "reference.list", "baseline.evaluate", "baseline.explain", "intent.drift", "region.evaluate", "path.trace", "maintenance.assess":
 		return r.reviewPinned(ctx, db)
 	case "collection.quality", "retry.review":
@@ -83,7 +91,8 @@ func (r *reader) selectMembers(ctx context.Context, db *sql.DB) error {
 	if !ok {
 		return errNotIndexed
 	}
-	err := db.QueryRowContext(ctx, `SELECT evaluation_id,member_count,gap_count,digest FROM fabric_batches JOIN collections USING(collection_id) JOIN collection_hash USING(collection_id) WHERE module='fabric' AND collection_id=? AND version=?`, r.q.Collection, projectionVersion).Scan(&r.page.Evaluation, &r.memberCount, &r.gapCount, &r.digest)
+	var version int
+	err := db.QueryRowContext(ctx, `SELECT evaluation_id,member_count,gap_count,digest,version FROM fabric_batches JOIN collections USING(collection_id) JOIN collection_hash USING(collection_id) WHERE module='fabric' AND collection_id=? AND version IN (4,?)`, r.q.Collection, projectionVersion).Scan(&r.page.Evaluation, &r.memberCount, &r.gapCount, &r.digest, &version)
 	if errors.Is(err, sql.ErrNoRows) {
 		return errNotIndexed
 	}
@@ -91,7 +100,7 @@ func (r *reader) selectMembers(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if r.q.Evaluation != "" {
-		if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM private_evaluation_headers WHERE collection_id=? AND evaluation_id=?)", r.q.Collection, r.q.Evaluation).Scan(&ok); err != nil {
+		if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM fabric_index_versions WHERE collection_id=? AND evaluation_id=?)", r.q.Collection, r.q.Evaluation).Scan(&ok); err != nil {
 			return err
 		}
 		if !ok {
@@ -101,15 +110,9 @@ func (r *reader) selectMembers(ctx context.Context, db *sql.DB) error {
 	}
 	switch r.action {
 	case "risk.compare", "risk.list", "risk.evaluate", "diagnose":
-		if err := verifyEvaluation(ctx, db, r.q.Collection, r.page.Evaluation); err != nil {
+		if err := r.selectEvaluation(ctx, db, version); err != nil {
 			return err
 		}
-		if r.policy == "" {
-			if err := db.QueryRowContext(ctx, "SELECT policy FROM private_evaluation_headers WHERE evaluation_id=? AND collection_id=?", r.page.Evaluation, r.q.Collection).Scan(&r.policy); err != nil {
-				return err
-			}
-		}
-		r.page.Policy = r.policy
 	}
 	if err := r.authorize(ctx, db); err != nil {
 		return err
@@ -118,6 +121,43 @@ func (r *reader) selectMembers(ctx context.Context, db *sql.DB) error {
 		return nil
 	}
 	return r.selectObjects(ctx, db)
+}
+
+func (r *reader) selectEvaluation(ctx context.Context, db *sql.DB, version int) error {
+	if version == projectionVersion {
+		// Select identity, validation state and cursor generation in one
+		// lookup. Older archives have no page generations.
+		var dirty bool
+		var generation int64
+		err := db.QueryRowContext(ctx, `SELECT v.policy,v.dirty,g.generation FROM fabric_index_versions v
+ JOIN private_evaluation_headers USING(evaluation_id,collection_id,policy)
+ JOIN fabric_risk_pages g USING(evaluation_id,collection_id)
+ WHERE v.collection_id=? AND v.evaluation_id=?`, r.q.Collection, r.page.Evaluation).Scan(&r.policy, &dirty, &generation)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errEvaluationMismatch
+		}
+		if err != nil {
+			return err
+		}
+		if dirty {
+			if err := checkEvaluationRows(ctx, db, r.q.Collection); err != nil {
+				return err
+			}
+		}
+		r.digest += fmt.Sprintf(":%d", generation)
+	} else {
+		if err := verifyEvaluation(ctx, db, r.q.Collection, r.page.Evaluation); err != nil {
+			return err
+		}
+		if err := db.QueryRowContext(ctx, "SELECT policy FROM private_evaluation_headers WHERE evaluation_id=? AND collection_id=?", r.page.Evaluation, r.q.Collection).Scan(&r.policy); err != nil {
+			return err
+		}
+	}
+	if policyVersion(r.policy) == "" || version == 4 && r.policy == operationalDigest {
+		return environment.ErrReplayUnavailable
+	}
+	r.page.Policy = r.policy
+	return nil
 }
 
 func (r *reader) selectObjects(ctx context.Context, db *sql.DB) error {
@@ -174,7 +214,7 @@ func (r *reader) authorize(ctx context.Context, db *sql.DB) error {
 	r.members = nil
 	// The unrestricted, pseudonymous local view does not need any inventory
 	// fields. Never use this path when a device authorization hook is bound.
-	if !r.caller.Managed && allow == nil && r.q.Region == "" && !r.caller.Fields["ip"] {
+	if !isFleetTask(r.action) && !r.caller.Managed && allow == nil && r.q.Region == "" && !r.caller.Fields["ip"] {
 		r.unrestricted = true
 		return r.localKeys(ctx, db)
 	}
@@ -206,23 +246,25 @@ type indexedMember struct {
 	device nd.Device
 }
 
-func loadInventory(ctx context.Context, db *sql.DB, collection string) ([]indexedMember, error) {
+func loadInventory(ctx context.Context, db *sql.DB, collection string, count int) ([]indexedMember, error) {
 	rows, err := db.QueryContext(ctx, `SELECT device_key,device_json FROM private_members WHERE collection_id=? ORDER BY device_key`, collection)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []indexedMember
+	// The stored count is just a hint. Bound the initial allocation even
+	// for a damaged header. Decode borrowed JSON before advancing the row.
+	out := make([]indexedMember, 0, min(max(count, 0), 1024))
+	var raw sql.RawBytes
 	for rows.Next() {
-		var m indexedMember
-		var raw []byte
+		out = append(out, indexedMember{})
+		m := &out[len(out)-1]
 		if err := rows.Scan(&m.key, &raw); err != nil {
 			return nil, err
 		}
 		if json.Unmarshal(raw, &m.device) != nil || cache.DeviceKey(m.device, m.device.Labels["view"]) != m.key {
 			return nil, environment.ErrReplayUnavailable
 		}
-		out = append(out, m)
 	}
 	return out, rows.Err()
 }
@@ -233,8 +275,8 @@ func (r *reader) localKeys(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	defer rows.Close()
+	var key string
 	for rows.Next() {
-		var key string
 		if err := rows.Scan(&key); err != nil {
 			return err
 		}
@@ -433,7 +475,11 @@ func (r *reader) attach(key, raw string, ref EvidenceRef) []string {
 	ref.Freshness = "unknown"
 	if t, err := time.Parse(time.RFC3339Nano, ref.ObservedAt); err == nil && !t.After(r.now) {
 		ref.Freshness = "fresh"
-		if r.now.Sub(t) > 15*time.Minute {
+		window := riskMaxAge
+		if ref.Dimension == string(routeDimension) {
+			window = r.q.routeTTL()
+		}
+		if r.now.Sub(t) > window {
 			ref.Freshness = "stale"
 		}
 	}
@@ -451,10 +497,11 @@ func (o *objectRow) scan() []any {
 }
 
 func (r *reader) publish(o objectRow) ObjectRef {
-	out := ObjectRef{ID: r.objectID(o.key, o.subject), Kind: o.kind, Scope: o.scope}
+	out := ObjectRef{Kind: o.kind, Scope: o.scope}
 	out.Scope.Device = r.deviceID(o.key)
-	if o.kind == "switch" {
-		out.ID = out.Scope.Device
+	out.ID = out.Scope.Device
+	if o.kind != "switch" {
+		out.ID = r.objectID(o.key, o.subject)
 	}
 	if o.perm == "" || op.IsIdentityField(o.perm) && r.caller.Fields[o.perm] {
 		out.Name = o.detail
@@ -633,38 +680,37 @@ func (r *reader) records(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("fabric: read projection: %w", err)
 	}
 	defer rows.Close()
+	var from, to objectRow
+	var a, b, c, raw string
+	var ref EvidenceRef
+	fields := append([]any{&seq}, from.scan()...)
+	switch r.action {
+	case "object.resolve":
+	case "relation.list", "endpoint.attachments", "evpn.route":
+		fields = append(append(fields, &a), to.scan()...)
+	case "risk.list", "risk.evaluate", "diagnose":
+		fields = append(fields, &a, &b, &c)
+	default:
+		fields = append(fields, &a, &b)
+	}
+	fields = append(fields, &raw, &ref.Dimension, &ref.ObservedAt, &ref.Quality, &ref.Identity)
 	used := 0
 	for n := 0; rows.Next(); n++ {
 		if n >= r.limit || used >= 48<<10 {
 			r.page.NextCursor = r.cursor(seq)
 			break
 		}
-		var from, to objectRow
-		var a, b, c, raw string
-		var ref EvidenceRef
-		fields := append([]any{&seq}, from.scan()...)
-		switch r.action {
-		case "object.resolve":
-		case "relation.list", "endpoint.attachments", "evpn.route":
-			fields = append(append(fields, &a), to.scan()...)
-		case "risk.list", "risk.evaluate", "diagnose":
-			fields = append(fields, &a, &b, &c)
-		default:
-			fields = append(fields, &a, &b)
-		}
-		fields = append(fields, &raw, &ref.Dimension, &ref.ObservedAt, &ref.Quality, &ref.Identity)
 		if err := rows.Scan(fields...); err != nil {
 			return err
 		}
 		subject := r.publish(from)
 		ids := r.attach(from.key, raw, ref)
 		used += len(subject.Name) + len(subject.Scope.Region) + len(subject.Scope.VRF) + len(b) + len(to.detail) + 720
-		id := r.token("row", fmt.Sprint(r.q.Collection, "/", r.action, "/", seq))
 		switch r.action {
 		case "object.resolve":
 			r.page.Objects = append(r.page.Objects, subject)
 		case "relation.list", "endpoint.attachments", "evpn.route":
-			r.page.Relations = append(r.page.Relations, Relation{ID: id, Source: "observed", From: subject, Predicate: a, To: r.publish(to), EvidenceIDs: ids})
+			r.page.Relations = append(r.page.Relations, Relation{ID: r.rowID(seq), Source: "observed", From: subject, Predicate: a, To: r.publish(to), EvidenceIDs: ids})
 		case "risk.list", "risk.evaluate", "diagnose":
 			r.page.Findings = append(r.page.Findings, Finding{Rule: a, Subject: subject, Verdict: b, Severity: c, EvidenceIDs: ids})
 		default:
@@ -672,10 +718,14 @@ func (r *reader) records(ctx context.Context, db *sql.DB) error {
 			if err := json.Unmarshal([]byte(b), &val); err != nil {
 				return environment.ErrReplayUnavailable
 			}
-			r.page.Facts = append(r.page.Facts, Fact{ID: id, Subject: subject, Attribute: a, Value: val, Source: "observed", EvidenceIDs: ids})
+			r.page.Facts = append(r.page.Facts, Fact{ID: r.rowID(seq), Subject: subject, Attribute: a, Value: val, Source: "observed", EvidenceIDs: ids})
 		}
 	}
 	return rows.Err()
+}
+
+func (r *reader) rowID(seq int64) string {
+	return r.token("row", fmt.Sprint(r.q.Collection, "/", r.action, "/", seq))
 }
 
 // support attaches secondary dimensions after the page cursor has closed.
@@ -708,9 +758,10 @@ func (r *reader) support(ctx context.Context, db *sql.DB, collection string, key
 		return err
 	}
 	defer rows.Close()
+	r.page.Evidence = slices.Grow(r.page.Evidence, len(deps))
+	ref := EvidenceRef{Collection: collection}
+	var key, raw string
 	for rows.Next() {
-		ref := EvidenceRef{Collection: collection}
-		var key, raw string
 		if err := rows.Scan(&key, &ref.Dimension, &raw, &ref.ObservedAt, &ref.Quality, &ref.Identity); err != nil {
 			return err
 		}
@@ -747,7 +798,11 @@ func (r *reader) requiredSupport(collection string) map[string]map[string][]*[]s
 		if collection != r.page.Collection {
 			policy = r.page.BeforePolicy
 		}
-		if d := extraEvidence(f.Rule, policy); d != "" {
+		d := extraEvidence(f.Rule, policy)
+		if r.sameBatch && d == "" {
+			d = extraEvidence(f.Rule, r.page.BeforePolicy)
+		}
+		if d != "" {
 			need(f.Subject.Scope.Device, string(d), &f.EvidenceIDs)
 		}
 		for _, dim := range capacityDimensions(f.Subject) {

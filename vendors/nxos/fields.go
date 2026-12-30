@@ -10,10 +10,19 @@ type tokens struct {
 
 // split returns the fields of s. The result is valid until the next call.
 func (t *tokens) split(s string) []string {
+	return t.splitN(s, -1)
+}
+
+// splitN leaves the final column intact, including whitespace inside labels.
+func (t *tokens) splitN(s string, n int) []string {
 	t.buf = t.buf[:0]
 	for {
 		s = strings.TrimLeft(s, " \t")
 		if s == "" {
+			return t.buf
+		}
+		if len(t.buf)+1 == n {
+			t.buf = append(t.buf, s)
 			return t.buf
 		}
 		end := strings.IndexAny(s, " \t")

@@ -81,8 +81,8 @@ func TestVPCExtensionChecksBothLegs(t *testing.T) {
 	n, _ := in.Regions[0].Network(200)
 	n.Switches = []string{"DC1-BDR01"}
 	a, b := cabledSwitch(leafA, 8), cabledSwitch(leafB, 8)
-	a.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.12", VirtualPeerLink: "10.0.0.12"}
-	b.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.11", VirtualPeerLink: "10.0.0.11"}
+	a.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.12", VirtualPeerLink: "10.0.0.12", VirtualPeerLinkSource: "10.0.0.11"}
+	b.Config.VPC = &device.VPCDomain{ID: 10, KeepaliveDest: "198.51.100.11", VirtualPeerLink: "10.0.0.11", VirtualPeerLinkSource: "10.0.0.12"}
 	delete(a.Config.VLANs, 200)
 	obs := provision.NewObservation([]*device.Switch{a, b})
 	sheet := provision.AssignmentSheet{ExtendNetworks: true, Links: []provision.AccessLink{{VLANs: "200", Members: []provision.AccessMember{{Switch: leafA, Port: "Eth1/8"}, {Switch: leafB, Port: "Eth1/8"}}}}}

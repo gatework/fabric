@@ -67,7 +67,7 @@ func ruleDimensions(rule string) []string {
 // Member rules prior to v5 recorded only the runtime table. Retain their
 // source references when reading a frozen evaluation after a policy upgrade.
 func runtimeOnlyMember(rule, policy string) bool {
-	return policy != "" && policy != operationalDigest &&
+	return policy == digestV4 &&
 		(rule == string(check.RuleVPCMemberUnhealthy) || rule == string(check.RuleVPCMemberDegraded))
 }
 

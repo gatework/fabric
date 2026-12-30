@@ -2,9 +2,7 @@ package app
 
 import (
 	"context"
-	"net/netip"
 	"slices"
-	"strings"
 
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/vendors/nxos"
@@ -53,7 +51,7 @@ func CollectionComplete(ctx context.Context, m environment.VerifiedMember, dimen
 			nxos.Observe(ctx, &sw, dim, nxos.Text(ctx, o))
 		}
 	}
-	if ctx.Err() != nil || !sw.Configured() || !collectionIdentity(sw.Config, m.Device.Name, m.Device.Mgmt) {
+	if ctx.Err() != nil || !sw.Configured() || !sw.Config.MatchesCollectionIdentity(m.Device.Name, m.Device.Mgmt) {
 		return false
 	}
 	if len(dimensions) == 0 || slices.Equal(dimensions, []string{"all"}) {
@@ -69,28 +67,6 @@ func CollectionComplete(ctx context.Context, m environment.VerifiedMember, dimen
 		}
 	}
 	return true
-}
-
-// Loopback transports are useful for local simulations. Unlike a routable
-// inventory address, loopback must be explicit on the management interface.
-func collectionIdentity(cfg *device.Config, name string, addr netip.Addr) bool {
-	if !addr.IsLoopback() {
-		return cfg.MatchesIdentity(name, addr)
-	}
-	if name == "" || !strings.EqualFold(cfg.Hostname, name) || addr.Zone() != "" {
-		return false
-	}
-	for _, port := range cfg.Interfaces {
-		if port.Kind != device.KindMgmt {
-			continue
-		}
-		for _, a := range port.Addresses {
-			if a.Addr().Unmap() == addr.Unmap() {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // ModelCoverage requires every receipt for the selected probe to agree.

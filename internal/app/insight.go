@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io/fs"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/gatework/fabric/internal/assure"
 	"github.com/gatework/fabric/internal/fleet"
 	op "github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/store/environment"
@@ -23,33 +25,39 @@ import (
 // InsightRequest selects one immutable acquisition or a pair of evaluations.
 // Subject and evidence IDs are issued by a prior response to the same caller.
 type InsightRequest struct {
-	Previous    string   `json:"previous_collection_id,omitempty"`
-	Environment string   `json:"environment,omitempty"`
-	Collection  string   `json:"collection_id,omitempty"`
-	Subject     string   `json:"subject_id,omitempty"`
-	Evidence    string   `json:"evidence_id,omitempty"`
-	Evaluation  string   `json:"evaluation_id,omitempty"`
-	Before      string   `json:"before,omitempty"`
-	After       string   `json:"after,omitempty"`
-	Kind        string   `json:"kind,omitempty"`
-	Name        string   `json:"name,omitempty"`
-	IP          string   `json:"ip,omitempty"`
-	MAC         string   `json:"mac,omitempty"`
-	Fields      []string `json:"fields,omitempty"`
-	Scenario    string   `json:"scenario,omitempty"`
-	Attribute   string   `json:"attribute,omitempty"`
-	Predicate   string   `json:"predicate,omitempty"`
-	Rule        string   `json:"rule_id,omitempty"`
-	Severity    string   `json:"severity,omitempty"`
-	Region      string   `json:"region,omitempty"`
-	VRF         string   `json:"vrf,omitempty"`
-	VLAN        int      `json:"vlan,omitempty"`
-	VNI         int      `json:"vni,omitempty"`
-	Cursor      string   `json:"cursor,omitempty"`
-	Limit       int      `json:"limit,omitempty"`
-	Source      string   `json:"source_id,omitempty"`
-	Target      string   `json:"target_id,omitempty"`
-	Change      string   `json:"change,omitempty"`
+	boundaries   environment.Boundaries
+	runtimeTTL   time.Duration // Environment policy, never accepted from the wire.
+	Layer        string        `json:"layer,omitempty"`
+	Protocol     string        `json:"protocol,omitempty"`
+	Issues       bool          `json:"issues,omitempty"`
+	FailuresOnly bool          `json:"failures_only,omitempty"`
+	Previous     string        `json:"previous_collection_id,omitempty"`
+	Environment  string        `json:"environment,omitempty"`
+	Collection   string        `json:"collection_id,omitempty"`
+	Subject      string        `json:"subject_id,omitempty"`
+	Evidence     string        `json:"evidence_id,omitempty"`
+	Evaluation   string        `json:"evaluation_id,omitempty"`
+	Before       string        `json:"before,omitempty"`
+	After        string        `json:"after,omitempty"`
+	Kind         string        `json:"kind,omitempty"`
+	Name         string        `json:"name,omitempty"`
+	IP           string        `json:"ip,omitempty"`
+	MAC          string        `json:"mac,omitempty"`
+	Fields       []string      `json:"fields,omitempty"`
+	Scenario     string        `json:"scenario,omitempty"`
+	Attribute    string        `json:"attribute,omitempty"`
+	Predicate    string        `json:"predicate,omitempty"`
+	Rule         string        `json:"rule_id,omitempty"`
+	Severity     string        `json:"severity,omitempty"`
+	Region       string        `json:"region,omitempty"`
+	VRF          string        `json:"vrf,omitempty"`
+	VLAN         int           `json:"vlan,omitempty"`
+	VNI          int           `json:"vni,omitempty"`
+	Cursor       string        `json:"cursor,omitempty"`
+	Limit        int           `json:"limit,omitempty"`
+	Source       string        `json:"source_id,omitempty"`
+	Target       string        `json:"target_id,omitempty"`
+	Change       string        `json:"change,omitempty"`
 }
 
 // Scope identifies the observing device and its proven forwarding domain.
@@ -137,8 +145,9 @@ type Preview struct {
 	VLAN        int    `json:"vlan,omitempty"`
 }
 
-// Insight is a bounded page. Coverage and gap count describe the full selection.
-type Insight struct {
+// EvidencePage is the original wire contract for existing atomic actions.
+// Coverage and gap count describe the complete selection.
+type EvidencePage struct {
 	Quality     *CollectionQuality `json:"quality,omitempty"`
 	References  []ReferenceInfo    `json:"references,omitempty"`
 	Review      *ReviewSummary     `json:"review,omitempty"`
@@ -162,6 +171,19 @@ type Insight struct {
 	Preview      *Preview      `json:"preview,omitempty"`
 }
 
+// TaskPage extends the original wire schema for table-oriented operations.
+type TaskPage struct {
+	EvidencePage
+	Rows        []TaskRow `json:"rows,omitempty"`
+	Differences int       `json:"differences,omitempty"`
+}
+
+// Insight keeps the operation-specific extensions optional in the encoded reply.
+type Insight struct {
+	TaskPage
+	Receipts []RouteReceipt `json:"receipts,omitempty"`
+}
+
 // Document is shared by direct CLI and native operation callers. Keep the
 // envelope references consistent with the authorized, bounded result page.
 func (p Insight) Document(id, request string) map[string]any {
@@ -179,6 +201,9 @@ func (p Insight) Document(id, request string) map[string]any {
 func (p Insight) Status() string {
 	unknown := false
 	if p.Review != nil {
+		if p.Differences > 0 {
+			return "findings"
+		}
 		switch p.Review.Verdict {
 		case "fail", "blocked", "risky":
 			return "findings"
@@ -202,28 +227,33 @@ func (p Insight) Status() string {
 }
 
 func emptyPage(id string) Insight {
-	return Insight{Collection: id, Coverage: "complete", Objects: []ObjectRef{}, Facts: []Fact{}, Relations: []Relation{}, Findings: []Finding{}, Evidence: []EvidenceRef{}, Gaps: []Gap{}, Actions: []NextAction{}}
+	base := EvidencePage{Collection: id, Coverage: "complete", Objects: []ObjectRef{}, Facts: []Fact{}, Relations: []Relation{}, Findings: []Finding{}, Evidence: []EvidenceRef{}, Gaps: []Gap{}, Actions: []NextAction{}}
+	return Insight{EvidencePage: base}
 }
 
 type reader struct {
+	taskProofs            map[string][]taskProof
 	runtimeWindow         fleet.RuntimeWindow
 	digest                string
 	memberCount, gapCount int
 
-	unrestricted bool
-	limit        int
-	policy       string
-	q            InsightRequest
-	path, action string
-	caller       op.Caller
-	page         Insight
-	members      []indexedMember
-	keys         []string
-	devices      map[string]string
-	subject      string
-	operation    string
-	missing      []string
-	now          time.Time
+	sameBatch     bool
+	batchNotNewer bool
+	unrestricted  bool
+	limit         int
+	policy        string
+	q             InsightRequest
+	path, action  string
+	caller        op.Caller
+	signer        hash.Hash // One caller, used sequentially within this read only.
+	page          Insight
+	members       []indexedMember
+	keys          []string
+	devices       map[string]string
+	subject       string
+	operation     string
+	missing       []string
+	now           time.Time
 }
 
 // LocalCaller uses a separately provisioned deployment key for stable CLI
@@ -237,12 +267,24 @@ func LocalCaller(env, file string, fields map[string]bool) (op.Caller, error) {
 }
 
 func validSelection(action string, q InsightRequest) bool {
+	if (q.Issues || q.FailuresOnly) && (q.Issues && q.FailuresOnly || action != "peers.inspect" && action != "gateway.inspect") {
+		return false
+	}
+	if (q.Layer != "" || q.Protocol != "") && (action != "peers.inspect" || !assure.ValidPeerFilter(q.Layer, q.Protocol)) {
+		return false
+	}
 	switch q.Severity {
 	case "", "low", "medium", "high", "critical":
 	default:
 		return false
 	}
 	switch action {
+	case "endpoint.lookup":
+		return q.Collection != "" && (q.IP != "") != (q.MAC != "") && q.Name == ""
+	case "route.receipts":
+		return q.Collection == "" && q.IP != "" && q.MAC == "" && q.Name == "" && q.VRF != ""
+	case "route.lookup":
+		return q.Collection != "" && q.IP != "" && q.MAC == "" && q.Name == "" && q.VRF != ""
 	case "baseline.evaluate", "baseline.explain", "intent.drift", "maintenance.assess":
 		return q.Collection != "" && q.Subject != "" && !strings.Contains(q.Subject, ".")
 	case "region.evaluate":
@@ -337,7 +379,7 @@ func (r *reader) fitPage(ctx context.Context, read func() error) error {
 			return err
 		}
 		if r.operation == "risk.explain" || r.operation == "risk.recheck" {
-			for _, rule := range ArchivedRules() {
+			for _, rule := range policyRules(r.page.Policy) {
 				if rule.ID == r.q.Rule {
 					r.page.Explanation = &rule
 					break
@@ -349,15 +391,15 @@ func (r *reader) fitPage(ctx context.Context, read func() error) error {
 		}
 		readTime := time.Since(start)
 		encode := time.Now()
-		data, err := json.Marshal(&r.page)
+		size, err := r.fitTaskRows()
 		if err != nil {
 			return err
 		}
 		riskLogger(ctx).DebugContext(ctx, "fabric insight page",
 			"operation", r.action, "read", readTime, "encode", time.Since(encode),
-			"attempt", attempt, "limit", r.limit, "bytes", len(data),
+			"attempt", attempt, "limit", r.limit, "bytes", size,
 			"gaps", r.page.GapCount, "has_more", r.page.NextCursor != "")
-		if len(data) <= 48<<10 {
+		if size <= 48<<10 {
 			return nil
 		}
 		if r.limit == 1 {
@@ -367,10 +409,31 @@ func (r *reader) fitPage(ctx context.Context, read func() error) error {
 	}
 }
 
+type byteCounter int
+
+func (n *byteCounter) Write(p []byte) (int, error) {
+	*n += byteCounter(len(p))
+	return len(p), nil
+}
+
+// Let the encoder reuse its buffer without copying a full page just to
+// measure it. Encode adds exactly one newline beyond Marshal's payload.
+func encodedPageSize(page *Insight) (int, error) {
+	var n byteCounter
+	if err := json.NewEncoder(&n).Encode(page); err != nil {
+		return 0, err
+	}
+	return int(n) - 1, nil
+}
+
 func (r *reader) token(label, value string) string {
-	m := hmac.New(sha256.New, r.caller.Key)
-	m.Write([]byte("fabric.v1\x00" + label + "\x00" + value))
-	return base64.RawURLEncoding.EncodeToString(m.Sum(nil)[:18])
+	if r.signer == nil {
+		r.signer = hmac.New(sha256.New, r.caller.Key)
+	} else {
+		r.signer.Reset()
+	}
+	r.signer.Write([]byte("fabric.v1\x00" + label + "\x00" + value))
+	return base64.RawURLEncoding.EncodeToString(r.signer.Sum(nil)[:18])
 }
 
 func (r *reader) objectID(key, id string) string {
@@ -379,6 +442,33 @@ func (r *reader) objectID(key, id string) string {
 
 func (r *reader) evidenceID(key, id string) string {
 	return r.deviceID(key) + "." + r.token("evidence", id)
+}
+
+// Task rows already have a whole-batch verdict. Shorten only the emitted
+// slice, keeping the cursor relative to the request, without replaying every
+// device again for each size adjustment.
+func (r *reader) fitTaskRows() (int, error) {
+	size, err := encodedPageSize(&r.page)
+	if err != nil || size <= 48<<10 || len(r.page.Rows) == 0 {
+		return size, err
+	}
+	start, err := r.position()
+	if err != nil {
+		return 0, err
+	}
+	for size > 48<<10 {
+		if len(r.page.Rows) < 2 {
+			return 0, term.ErrResultLimit
+		}
+		r.page.Rows = r.page.Rows[:len(r.page.Rows)/2]
+		r.attachTaskProofs()
+		r.page.NextCursor = r.cursor(start + int64(len(r.page.Rows)))
+		size, err = encodedPageSize(&r.page)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return size, nil
 }
 
 // A full view uses the immutable batch digest. A restricted view must also

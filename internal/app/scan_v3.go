@@ -54,6 +54,18 @@ func retireProjection(ctx context.Context, tx *sql.Tx, id string, version int) e
 	if version < 1 {
 		return environment.ErrReplayUnavailable
 	}
+	if version == 4 {
+		// Never retire a catalog whose evidence requirements we cannot verify.
+		var known bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM fabric_batches b
+   JOIN fabric_index_versions v USING(collection_id,evaluation_id) WHERE b.collection_id=?1)
+   AND NOT EXISTS(SELECT 1 FROM fabric_index_versions WHERE collection_id=?1 AND policy NOT IN (?2,?3))`, id, digestV4, digestV5).Scan(&known); err != nil {
+			return err
+		}
+		if !known {
+			return environment.ErrReplayUnavailable
+		}
+	}
 	// Install the evidence tables before querying views against older stores.
 	if err := environment.RegisterEvaluation(ctx, tx, id, evaluationID(id, rules), policyDigest(rules)); err != nil {
 		return err

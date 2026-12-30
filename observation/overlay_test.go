@@ -122,6 +122,8 @@ func TestOverlayRequiresConsistentVPCMembership(t *testing.T) {
 		{file: "vpc.txt"},
 		{file: "vpc_ready.txt", replace: "domain 10", with: "domain 11"},
 		{file: "vpc_ready.txt", replace: "vpc 10", with: "vpc 11"},
+		{file: "vpc_ready.txt", replace: "vpc 10", with: "vpc 10\ninterface port-channel20\n  vpc 20"},
+		{file: "vpc_ready.txt", replace: " source 10.0.0.11", with: ""},
 	} {
 		c := overlayCapture(t, map[evidence.Dimension]string{device.DimConfig: "leaf.cfg", device.DimVPC: tc.file})
 		if tc.replace != "" {

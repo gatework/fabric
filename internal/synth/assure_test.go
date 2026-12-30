@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/device"
@@ -80,13 +81,14 @@ func TestStatusIncludesMissingSelectedSwitches(t *testing.T) {
 	observed := all[:len(all)-1]
 	input := status.Input{Name: ir.Name, Intent: ir, Switches: observed}
 	r := status.Build([]status.Input{input}).Regions[0]
-	if r.Level != status.LevelUnknown || r.Levels[status.LevelUnknown.String()] != 1 || r.Switches[0].Name != all[len(all)-1].Name || r.Mean != 100 {
+	// The missing leaf and both spines lacking its reverse adjacency are unresolved.
+	if r.Level != status.LevelUnknown || r.Levels[status.LevelUnknown.String()] != 1+len(ir.ByRole(fabric.RoleSpine)) || r.Switches[0].Name != all[len(all)-1].Name || r.Mean != 100 {
 		t.Fatalf("missing switch suppressed: %+v", r)
 	}
 	input.Expected = ir.Switches[:1]
 	input.Switches = all[:1]
 	r = status.Build([]status.Input{input}).Regions[0]
-	if len(r.Switches) != 1 || r.Level != status.LevelHealthy || r.Switches[0].Sessions.Total != len(ir.VTEPs()) {
+	if len(r.Switches) != 1 || r.Level != status.LevelUnknown || r.Switches[0].OSPF.Known || r.Switches[0].OSPF.Up != 0 || r.Switches[0].Sessions.Total != len(ir.VTEPs()) {
 		t.Fatalf("filtered scope lost expected peers: %+v", r)
 	}
 	input.UnobservedRoles = []fabric.Role{fabric.RoleLeaf}
@@ -198,6 +200,7 @@ func TestLocateAndImpactPreserveVLAN(t *testing.T) {
 func TestDuplicateIPStaysWithinRoutingDomain(t *testing.T) {
 	t.Parallel()
 	sw := &device.Switch{Name: "L", Region: "r", Config: device.NewConfig()}
+	sw.Coverage = sw.Coverage.With(device.DimConfig, evidence.StatusComplete).With(device.DimMACIPs, evidence.StatusComplete)
 	sw.Config.Interfaces["Vlan100"] = device.Interface{VRF: "red"}
 	sw.Config.Interfaces["Vlan200"] = device.Interface{VRF: "blue"}
 	const ip = "192.0.2.1"

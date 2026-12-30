@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/gatework/fabric/observation"
+	"github.com/gatework/fabric/vendors/nxos"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/store/environment"
 )
 
@@ -46,24 +48,82 @@ const evaluationChecks = `
  LEFT JOIN fabric_evaluations f USING(collection_id,evaluation_id,subject,rule)
  WHERE f.evaluation_id IS NULL;`
 
+// Existing history views are registered by their exact DDL. Install new
+// names rather than changing their meaning in a populated database.
+const pageDDL = `
+ CREATE TABLE IF NOT EXISTS fabric_risk_pages(
+  evaluation_id TEXT PRIMARY KEY REFERENCES fabric_index_versions(evaluation_id) ON DELETE CASCADE,
+  collection_id TEXT NOT NULL REFERENCES collections ON DELETE CASCADE,
+  generation INTEGER NOT NULL CHECK(generation>0)
+ ) WITHOUT ROWID;
+ CREATE INDEX IF NOT EXISTS fabric_page_collection ON fabric_risk_pages(collection_id);`
+
+// Empty supporting clocks cannot represent confirmed outcomes of rules that
+// require configuration. Older v4 member rules deliberately had one proof.
+const missingClocks = `SELECT p.collection_id,p.evaluation_id AS record,0 AS valid
+ FROM private_evaluations p JOIN fabric_index_versions v USING(collection_id,evaluation_id)
+ JOIN fabric_batches b USING(collection_id)
+ WHERE b.version IN (4,5) AND p.status IN ('pass','fail') AND (
+ p.observed_at='' OR p.observation_id IS NULL OR
+ (p.supporting_at='' AND (
+ p.rule IN ('fabric.vpc_unhealthy','fabric.vni_not_operational','segment_mapping_conflict')
+ OR (p.rule IN ('fabric.vpc_member_unhealthy','fabric.vpc_member_degraded') AND p.policy<>'` + digestV4 + `')))
+ OR (p.supporting_at<>'' AND NOT EXISTS(
+ SELECT 1 FROM fabric_evidence_refs s JOIN observations o USING(collection_id,device_key,observation_id)
+ WHERE s.collection_id=p.collection_id AND s.device_key=p.device_key AND s.dimension='configuration'
+ AND o.observed_at=p.supporting_at AND s.quality='complete' AND s.identity='matched')))`
+
+// Even matching private and projected clocks cannot substitute the wrong
+// observation from the same session. Compare each complete dimension once,
+// against the frozen command digest in the underlying observation.
+var sourceMismatch = sourceChecks()
+
+var clockErrors = missingClocks + `
+ UNION ALL SELECT r.collection_id,r.device_key,0 FROM fabric_evidence_refs r
+ JOIN fabric_batches b USING(collection_id)
+ LEFT JOIN observations o USING(collection_id,device_key,observation_id)
+ WHERE b.version IN (4,5) AND r.quality='complete' AND ` + sourceMismatch
+
+func sourceChecks() string {
+	var q strings.Builder
+	q.WriteString(`(
+ r.identity<>'matched' OR o.status IS NOT 'complete' OR
+ r.observed_at IS NOT rtrim(rtrim(substr(o.observed_at,1,29),'0'),'.')||'Z' OR
+ o.command_sha256 IS NOT CASE r.dimension`)
+	// Only built-in dimensions and digests are included in persisted view DDL.
+	for _, p := range nxos.Probes() {
+		fmt.Fprintf(&q, " WHEN '%s' THEN '%s'", p.Dimension, evidence.DigestString(p.Command))
+	}
+	q.WriteString(" END)")
+	return q.String()
+}
+
+var projectionChecks = strings.NewReplacer("fabric_scale_errors_v4", "fabric_scale_errors_v5",
+	"b.version IN (3,4)", "b.version=5").Replace(scaleChecks) +
+	`CREATE VIEW IF NOT EXISTS fabric_clock_errors_v5 AS ` + clockErrors + `;`
+
 func registerIndexChecks(ctx context.Context, tx *sql.Tx, collection, evaluation, policy string) error {
-	if _, err := tx.ExecContext(ctx, evaluationChecks+scaleChecks); err != nil {
+	if _, err := tx.ExecContext(ctx, evaluationChecks+scaleChecks+projectionChecks+pageDDL); err != nil {
 		return fmt.Errorf("fabric: install evaluation checks: %w", err)
 	}
-	if err := environment.RegisterPrivateIndexes(ctx, tx, "fabric_index_versions"); err != nil {
+	if err := environment.RegisterPrivateIndexes(ctx, tx, "fabric_index_versions", "fabric_risk_pages"); err != nil {
 		return err
 	}
-	if err := environment.RegisterHistoryView(ctx, tx, "fabric_index_errors"); err != nil {
-		return err
-	}
-	if err := environment.RegisterHistoryView(ctx, tx, "fabric_scale_errors_v4"); err != nil {
-		return err
+	for _, view := range []string{"fabric_index_errors", "fabric_scale_errors_v4", "fabric_scale_errors_v5", "fabric_clock_errors_v5"} {
+		if err := environment.RegisterHistoryView(ctx, tx, view); err != nil {
+			return err
+		}
 	}
 	if err := installInvalidation(ctx, tx); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO fabric_index_versions(collection_id,evaluation_id,policy) VALUES(?,?,?)`, collection, evaluation, policy)
-	return err
+	if _, err := tx.ExecContext(ctx, `INSERT INTO fabric_index_versions(collection_id,evaluation_id,policy) VALUES(?,?,?)`, collection, evaluation, policy); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO fabric_risk_pages(evaluation_id,collection_id,generation) VALUES(?,?,1)`, evaluation, collection); err != nil {
+		return err
+	}
+	return installRiskLedger(ctx, tx)
 }
 
 // No index is published until collection_hash is committed. Subsequent
@@ -75,7 +135,7 @@ func installInvalidation(ctx context.Context, tx *sql.Tx) error {
 	const template = `CREATE TRIGGER IF NOT EXISTS invalidate_{table}_{op} AFTER {op} ON {table}
  WHEN EXISTS(SELECT 1 FROM collection_hash WHERE collection_id IN ({keys}))
  BEGIN UPDATE fabric_index_versions SET dirty=1 WHERE collection_id IN ({keys}) AND dirty=0; END`
-	for _, table := range []string{"fabric_evaluations", "private_evaluations", "fabric_evidence_refs", "fabric_objects", "private_evaluation_headers", "private_evaluation_evidence"} {
+	for _, table := range []string{"fabric_evaluations", "private_evaluations", "fabric_evidence_refs", "fabric_objects", "private_evaluation_headers", "private_evaluation_evidence", "observations"} {
 		for _, op := range []struct{ event, keys string }{
 			{"INSERT", "NEW.collection_id"}, {"DELETE", "OLD.collection_id"}, {"UPDATE", "OLD.collection_id,NEW.collection_id"},
 		} {
@@ -96,21 +156,44 @@ var errEvaluationMismatch = errors.New("fabric: evaluation index inconsistent wi
 
 func verifyEvaluation(ctx context.Context, q evaluationReader, collection, evaluation string) error {
 	var dirty bool
-	err := q.QueryRowContext(ctx, `SELECT dirty FROM fabric_index_versions v
- JOIN private_evaluation_headers USING(evaluation_id,collection_id,policy)
- WHERE collection_id=? AND evaluation_id=?`, collection, evaluation).Scan(&dirty)
+	var version int
+	err := q.QueryRowContext(ctx, `SELECT dirty,version FROM fabric_index_versions v JOIN private_evaluation_headers USING(evaluation_id,collection_id,policy) JOIN fabric_batches b USING(collection_id)
+ WHERE v.collection_id=? AND v.evaluation_id=?`, collection, evaluation).Scan(&dirty, &version)
 	if errors.Is(err, sql.ErrNoRows) {
 		return errEvaluationMismatch
 	}
-	if err != nil || !dirty {
+	if err != nil {
 		return err
 	}
-	return checkEvaluationRows(ctx, q, collection)
+	if dirty {
+		return checkEvaluationRows(ctx, q, collection)
+	}
+	if version == 4 {
+		// Pre-v6 writers could seal missing support even on a clean index.
+		return checkIndexErrors(ctx, q, collection, "SELECT 1 FROM ("+clockErrors+") WHERE collection_id=?1")
+	}
+	return nil
 }
 
 func checkEvaluationRows(ctx context.Context, q evaluationReader, collection string) error {
+	var version int
+	if err := q.QueryRowContext(ctx, "SELECT version FROM fabric_batches WHERE collection_id=?", collection).Scan(&version); err != nil {
+		return err
+	}
+	checks := `SELECT 1 FROM fabric_index_errors WHERE collection_id=?1 UNION ALL SELECT 1 FROM fabric_scale_errors_v4 WHERE collection_id=?1`
+	switch version {
+	case 4:
+		checks += ` UNION ALL SELECT 1 FROM (` + clockErrors + `) WHERE collection_id=?1`
+	case projectionVersion:
+		checks += ` UNION ALL SELECT 1 FROM fabric_scale_errors_v5 WHERE collection_id=?1 UNION ALL SELECT 1 FROM fabric_clock_errors_v5 WHERE collection_id=?1`
+	}
+	return checkIndexErrors(ctx, q, collection, checks)
+}
+
+// All checks are literal, version-specific private projection queries.
+func checkIndexErrors(ctx context.Context, q evaluationReader, collection, checks string) error {
 	var invalid bool
-	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM fabric_index_errors WHERE collection_id=?1 UNION ALL SELECT 1 FROM fabric_scale_errors_v4 WHERE collection_id=?1)`, collection).Scan(&invalid); err != nil {
+	if err := q.QueryRowContext(ctx, "SELECT EXISTS("+checks+")", collection).Scan(&invalid); err != nil {
 		return err
 	}
 	if invalid {
@@ -166,5 +249,15 @@ func rebuildIndex(ctx context.Context, tx *sql.Tx, id string) error {
 	}); err != nil {
 		return err
 	}
-	return sealRebuiltIndex(ctx, tx, id)
+	if err := sealRebuiltIndex(ctx, tx, id); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, "UPDATE fabric_risk_pages SET generation=generation+1 WHERE evaluation_id=? AND collection_id=?", indexed, id)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errEvaluationMismatch
+	}
+	return nil
 }

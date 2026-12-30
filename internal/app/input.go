@@ -12,6 +12,10 @@ func InsightInput(action string, bound bool) map[string]any {
 	fields := obj{"collection_id": identifier, "limit": obj{"type": "integer", "minimum": 1, "maximum": 100}, "cursor": identifier, "subject_id": identifier, "region": identifier, "vrf": identifier, "vlan": obj{"type": "integer", "minimum": 1, "maximum": 4094}, "vni": obj{"type": "integer", "minimum": 1, "maximum": 16777214}}
 	required := []string{"collection_id"}
 	switch action {
+	case "endpoint.lookup":
+		return endpointInput(fields, required, bound, identifier)
+	case "route.lookup", "route.receipts", "peers.inspect", "gateway.inspect":
+		return taskInput(action, fields, required, bound, identifier)
 	case "object.resolve":
 		fields["kind"] = identifier
 		for _, k := range []string{"ip", "mac", "name"} {
@@ -57,6 +61,13 @@ func InsightInput(action string, bound bool) map[string]any {
 
 type obj = map[string]any
 
+func endpointInput(fields obj, required []string, bound bool, identifier obj) obj {
+	fields["ip"], fields["mac"] = identifier, identifier
+	schema := inputSchema(fields, required, bound)
+	schema["anyOf"] = []any{obj{"required": []string{"ip"}}, obj{"required": []string{"mac"}}}
+	return schema
+}
+
 func reviewInput(action string, identifier obj, limit any) (obj, []string) {
 	fields := obj{"collection_id": identifier, "limit": limit, "cursor": identifier}
 	required := []string{"collection_id"}
@@ -99,4 +110,25 @@ func inputSchema(fields obj, required []string, bound bool) obj {
 		schema["not"] = obj{"anyOf": exclusions}
 	}
 	return schema
+}
+
+func taskInput(action string, fields obj, required []string, bound bool, identifier obj) obj {
+	switch action {
+	case "route.lookup", "route.receipts":
+		fields = obj{"collection_id": identifier, "vrf": identifier, "ip": identifier, "region": identifier, "limit": fields["limit"], "cursor": identifier}
+		if action == "route.receipts" {
+			delete(fields, "collection_id")
+			required = nil
+		}
+		required = append(required, "ip", "vrf")
+	case "peers.inspect":
+		fields = obj{"subject_id": identifier, "collection_id": identifier, "region": identifier, "limit": fields["limit"], "cursor": identifier}
+		fields["layer"] = obj{"type": "string", "enum": []string{"underlay", "overlay"}}
+		fields["protocol"] = obj{"type": "string", "enum": []string{"cdp", "ospf", "bgp", "nve", "vpc"}}
+		fallthrough
+	case "gateway.inspect":
+		fields["issues"], fields["failures_only"] = obj{"type": "boolean"}, obj{"type": "boolean"}
+
+	}
+	return inputSchema(fields, required, bound)
 }

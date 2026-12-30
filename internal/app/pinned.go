@@ -101,15 +101,24 @@ func (r *reader) reviewPinned(ctx context.Context, db *sql.DB) error {
 // owns every command and index, including duplicates, for receipt verification.
 func (r *reader) reviewInputs(ctx context.Context, m environment.VerifiedMember) (*device.Switch, []evidence.Dimension) {
 	dims := []evidence.Dimension{device.DimConfig}
-	switch {
-	case r.action == "region.evaluate" && r.q.Rule != "":
-		for _, d := range ruleCatalog[r.q.Rule].meta.Requires {
-			if d != device.DimConfig {
-				dims = append(dims, d)
+	switch r.action {
+	case "endpoint.lookup":
+		dims = LocateDimensions()
+	case "peers.inspect", "patrol":
+		dims = assure.SelectedPeerDimensions(r.q.Layer, r.q.Protocol)
+	case "gateway.inspect":
+		dims = assure.GatewayDimensions()
+	default:
+		switch {
+		case r.action == "region.evaluate" && r.q.Rule != "":
+			for _, d := range ruleCatalog[r.q.Rule].meta.Requires {
+				if d != device.DimConfig {
+					dims = append(dims, d)
+				}
 			}
+		case !strings.HasPrefix(r.action, "baseline.") && r.action != "intent.drift":
+			return rebuildSwitch(ctx, m), device.Dimensions()
 		}
-	case !strings.HasPrefix(r.action, "baseline.") && r.action != "intent.drift":
-		return rebuildSwitch(ctx, m), device.Dimensions()
 	}
 	original := m.Capture.Outputs
 	m.Capture.Outputs = nil
@@ -127,38 +136,21 @@ func (r *reader) reviewedSwitch(ctx context.Context, db *sql.DB, key string) (*d
 	if err != nil {
 		return nil, err
 	}
+	return r.verifiedSwitch(ctx, m, key)
+}
+func (r *reader) verifiedSwitch(ctx context.Context, m environment.VerifiedMember, key string) (*device.Switch, error) {
 	if allow := op.DeviceAuthorization(ctx); allow != nil && !allow("fabric", m.Device.Clone()) {
 		return nil, op.ErrDenied
 	}
 	sw, dims := r.reviewInputs(ctx, m)
-	for _, dim := range dims {
-		p, pos := commandProofForRead(&m.Member, sw, m.Proofs, dim, r.action != "maintenance.assess")
-		if p.quality != "complete" {
-			if p.reason == "dimension_missing" && sw.Configured() && nxos.Absent(sw.Config, dim) {
-				continue
-			}
-			sw.Coverage = sw.Coverage.With(dim, evidence.StatusPartial)
-			if dim != device.DimConfig && (r.action == "path.trace" || r.action == "maintenance.assess") {
-				r.gap(Gap{Code: p.reason, Dimension: string(dim), Subject: r.deviceID(key)})
-				// Partially decoded rows cannot participate in a forwarding or takeover verdict.
-				if pos >= 0 || p.reason == "ambiguous_observation" {
-					return nil, errReviewGap
-				}
-			}
-			continue
-		}
-		if dim != device.DimConfig {
-			r.runtimeWindow.Add(p.at)
-		}
-		r.page.Review.EvidenceCount++
-		if len(r.page.Evidence) < 32 {
-			r.attach(key, environment.ObservationID(ref.ID, key, pos), EvidenceRef{Dimension: string(dim), Quality: p.quality, Identity: p.identity, ObservedAt: p.at.Format(time.RFC3339Nano)})
-		}
-		if r.action == "maintenance.assess" && (p.at.After(r.now) || r.now.Sub(p.at) > riskMaxAge) {
-			r.gap(Gap{Code: "maintenance_evidence_stale", Dimension: string(dim), Subject: r.deviceID(key)})
-		}
+	if err := r.checkTaskEvidence(sw, m, dims, key); err != nil {
+		return nil, err
 	}
-	if !sw.Configured() || !sw.Config.MatchesIdentity(m.Device.Name, m.Device.Mgmt) || !sw.Role.Valid() || sw.Region == "" {
+	identified := sw.Config.MatchesIdentity(m.Device.Name, m.Device.Mgmt) && sw.Role.Valid()
+	if isFleetTask(r.action) || r.action == "patrol" {
+		identified = sw.Config.MatchesCollectionIdentity(m.Device.Name, m.Device.Mgmt)
+	}
+	if !sw.Configured() || !identified || sw.Region == "" {
 		r.gap(Gap{Code: "configuration_unverified", Dimension: "configuration", Subject: r.deviceID(key)})
 		return nil, errReviewGap
 	}
@@ -461,4 +453,43 @@ func verifiedIntentTargets(region *fabric.Region, switches []*device.Switch) boo
 
 func runtimeRule(id string) bool {
 	return slices.ContainsFunc(ruleCatalog[id].meta.Requires, func(dim evidence.Dimension) bool { return dim != device.DimConfig })
+}
+
+func (r *reader) checkTaskEvidence(sw *device.Switch, m environment.VerifiedMember, dims []evidence.Dimension, key string) error {
+	for _, dim := range dims {
+		p, pos := commandProofForRead(&m.Member, sw, m.Proofs, dim, r.action != "maintenance.assess")
+		if p.quality != "complete" {
+			if p.reason == "dimension_missing" && sw.Configured() && nxos.Absent(sw.Config, dim) {
+				continue
+			}
+			sw.Coverage = sw.Coverage.With(dim, evidence.StatusPartial)
+			if isFleetTask(r.action) || r.action == "patrol" {
+				r.gap(Gap{Code: p.reason, Dimension: string(dim), Subject: r.deviceID(key)})
+				clearUnverified(sw, dim)
+			}
+			if dim != device.DimConfig && (r.action == "path.trace" || r.action == "maintenance.assess") {
+				r.gap(Gap{Code: p.reason, Dimension: string(dim), Subject: r.deviceID(key)})
+				// Partially decoded rows cannot participate in a forwarding or takeover verdict.
+				if pos >= 0 || p.reason == "ambiguous_observation" {
+					return errReviewGap
+				}
+			}
+			continue
+		}
+		if dim != device.DimConfig {
+			r.runtimeWindow.Add(p.at)
+		}
+		r.page.Review.EvidenceCount++
+		if r.taskProofs != nil {
+			id := r.deviceID(key)
+			r.taskProofs[id] = append(r.taskProofs[id], taskProof{key, dim, pos, p})
+		} else if len(r.page.Evidence) < 32 {
+			r.attach(key, environment.ObservationID(r.q.Collection, key, pos), EvidenceRef{Dimension: string(dim), Quality: p.quality, Identity: p.identity, ObservedAt: p.at.Format(time.RFC3339Nano)})
+		}
+		if r.action == "maintenance.assess" && (p.at.After(r.now) || r.now.Sub(p.at) > riskMaxAge) {
+			r.gap(Gap{Code: "maintenance_evidence_stale", Dimension: string(dim), Subject: r.deviceID(key)})
+		}
+	}
+
+	return nil
 }

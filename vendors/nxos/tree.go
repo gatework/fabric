@@ -1,6 +1,7 @@
 package nxos
 
 import (
+	"context"
 	"strings"
 
 	"github.com/gatework/netops/v2/parse"
@@ -8,7 +9,6 @@ import (
 
 // node is one configuration line and the lines indented beneath it.
 type node struct {
-	line     int
 	text     string
 	fields   []string
 	children []*node
@@ -40,17 +40,26 @@ func (n *node) has(words ...string) bool {
 	return true
 }
 
-// buildTree turns indented configuration into a forest. Blank lines,
-// comments ("!") and the volatile header are skipped. Indentation of any
-// width nests a line under the closest less-indented line.
-func buildTree(content *parse.Content) []*node {
+// walkBlocks dispatches a complete top-level block as soon as the next
+// begins. Only strings may escape the visitor. Nodes and slices belong
+// to this invocation and are reused across blocks.
+func walkBlocks(ctx context.Context, source string, visit func(*node)) error {
 	type frame struct {
 		indent int
 		n      *node
 	}
-	var roots []*node
+	var block []*node
+	used := 0
 	var stack []frame
-	for line := range content.All() {
+	for line := range parse.Lines(source) {
+		if line.Number > configLimits.MaxLines {
+			return &parse.LimitError{Resource: "lines", Limit: configLimits.MaxLines, Observed: line.Number}
+		}
+		if line.Number%128 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		text := strings.TrimRight(line.Text, " \t\r")
 		trimmed := strings.TrimLeft(text, " \t")
 		// ParseConfig validated the whole text as UTF-8.
@@ -58,19 +67,34 @@ func buildTree(content *parse.Content) []*node {
 			continue
 		}
 		indent := len(text) - len(trimmed)
-		n := &node{line: line.Number, text: trimmed, fields: strings.Fields(trimmed)}
 		for len(stack) > 0 && stack[len(stack)-1].indent >= indent {
 			stack = stack[:len(stack)-1]
 		}
-		if len(stack) == 0 {
-			roots = append(roots, n)
-		} else {
+		if len(stack) == 0 && used != 0 {
+			visit(block[0])
+			used = 0
+		}
+		if used == len(block) {
+			block = append(block, new(node))
+		}
+		n := block[used]
+		used++
+		n.text = trimmed
+		n.fields = n.fields[:0]
+		n.children = n.children[:0]
+		for word := range strings.FieldsSeq(trimmed) {
+			n.fields = append(n.fields, word)
+		}
+		if len(stack) != 0 {
 			parent := stack[len(stack)-1].n
 			parent.children = append(parent.children, n)
 		}
 		stack = append(stack, frame{indent: indent, n: n})
 	}
-	return roots
+	if used != 0 {
+		visit(block[0])
+	}
+	return nil
 }
 
 // fingerprintText normalizes configuration text for fingerprinting: line

@@ -17,9 +17,11 @@ import (
 	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/fabric"
+	"github.com/gatework/fabric/internal/app"
 	"github.com/gatework/fabric/internal/bootstrap"
 	"github.com/gatework/fabric/internal/numbering"
 	"github.com/gatework/fabric/internal/review"
+	"github.com/gatework/netops/v2/patrol"
 )
 
 // Exit codes.
@@ -157,7 +159,7 @@ func run(ctx context.Context, args []string, e env) (exitCode int) {
 
 	}
 
-	ncli.Configure(root)
+	configureShell(root)
 	root.SetArgs(args)
 	root.SetIn(e.stdin)
 	root.SetOut(e.stdout)
@@ -169,6 +171,15 @@ func run(ctx context.Context, args []string, e env) (exitCode int) {
 		return ncli.ExitCode(writeErr)
 	}
 	return reportExit(ctx, e.stderr, output, err)
+}
+
+func configureShell(root *cobra.Command) {
+	ncli.Configure(root)
+	configureInvocation(root)
+	// The interactive help accepts an ID. Preserve the published operator schema.
+	if cmd, _, err := root.Find([]string{"diff"}); err == nil {
+		cmd.Flags().Lookup("from").Usage = "旧快照 ID（对比基准）"
+	}
 }
 
 func issueFor(err error) error {
@@ -206,6 +217,9 @@ func reportExit(ctx context.Context, stderr io.Writer, output *term.CommandOutpu
 		_, _ = fmt.Fprintln(stderr, output.Diagnostic(ExitIncomplete, term.SingleLine(err.Error())))
 		return ExitIncomplete
 	}
+	if code, ok := patrol.ExitCode(err); ok {
+		return code
+	}
 	if xe, ok := errors.AsType[*exitError](err); ok {
 		if xe.msg != "" {
 			_, _ = fmt.Fprintln(stderr, output.Diagnostic(xe.code, xe.msg))
@@ -224,7 +238,7 @@ func newRoot(e env) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.Example = "  fabric status --environment lab --offline\n  fabric cache import ./vxlan --environment lab\n  fabric change --show EXECUTION_ID --format markdown"
+	root.Example = "  fabric status --environment lab --offline\n  fabric locate 10.10.20.8 --fabric dc1\n  fabric peers --layer underlay --issues\n  fabric gateway --vni 10120\n  fabric route 10.10.20.8 --switch leaf01 --vrf PROD\n  fabric cache import ./vxlan --environment lab\n  fabric change --show EXECUTION_ID --format markdown"
 	root.Version = ncli.Version()
 	root.PersistentFlags().String("environment", "", "设备清单与缓存所属环境")
 	root.SetVersionTemplate("fabric {{.Version}}\n")
@@ -236,15 +250,18 @@ func newRoot(e env) *cobra.Command {
 	root.AddCommand(settings.Command(layout, settings.WithSnapshotIDs(func(body []byte) error {
 		return bootstrap.ValidateSettings(layout, body)
 	}, "snapshot", "backup_snapshot")))
+	collector := newCollect(e)
+	collector.AddCommand(newCollectRoute(e))
 	root.AddCommand(
-		newParse(e), newCollect(e), newCache(e, cachecmd.Command), newCache(e, cachecmd.Snapshots), newCheck(e), newBackup(e), newBaseline(e),
+		patrol.Command("fabric", app.ReadPatrol, layout), newPeers(e), newGateway(e), newRoute(e),
+		newParse(e), collector, newCache(e, cachecmd.Command), newCache(e, cachecmd.Snapshots), newCheck(e), newBackup(e), newBaseline(e),
 		newAdopt(e), newIntent(e), newChange(e),
 		newNetwork(e), newTenant(e), newSwitch(e), newPort(e), newAssign(e), newTemplate(e),
 		newReference(e), newRisk(e), newEvidence(e), newStatus(e), newDiff(e), newLocate(e), newPath(e), newTopology(e), newImpact(e), newCapacity(e),
 	)
 	(ncli.Workflows{
-		Query:    []string{"topology", "locate", "path"},
-		Inspect:  []string{"status", "check", "diff", "impact", "capacity", "backup", "risk"},
+		Query:    []string{"topology", "locate", "path", "route", "peers", "gateway"},
+		Inspect:  []string{"patrol", "status", "check", "diff", "impact", "capacity", "backup", "risk"},
 		Collect:  []string{"collect"},
 		Evidence: []string{"cache", "snapshot", "parse", "evidence"},
 		Intent:   []string{"reference", "adopt", "intent", "baseline", "network", "tenant", "switch", "port", "assign", "template"},
@@ -258,6 +275,7 @@ func newRoot(e env) *cobra.Command {
 		e.bindSnapshotViews(group)
 	}
 	setDefaultArgs(root)
+	configureQueries(root, e)
 	return root
 }
 

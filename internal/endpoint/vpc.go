@@ -40,16 +40,33 @@ func (x *Index) recordLeg(sw *device.Switch, l Location, expected int) {
 	x.legs[key] = proof
 }
 
-func (x *Index) dualHoming(rows []Location, switches map[string]string) string {
+// A valid bundle does not prove that this particular host was learned
+// there. Track corroboration per lookup, never in the shared leg cache.
+type attachment struct {
+	port      string
+	confirmed bool
+}
+
+func (x *Index) dualHoming(rows []Location, switches map[string]attachment, bindingKnown bool) string {
 	if len(switches) != 2 {
 		return "conflict"
 	}
 	var domain, member int
-	complete := true
+	complete := bindingKnown
 	for _, l := range rows {
+		complete = complete && switches[l.Switch].confirmed
 		peer := x.peers[regionSwitch{l.Region, l.Switch}]
 		if _, ok := switches[peer]; !ok || peer == l.Switch {
 			return "conflict"
+		}
+		a, b := x.peerDomains[regionSwitch{l.Region, l.Switch}], x.peerDomains[regionSwitch{l.Region, peer}]
+		switch a.PairHealth(b) {
+		case device.VPCFailed:
+			return "conflict"
+		case device.VPCUnknown:
+			complete = false
+		case device.VPCReady:
+			// Verify both local legs below.
 		}
 		p := x.legs[leg(l)]
 		if !p.known {

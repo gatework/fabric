@@ -28,8 +28,8 @@ import (
 //go:embed index.sql
 var indexDDL string
 
-const projectionVersion = 4
-const rules = "fabric.operational.v5"
+const projectionVersion = 5
+const rules = "fabric.operational.v6"
 
 type proof struct {
 	id, quality, identity, reason string
@@ -92,7 +92,7 @@ func projectSwitch(ctx context.Context, tx *sql.Tx, id string, m *environment.Me
 		return w.err
 	}
 	if repair {
-		return nil
+		return w.verifyOutcomes(ctx)
 	}
 	rows := make([]assess.Observation, 0, len(w.outcomes))
 	for _, o := range w.outcomes {
@@ -140,14 +140,19 @@ var operationalDigest = func() string {
 }()
 
 func policyDigest(policy string) string {
-	if policy == rules {
+	switch policy {
+	case rules:
 		return operationalDigest
+	case rulesV4:
+		return digestV4
+	case rulesV5:
+		return digestV5
 	}
 	return string(evidence.DigestString(policy))
 }
 
 func evaluationID(id, policy string) string {
-	if policy == rules {
+	if policy == rules || policy == rulesV4 || policy == rulesV5 {
 		policy = policyDigest(policy)
 	}
 	return string(evidence.DigestString(id + "\x00" + policy))

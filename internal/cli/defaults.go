@@ -70,6 +70,9 @@ func applyDefaults(ctx context.Context, c *cobra.Command, cfg bootstrap.Config) 
 		if f == nil {
 			f = c.PersistentFlags().Lookup(name)
 		}
+		if c.Flags().Changed("collection") && (name == "snapshot" || name == "intent") {
+			return nil
+		}
 		if f == nil || f.Changed || value == "" {
 			return nil
 		}

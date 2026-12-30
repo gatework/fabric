@@ -57,7 +57,7 @@ func ReadObservation(ctx context.Context, d nd.Device, dims []evidence.Dimension
 	probes := nxos.Probes()[:1]
 	config := probes[0]
 	var o Observation
-	err := o.read(ctx, req, probes)
+	err := o.read(ctx, req, probes, nil)
 	if ctx.Err() != nil {
 		return o, errors.Join(ctx.Err(), err)
 	}
@@ -75,25 +75,24 @@ func ReadObservation(ctx context.Context, d nd.Device, dims []evidence.Dimension
 	}
 	runtime := nxos.EffectiveProbes(sw.Config, dims)[1:]
 	if len(runtime) != 0 {
-		err = errors.Join(err, o.read(ctx, req, runtime))
+		// Only this invocation's successful, identity-bound configuration
+		// can witness an empty bundle table. Never promote a fallback.
+		var witness *device.Config
+		if err == nil && !DegradedReceipt(o.Freshness.Receipt) && answer.Identity == cache.IdentityMatched &&
+			answer.CollectionID != "" && sw.Configured() && sw.Config.MatchesIdentity(d.Name, d.Mgmt) {
+			witness = sw.Config
+		}
+		err = errors.Join(err, o.read(ctx, req, runtime, witness))
 	}
 	return o, errors.Join(err, ctx.Err())
 }
 
 // read appends one phase's chosen command answers and the shared receipt.
 // In offline mode NetOps can return the whole stored capture.
-func (o *Observation) read(ctx context.Context, req ops.RefreshRequest, probes []nxos.Probe) error {
+func (o *Observation) read(ctx context.Context, req ops.RefreshRequest, probes []nxos.Probe, witness *device.Config) error {
 	req.Probes, req.Dimensions = probeTable(probes)
 	req.Eligible = func(ctx context.Context, _ nd.Device, c capture.Capture) (map[evidence.Dimension]bool, error) {
-		sw := &device.Switch{}
-		eligible := make(map[evidence.Dimension]bool, len(probes))
-		for _, p := range probes {
-			if answer, ok := c.Answer(p.Command); ok && nxos.UsableOutput(answer) {
-				nxos.Observe(ctx, sw, p.Dimension, nxos.Text(ctx, answer))
-				eligible[p.Dimension] = sw.Has(p.Dimension)
-			}
-		}
-		return eligible, ctx.Err()
+		return reusableDimensions(ctx, c, probes, witness)
 	}
 	result, err := ops.Refresh(ctx, req)
 	if len(result.Freshness) == 0 {
@@ -137,6 +136,27 @@ func (o *Observation) read(ctx context.Context, req ops.RefreshRequest, probes [
 	o.addFreshness(meta)
 	o.Freshness.Oldest = oldestAnswer(o.Capture)
 	return err
+}
+
+// NetOps has already verified the cached device and logical view. Supply
+// the configuration only to the runtime probe whose empty response needs
+// a witness. Observe owns all syntax and semantic completeness checks.
+func reusableDimensions(ctx context.Context, c capture.Capture, probes []nxos.Probe, witness *device.Config) (map[evidence.Dimension]bool, error) {
+	eligible := make(map[evidence.Dimension]bool, len(probes))
+	for _, p := range probes {
+		answer, ok := c.Answer(p.Command)
+		if !ok || !nxos.UsableOutput(answer) {
+			continue
+		}
+		var sw device.Switch
+		if p.Dimension == device.DimPortChannels && witness != nil && answer.Identity == cache.IdentityMatched && answer.CollectionID != "" {
+			sw.Config = witness
+			sw.Coverage = sw.Coverage.With(device.DimConfig, evidence.StatusComplete)
+		}
+		nxos.Observe(ctx, &sw, p.Dimension, nxos.Text(ctx, answer))
+		eligible[p.Dimension] = sw.Has(p.Dimension)
+	}
+	return eligible, ctx.Err()
 }
 
 // NetOps has already selected and verified these answers. A failed auto

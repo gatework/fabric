@@ -252,6 +252,7 @@ func findingsBySwitch(fs []assess.Finding) map[string][]assess.Finding {
 // switch without declared addresses falls back to its observed configuration.
 func expectedPeers(in Input) peers {
 	p := peers{vteps: map[string]netip.Addr{}, spines: map[string]bool{}, vtepIDs: map[string]bool{}}
+	p.ospf = device.IndexOSPF(in.Intent, in.Switches)
 	declaredIDs := p.declaredAddresses(in.Intent)
 	for _, sw := range in.Switches {
 		if sw.Config == nil {
@@ -288,6 +289,7 @@ func expectedPeers(in Input) peers {
 
 // peers is what a switch is expected to peer with.
 type peers struct {
+	ospf                                        device.OSPFLinks
 	unknownSpines, unknownVTEPIDs, unknownVTEPs bool
 	vteps                                       map[string]netip.Addr
 	spines                                      map[string]bool
@@ -357,7 +359,7 @@ func health(in Input, sw *device.Switch, p peers, findings []assess.Finding) Swi
 	}
 	// Roles guide collection, but cannot invalidate an actual NVE row.
 	s.VNIs = vnis(sw, has(device.DimNVEVNIs))
-	s.OSPF = ospf(in.Intent, sw, has(device.DimOSPF))
+	s.OSPF = p.ospfRatio(in.Intent, sw)
 	s.VPC = vpc(sw, has(device.DimVPC))
 	if !s.VPC.Known && s.VPC.Total > 0 && !slices.Contains(s.Missing, device.DimVPC) {
 		s.Missing = append(s.Missing, device.DimVPC)
@@ -376,9 +378,9 @@ func health(in Input, sw *device.Switch, p peers, findings []assess.Finding) Swi
 	s.Score, s.Level = score(s)
 	if s.Level == LevelHealthy {
 		switch {
-		case s.VPCMembers.Degraded+s.VPCMembers.Unhealthy > 0 || s.NVEPeers.hasFailures() || s.VNIs.hasFailures():
+		case s.VPCMembers.Degraded+s.VPCMembers.Unhealthy > 0 || s.NVEPeers.hasFailures() || s.VNIs.hasFailures() || s.OSPF.hasFailures():
 			s.Level = LevelDegraded
-		case !s.VPC.Known && s.VPC.Total > 0 || sw.Role.VTEP() && !s.NVEPeers.Known:
+		case !s.VPC.Known && s.VPC.Total > 0 || sw.Role.VTEP() && !s.NVEPeers.Known || !s.OSPF.Known && s.OSPF.Total > 0:
 			s.Level = LevelUnknown
 		}
 	}
@@ -493,10 +495,10 @@ func vnis(sw *device.Switch, known bool) Ratio {
 	return r
 }
 
-// ospf counts full underlay adjacencies against the declared links, or
+// ospfRatio counts full underlay adjacencies against the declared links, or
 // against all adjacencies when the underlay is not managed.
-func ospf(intent *fabric.Region, sw *device.Switch, known bool) Ratio {
-	r := Ratio{Known: known}
+func (p *peers) ospfRatio(intent *fabric.Region, sw *device.Switch) Ratio {
+	r := Ratio{Known: sw.Has(device.DimOSPF)}
 	if intent == nil || intent.Underlay == nil {
 		for _, n := range sw.State.OSPF {
 			r.Total++
@@ -506,17 +508,15 @@ func ospf(intent *fabric.Region, sw *device.Switch, known bool) Ratio {
 		}
 		return r
 	}
-	full := map[string]bool{}
-	for _, n := range sw.State.OSPF {
-		if n.Full && n.Process == intent.Underlay.OSPFProcess && n.VRF == "default" {
-			port, _ := device.CanonicalInterface(n.Interface)
-			full[port] = true
-		}
-	}
 	for _, link := range intent.LinksOf(sw.Name) {
 		r.Total++
-		port, _ := device.CanonicalInterface(link.Local.Interface)
-		if full[port] {
+		a := p.ospf.CheckBoth(link.Local, link.Remote)
+		switch {
+		case a.Reason != "" && !a.Unknown():
+			r.Down++
+		case a.Unknown():
+			r.Known = false
+		default:
 			r.Up++
 		}
 	}
@@ -531,6 +531,9 @@ func vpc(sw *device.Switch, known bool) Ratio {
 	r := Ratio{Total: 1}
 	if known && sw.Configured() {
 		state := v.DomainHealth(sw.Config)
+		if state == device.VPCReady && v.MemberBindingHealth(sw.Config) != device.VPCReady {
+			return r
+		}
 		r.Known = state != device.VPCUnknown
 		if state == device.VPCReady {
 			r.Up = 1

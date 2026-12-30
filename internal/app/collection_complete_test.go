@@ -105,7 +105,7 @@ func TestCollectionIdentityLocalSimulator(t *testing.T) {
 		{"LAB", "0.0.0.0", false},
 		{"LAB", "::", false},
 	} {
-		if collectionIdentity(cfg, tc.name, netip.MustParseAddr(tc.address)) != tc.want {
+		if cfg.MatchesCollectionIdentity(tc.name, netip.MustParseAddr(tc.address)) != tc.want {
 			t.Errorf("name=%s addr=%s", tc.name, tc.address)
 		}
 	}

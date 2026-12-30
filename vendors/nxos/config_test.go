@@ -1,6 +1,8 @@
 package nxos_test
 
 import (
+	"context"
+	"errors"
 	"net/netip"
 	"os"
 	"strings"
@@ -29,6 +31,43 @@ func parseLeaf(tb testing.TB) *device.Config {
 		tb.Fatal(err)
 	}
 	return cfg
+}
+
+func TestConfigBlockIsolation(t *testing.T) {
+	t.Parallel()
+	const source = "hostname leaf\rvlan 100\r\n  name green\n  vn-segment 10100\n" +
+		"vlan 101\r  ! comment\r\nvlan 102\n\tname blue\n" +
+		"interface Ethernet1/1\n  description server 1\n  switchport\r" +
+		"interface Ethernet1/2\n  description server 2\n" +
+		"vlan 103\n    name blue\u00a0network"
+	cfg, err := nxos.ParseConfig(t.Context(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[fabric.VLAN]device.VLAN{
+		100: {Name: "green", VNI: 10100},
+		101: {},
+		102: {Name: "blue"},
+		103: {Name: "blue network"},
+	}
+	if diff := cmp.Diff(want, cfg.VLANs); diff != "" {
+		t.Fatal(diff)
+	}
+	if cfg.Hostname != "leaf" || cfg.Interfaces["Ethernet1/1"].Description != "server 1" ||
+		cfg.Interfaces["Ethernet1/2"].Description != "server 2" {
+		t.Fatal("later block replaced parsed values")
+	}
+}
+
+func TestConfigCancelledMidBlock(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	source := "hostname leaf\nip access-list lab\n" + strings.Repeat("  permit ip any any\n", 1024)
+	cfg, err := nxos.ParseConfig(&cancelAfterChecks{ctx, cancel, 3}, source)
+	if cfg != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled configuration was retained, error %v", err)
+	}
 }
 
 func TestParseConfigOverlay(t *testing.T) {

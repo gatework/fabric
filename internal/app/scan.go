@@ -99,6 +99,11 @@ func (stats *scanTimings) drain(ctx context.Context, db *environment.DB, id stri
 			return runScan(ctx, tx, id, &result)
 		})
 
+		if err != nil {
+			// A rolled-back scan has no publishable outcome. Keep only
+			// the batch identity for diagnosis and automatic backoff.
+			result = ScanResult{Collection: result.Collection}
+		}
 		if err == nil || id != "" || result.Collection == "" || ctx.Err() != nil {
 			return result, err
 		}
@@ -113,10 +118,21 @@ func (stats *scanTimings) drain(ctx context.Context, db *environment.DB, id stri
 
 func runScan(ctx context.Context, tx *sql.Tx, id string, out *ScanResult) error {
 	if id == "" {
+		if _, err := tx.ExecContext(ctx, indexDDL); err != nil {
+			return err
+		}
+		var skipped int
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM fabric_batches WHERE version<>?", projectionVersion).Scan(&skipped); err != nil {
+			return err
+		}
+		if skipped > 0 {
+			riskLogger(ctx).WarnContext(ctx, "fabric risk scan skipped incompatible projections", "reason", "migration_required", "batches", skipped)
+		}
 		err := tx.QueryRowContext(ctx, `SELECT c.collection_id FROM collections c WHERE module='fabric'
+ AND NOT EXISTS(SELECT 1 FROM fabric_batches b WHERE b.collection_id=c.collection_id AND b.version<>?3)
  AND NOT EXISTS(SELECT 1 FROM fabric_scans s WHERE s.collection_id=c.collection_id AND s.rules=?1)
  AND NOT EXISTS(SELECT 1 FROM fabric_scan_failures q WHERE q.collection_id=c.collection_id AND q.rules=?1 AND q.next_try>?2)
- ORDER BY coalesce(nullif(finished_at,''),started_at),c.collection_id LIMIT 1`, rules, time.Now().UTC().Unix()).Scan(&id)
+ ORDER BY coalesce(nullif(finished_at,''),started_at),c.collection_id LIMIT 1`, rules, time.Now().UTC().Unix(), projectionVersion).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			out.Reused = true
 			return scanGaps(ctx, tx, out)
@@ -227,6 +243,21 @@ func archiveScan(ctx context.Context, tx *sql.Tx, out *ScanResult) error {
 	}
 	out.Changes = maps.Clone(out.HistoricalChanges)
 	now := time.Now().UTC()
+	if err := installRiskLedger(ctx, tx); err != nil {
+		return err
+	}
+	if err := installLedgerChecks(ctx, tx); err != nil {
+		return err
+	}
+	// Verify the bounded active ledger before releasing any of its sources.
+	var broken bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM fabric_clock_errors_v6 WHERE valid IS NOT 1 OR collection_id IS NULL)
+ OR EXISTS(SELECT 1 FROM fabric_clock_set_errors)`).Scan(&broken); err != nil {
+		return err
+	}
+	if broken {
+		return errEvaluationMismatch
+	}
 	if err := advanceRisks(ctx, tx, out, now); err != nil {
 		return err
 	}

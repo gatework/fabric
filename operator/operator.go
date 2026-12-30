@@ -15,6 +15,7 @@ import (
 	"github.com/gatework/netops/v2/evidence"
 	op "github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/operator/replay"
+	"github.com/gatework/netops/v2/patrol"
 	"github.com/gatework/netops/v2/store/artifact"
 )
 
@@ -115,7 +116,7 @@ func catalog(s scope) []op.Operation {
 	for i := range ops {
 		ops[i] = ops[i].WithResultVersions(resultVersion(ops[i].ID))
 	}
-	return managedAccess(ops)
+	return managedAccess(patrol.Bind(ops, "fabric", ReadPatrol, s.environment))
 }
 
 func resultVersion(id string) int {

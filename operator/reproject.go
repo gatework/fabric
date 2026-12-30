@@ -3,17 +3,15 @@ package operator
 import (
 	"context"
 	"net/netip"
-	"regexp"
 
+	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/observation"
+	"github.com/gatework/fabric/vendors/nxos"
+	"github.com/gatework/netops/v2/evidence"
 	op "github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/operator/replay"
 	wire "github.com/gatework/netparse/observation"
 )
-
-// A local route can carry any next-hop token. Check the whole name before
-// publishing it; classifying an interface by its prefix is insufficient.
-var projectedPort = regexp.MustCompile(`(?i)^(?:eth(?:ernet)?[1-9][0-9]{0,7}(?:/[1-9][0-9]{0,7}){1,2}|po(?:rt-channel)?[1-9][0-9]{0,7})$`)
 
 type projectedRow struct {
 	VNI        int        `json:"vni,omitempty"`
@@ -37,7 +35,7 @@ func reproject(ctx context.Context, req replay.Request) (replay.Page[projectedRo
 		page.Gaps = []string{"unsupported_platform"}
 		return page, nil
 	}
-	p, err := observation.Project(ctx, req.Member.Capture)
+	p, sw, err := observation.ProjectSwitch(ctx, req.Member.Capture)
 	if err != nil {
 		return page, err
 	}
@@ -73,7 +71,7 @@ func reproject(ctx context.Context, req replay.Request) (replay.Page[projectedRo
 			page.Add(req, row)
 		}
 	case "bindings":
-		if err := projectBindings(ctx, req, p.Snapshot.Bindings, &page); err != nil {
+		if err := projectBindings(ctx, req, p.Snapshot.Bindings, sw, &page); err != nil {
 			return replay.Page[projectedRow]{}, err
 		}
 	case "peers":
@@ -87,13 +85,22 @@ func reproject(ctx context.Context, req replay.Request) (replay.Page[projectedRo
 	return page, nil
 }
 
-func projectBindings(ctx context.Context, req replay.Request, bindings []wire.Binding, page *replay.Page[projectedRow]) error {
+func projectBindings(ctx context.Context, req replay.Request, bindings []wire.Binding, sw *device.Switch, page *replay.Page[projectedRow]) error {
+	// The parser now drops malformed route rows before projection. Keep
+	// the same public diagnostic for callers reviewing the surviving rows.
 	rejected := false
+	for _, dim := range []evidence.Dimension{device.DimL2Routes, device.DimMACIPs} {
+		for _, issue := range sw.Issues[dim] {
+			if issue.Code == nxos.IssueUnparsedLine {
+				rejected = true
+			}
+		}
+	}
 	for _, v := range bindings {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if v.Port != "" && !projectedPort.MatchString(v.Port) {
+		if v.Port != "" && !nxos.ValidRoutePort(v.Port) {
 			rejected = true
 			continue
 		}

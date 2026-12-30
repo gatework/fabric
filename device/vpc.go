@@ -2,6 +2,7 @@ package device
 
 import (
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -107,7 +108,7 @@ func (v *VPCStatus) PeerLinkHealth(cfg *Config) VPCHealth {
 		return VPCUnknown
 	}
 	d := cfg.VPC
-	virtual := d.VirtualPeerLink != ""
+	virtual := d.VirtualPeerLink != "" || d.VirtualPeerLinkSource != ""
 	if v.DomainID != d.ID || virtual != v.VirtualPeerLink {
 		return VPCFailed
 	}
@@ -122,9 +123,21 @@ func (v *VPCStatus) PeerLinkHealth(cfg *Config) VPCHealth {
 		}
 		want = port
 	}
+	// A pure virtual link has no required port row, but the configured
+	// endpoints must still establish a usable, non-looping path.
+	health := VPCReady
+	if virtual {
+		health = virtualEndpoints(d)
+		if health == VPCFailed {
+			return health
+		}
+	}
 	if len(v.PeerLinks) == 0 {
+		if want != "" && v.peerLinkConflict(cfg, bundleNumber(want), virtual) {
+			return VPCFailed
+		}
 		if virtual && want == "" {
-			return VPCReady
+			return health
 		}
 		return VPCUnknown
 	}
@@ -135,7 +148,7 @@ func (v *VPCStatus) PeerLinkHealth(cfg *Config) VPCHealth {
 	if group == 0 {
 		return VPCUnknown
 	}
-	if want != "" && group != bundleNumber(want) {
+	if want != "" && group != bundleNumber(want) || v.peerLinkConflict(cfg, group, virtual) {
 		return VPCFailed
 	}
 	if !virtual {
@@ -144,24 +157,64 @@ func (v *VPCStatus) PeerLinkHealth(cfg *Config) VPCHealth {
 		}
 		return VPCReady
 	}
-	return virtualLinkHealth(cfg, group, want != "")
+	return health
 }
 
-func virtualLinkHealth(cfg *Config, group int, logical bool) VPCHealth {
-	for _, i := range cfg.Interfaces {
-		if i.ChannelGroup == group {
-			return VPCFailed
+// A runtime-only virtual link is permitted, but cannot consume a server
+// bundle. Check both tables even when one is missing the other end.
+func (v *VPCStatus) peerLinkConflict(cfg *Config, group int, virtual bool) bool {
+	for name, port := range cfg.Interfaces {
+		if virtual && port.ChannelGroup == group {
+			return true
+		}
+		if (port.VPC != 0 || port.Admin == AdminDown) && bundleNumber(name) == group {
+			return true
 		}
 	}
-	if !logical {
-		return VPCReady
+	for _, member := range v.Members {
+		if bundleNumber(member.Port) == group {
+			return true
+		}
 	}
-	src, srcErr := netip.ParseAddr(cfg.VPC.VirtualPeerLinkSource)
-	dst, dstErr := netip.ParseAddr(cfg.VPC.VirtualPeerLink)
+	return false
+}
+
+func virtualEndpoints(d *VPCDomain) VPCHealth {
+	src, srcErr := netip.ParseAddr(d.VirtualPeerLinkSource)
+	dst, dstErr := netip.ParseAddr(d.VirtualPeerLink)
+	if src.Is4() && !src.IsGlobalUnicast() || dst.Is4() && !dst.IsGlobalUnicast() {
+		return VPCFailed
+	}
 	if srcErr != nil || dstErr != nil || !src.Is4() || !dst.Is4() {
 		return VPCUnknown
 	}
-	if src == dst || !src.IsGlobalUnicast() || !dst.IsGlobalUnicast() {
+	if src == dst {
+		return VPCFailed
+	}
+	return VPCReady
+}
+
+// PairHealth checks the declared synchronization path across two peers.
+// Each leg still needs its own live domain and forwarding evidence.
+func (d *VPCDomain) PairHealth(peer *VPCDomain) VPCHealth {
+	if d == nil || peer == nil || d.ID <= 0 || peer.ID <= 0 {
+		return VPCUnknown
+	}
+	virtual := d.VirtualPeerLink != "" || d.VirtualPeerLinkSource != ""
+	if d.ID != peer.ID || virtual != (peer.VirtualPeerLink != "" || peer.VirtualPeerLinkSource != "") {
+		return VPCFailed
+	}
+	if !virtual {
+		return VPCReady
+	}
+	a, b := virtualEndpoints(d), virtualEndpoints(peer)
+	if a == VPCFailed || b == VPCFailed {
+		return VPCFailed
+	}
+	if a == VPCUnknown || b == VPCUnknown {
+		return VPCUnknown
+	}
+	if d.VirtualPeerLink != peer.VirtualPeerLinkSource || d.VirtualPeerLinkSource != peer.VirtualPeerLink {
 		return VPCFailed
 	}
 	return VPCReady
@@ -197,35 +250,28 @@ func (s *Switch) ActiveVPCPort(domain, id int, vlan fabric.VLAN) (port string, k
 	if s.Config.VPC == nil || s.Config.VPC.ID != domain || !v.ReadyForAccess(domain) || id <= 0 || !s.Config.HostVLAN(vlan) {
 		return "", true
 	}
-	switch v.PeerLinkHealth(s.Config) {
-	case VPCUnknown:
-		return "", false
-	case VPCFailed:
+	// Keep checking the local member even if a different binding or the
+	// peer-link is missing. Only missing evidence can defer the result.
+	link, bindings := v.PeerLinkHealth(s.Config), v.MemberBindingHealth(s.Config)
+	if link == VPCFailed || bindings == VPCFailed {
 		return "", true
-	case VPCReady:
-		// Continue with the VLAN and local member checks.
 	}
-	if !v.VirtualPeerLink {
+	known = link == VPCReady && bindings == VPCReady
+	if !v.VirtualPeerLink && len(v.PeerLinks) == 1 {
 		ids, ok := ActiveVLANs(v.PeerLinks[0].VLANs)
-		if !ok {
-			return "", false
-		}
-		if !ids.Contains(uint16(vlan)) {
+		if ok && !ids.Contains(uint16(vlan)) {
 			return "", true
 		}
+		known = known && ok
 	}
-	var row *VPCMember
-	for i := range v.Members {
-		if v.Members[i].ID == id {
-			if row != nil {
-				return "", true
-			}
-			row = &v.Members[i]
-		}
+	i := slices.IndexFunc(v.Members, func(m VPCMember) bool { return m.ID == id })
+	if i == -1 {
+		return "", bindings == VPCReady
 	}
-	if row == nil || !row.Forwarding() {
+	if !v.Members[i].Forwarding() {
 		return "", true
 	}
+	row := &v.Members[i]
 	port, kind := CanonicalInterface(row.Port)
 	intf := s.Config.Interfaces[port]
 	if kind != KindPortChannel || intf.VPC != id || intf.Admin == AdminDown || !intf.Carries(vlan) {
@@ -236,11 +282,11 @@ func (s *Switch) ActiveVPCPort(domain, id int, vlan fabric.VLAN) (port string, k
 		return "", true
 	}
 	ids, ok := ActiveVLANs(row.VLANs)
-	if !ok {
-		return "", false
-	}
-	if !ids.Contains(uint16(vlan)) {
+	if ok && !ids.Contains(uint16(vlan)) {
 		return "", true
+	}
+	if !known || !ok {
+		return "", false
 	}
 	return port, true
 }

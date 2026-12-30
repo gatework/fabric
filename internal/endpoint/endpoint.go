@@ -42,6 +42,17 @@ type Location struct {
 	Flags    string   `json:"flags,omitempty"`
 }
 
+// Match the same EVPN alerts as the duplicate MAC assessment rule.
+func (l Location) duplicate() bool {
+	return (device.L2Route{Flags: l.Flags}).Duplicate()
+}
+
+// Remote control-plane routes and flagged rows carry independent evidence,
+// even when a MAC-IP binding already describes this placement.
+func (l Location) independent() bool {
+	return l.IP != "" || !l.Local && l.Source != device.DimMACs || l.duplicate()
+}
+
 // Region is the evidence of one region.
 type Region struct {
 	// Domains supplies reconciled VLAN, VNI and VRF evidence by switch.
@@ -57,18 +68,27 @@ type Region struct {
 type regionVTEP struct{ region, address string }
 type regionSwitch struct{ region, name string }
 
+// AttachedOn needs no routing or membership details. Keep the secondary
+// index narrow even when several tables record the same attachment.
+type localMAC struct {
+	mac  fabric.MAC
+	vlan fabric.VLAN
+	port string
+}
+
 // Index locates hosts across regions.
 type Index struct {
-	preserve   bool
-	byMAC      map[fabric.MAC][]Location
-	byLocal    map[string][]Location
-	byIP       map[string][]fabric.MAC
-	owners     map[regionVTEP][]string
-	peers      map[regionSwitch]string
-	legs       map[legKey]legProof
-	missingMAC []regionSwitch
-	missingIP  []regionSwitch
-	claims     ipClaims
+	preserve    bool
+	byMAC       map[fabric.MAC][]Location
+	byLocal     map[string][]localMAC
+	byIP        map[string][]fabric.MAC
+	owners      map[regionVTEP][]string
+	peers       map[regionSwitch]string
+	legs        map[legKey]legProof
+	peerDomains map[regionSwitch]*device.VPCDomain
+	coverage    map[regionSwitch]evidence.Coverage
+	missingMAC  []regionSwitch
+	missingIP   []regionSwitch
 }
 
 // Build indexes every switch whose tables were collected.
@@ -77,8 +97,10 @@ func Build(regions []Region) *Index {
 }
 
 func build(regions []Region, preserve bool) *Index {
-	x := &Index{preserve: preserve, byMAC: map[fabric.MAC][]Location{}, byLocal: map[string][]Location{}, byIP: map[string][]fabric.MAC{}, owners: map[regionVTEP][]string{}, peers: map[regionSwitch]string{}, claims: ipClaims{}}
+	x := &Index{preserve: preserve, byMAC: map[fabric.MAC][]Location{}, byLocal: map[string][]localMAC{}, byIP: map[string][]fabric.MAC{}, owners: map[regionVTEP][]string{}, peers: map[regionSwitch]string{}}
 	x.legs = make(map[legKey]legProof)
+	x.coverage = make(map[regionSwitch]evidence.Coverage)
+	x.peerDomains = make(map[regionSwitch]*device.VPCDomain)
 	for _, r := range regions {
 		x.indexOwners(r)
 	}
@@ -86,6 +108,7 @@ func build(regions []Region, preserve bool) *Index {
 		for _, sw := range r.Switches {
 			x.add(r, sw)
 			key := regionSwitch{r.Name, sw.Name}
+			x.coverage[key] = sw.Coverage
 			if !sw.Has(device.DimMACs) || !sw.Has(device.DimL2Routes) || !sw.Has(device.DimMACIPs) {
 				x.missingMAC = append(x.missingMAC, key)
 			}
@@ -97,7 +120,7 @@ func build(regions []Region, preserve bool) *Index {
 	for _, locs := range x.byMAC {
 		for _, l := range locs {
 			if l.Local {
-				x.byLocal[l.Switch] = append(x.byLocal[l.Switch], l)
+				x.byLocal[l.Switch] = append(x.byLocal[l.Switch], localMAC{l.MAC, l.VLAN, l.Port})
 			}
 		}
 	}
@@ -200,48 +223,40 @@ func (s Scope) matches(l Location) bool {
 
 // LookupScoped never combines MACs or next hops from distinct routing domains.
 func (x *Index) LookupScoped(query string, scope Scope) Result {
-	res := Result{Query: query}
-	var missing []regionSwitch
-	ip := ""
-	if mac, err := fabric.ParseMAC(query); err == nil {
-		res.MACs = []fabric.MAC{mac}
-		missing = x.missingMAC
-	} else if a, err := netip.ParseAddr(query); err == nil {
-		ip = a.Unmap().String()
-		res.MACs = slices.Clone(x.byIP[ip])
-		missing = x.missingIP
-	}
-	for _, key := range missing {
-		if scope.Region == "" || key.region == scope.Region {
-			res.Missing = append(res.Missing, key.name)
-		}
-	}
-	macs := res.MACs
-	res.MACs = nil
-	for _, m := range macs {
-		locs := x.byMAC[m]
-		domains := ipSegments(locs, ip, scope)
-		for _, l := range locs {
-			if !scope.matches(l) || ip != "" && l.IP != ip && (l.IP != "" || !domains[l.segment()]) {
-				continue
-			}
-			if len(res.MACs) == 0 || res.MACs[len(res.MACs)-1] != m {
-				res.MACs = append(res.MACs, m)
-			}
-			l.Members = slices.Clone(l.Members)
-			l.Owners = slices.Clone(l.Owners)
-			if l.Local {
-				res.Attached = append(res.Attached, l)
-			} else {
-				res.Remote = append(res.Remote, l)
-			}
-		}
-	}
-	sortLocations(res.Attached)
-	sortLocations(res.Remote)
-	res.Anomalies = x.anomalies(res, ip)
-	res.Status = x.classify(res)
+	res, _ := x.lookup(query, scope)
 	return res
+}
+
+// unresolved applies only to records outside the exact filter. An absent
+// VRF or VNI cannot prove that this record belongs to a different tenant.
+func (s Scope) unresolved(l Location) bool {
+	return (s.Region == "" || s.Region == l.Region) &&
+		(s.VRF == "" || l.VRF == "" || s.VRF == l.VRF) &&
+		(s.VLAN == 0 || l.VLAN == 0 || s.VLAN == l.VLAN) &&
+		(s.VNI == 0 || l.VNI == 0 || s.VNI == l.VNI)
+}
+
+type site struct {
+	regionSwitch
+	vlan       fabric.VLAN
+	local      bool
+	port, vtep string
+}
+
+func (l Location) site() site {
+	return site{regionSwitch{l.Region, l.Switch}, l.VLAN, l.Local, l.Port, l.VTEP}
+}
+
+type addressBindings map[site]bool
+
+func (b addressBindings) covers(l Location, coverage map[regionSwitch]evidence.Coverage) bool {
+	k := l.site()
+	if l.IP != "" {
+		b[k] = b[k] || complete(coverage[k.regionSwitch], l)
+		return false
+	}
+	confirmed, ok := b[k]
+	return ok && !l.independent() && (confirmed || !complete(coverage[k.regionSwitch], l))
 }
 
 func ipSegments(locs []Location, ip string, scope Scope) map[segment]bool {
@@ -285,9 +300,6 @@ func joinMACs(ms []fabric.MAC) string {
 	return strings.Join(parts, "、")
 }
 
-// DuplicateIPs lists IPs announced with more than one MAC.
-func (x *Index) DuplicateIPs() map[string][]fabric.MAC { return x.claims.duplicates() }
-
 // Count returns the number of distinct MACs and IPs indexed.
 func (x *Index) Count() (macs, ips int) { return len(x.byMAC), len(x.byIP) }
 
@@ -299,41 +311,159 @@ func (x *Index) AttachedOn(sw string, vlan fabric.VLAN, port string) int {
 	}
 	seen := map[fabric.MAC]bool{}
 	for _, l := range x.byLocal[sw] {
-		if (vlan == 0 || l.VLAN == vlan) && (port == "" || l.Port == port) {
-			seen[l.MAC] = true
+		if (vlan == 0 || l.vlan == vlan) && (port == "" || l.port == port) {
+			seen[l.mac] = true
 		}
 	}
 	return len(seen)
 }
 
-func (x *Index) classify(res Result) string {
-	domains := map[segment]bool{}
-	switches := map[string]string{}
+func (x *Index) lookup(query string, scope Scope) (Result, map[regionSwitch]bool) {
+	res := Result{Query: query}
+	unresolved := make(map[regionSwitch]bool)
+	var missing []regionSwitch
+	ip := ""
+	if mac, err := fabric.ParseMAC(query); err == nil {
+		res.MACs = []fabric.MAC{mac}
+		missing = x.missingMAC
+	} else if a, err := netip.ParseAddr(query); err == nil {
+		ip = a.Unmap().String()
+		res.MACs = slices.Clone(x.byIP[ip])
+		missing = x.missingIP
+	}
+	for _, key := range missing {
+		if scope.Region == "" || key.region == scope.Region {
+			res.Missing = append(res.Missing, key.name)
+		}
+	}
+	macs := res.MACs
+	res.MACs = nil
+	for _, m := range macs {
+		x.collectMatches(&res, m, ip, scope, unresolved)
+	}
+	sortLocations(res.Attached)
+	sortLocations(res.Remote)
+	res.Anomalies = x.anomalies(res, ip)
+	if len(unresolved) != 0 {
+		for key := range unresolved {
+			res.Missing = append(res.Missing, key.name)
+		}
+		slices.Sort(res.Missing)
+		res.Missing = slices.Compact(res.Missing)
+	}
+	res.Status = x.classify(res, ip != "")
+	if res.Status == "not_found" && !x.hasRegion(scope.Region) {
+		res.Status = "incomplete"
+	}
+	return res, unresolved
+}
+
+func (x *Index) hasRegion(region string) bool {
+	for key := range x.coverage {
+		if region == "" || key.region == region {
+			return true
+		}
+	}
+	return false
+}
+
+func (x *Index) collectMatches(res *Result, m fabric.MAC, ip string, scope Scope, unresolved map[regionSwitch]bool) {
+	locs := x.byMAC[m]
+	domains := ipSegments(locs, ip, scope)
+	// MAC-IP rows precede the other tables on each switch. Collapse
+	// matching placements only after filtering out unrelated addresses.
+	bindings := addressBindings{}
+	for _, l := range locs {
+		if !scope.matches(l) {
+			if (ip == "" || l.IP == ip) && scope.unresolved(l) {
+				unresolved[regionSwitch{l.Region, l.Switch}] = true
+			}
+			continue
+		}
+		if ip != "" && l.IP != ip && (l.IP != "" || !domains[l.segment()]) {
+			continue
+		}
+		if bindings.covers(l, x.coverage) {
+			continue
+		}
+		if len(res.MACs) == 0 || res.MACs[len(res.MACs)-1] != m {
+			res.MACs = append(res.MACs, m)
+		}
+		l.Members = slices.Clone(l.Members)
+		l.Owners = slices.Clone(l.Owners)
+		if l.Local {
+			res.Attached = append(res.Attached, l)
+		} else {
+			res.Remote = append(res.Remote, l)
+		}
+	}
+}
+
+func complete(c evidence.Coverage, l Location) bool {
+	return c.Status(l.Source).Complete() && (l.PortSource == "" || c.Status(l.PortSource).Complete())
+}
+
+func (x *Index) classify(res Result, byIP bool) string {
+	conflict := false
+	// IP ownership can span several VNIs in a VRF. Dual attachment
+	// still requires a single bridge. We only need to detect a second
+	// distinct scope, never to enumerate every domain in the result.
+	var bridge, domain segment
+	var seen, multipleBridges, multipleDomains bool
+	bindingKnown := !byIP
+	var remoteConfirmed bool
+	switches := map[string]attachment{}
 	for _, rows := range [][]Location{res.Attached, res.Remote} {
 		for _, l := range rows {
-			if l.Conflict {
-				return "conflict"
+			conflict = conflict || l.Conflict
+			confirmed := complete(x.coverage[regionSwitch{l.Region, l.Switch}], l)
+			bindingKnown = bindingKnown || l.IP != "" && confirmed
+			remoteConfirmed = remoteConfirmed || !l.Local && confirmed
+			d := l.segment()
+			multipleBridges = multipleBridges || seen && d != bridge
+			bridge = d
+			if byIP {
+				d = d.addressDomain()
 			}
-			domains[l.segment()] = true
+			multipleDomains = multipleDomains || seen && d != domain
+			domain, seen = d, true
 			if l.Local {
 				port := cmp.Or(l.Bundle, l.Port)
-				if was := switches[l.Switch]; was != "" && port != "" && was != port {
-					return "conflict"
+				prev := switches[l.Switch]
+				if prev.port != "" && port != "" && prev.port != port {
+					conflict = true
 				}
-				switches[l.Switch] = cmp.Or(port, switches[l.Switch])
+				switches[l.Switch] = attachment{port: cmp.Or(port, prev.port), confirmed: prev.confirmed || confirmed && port != ""}
 			}
 		}
 	}
 	switch {
-	case len(domains) > 1:
+	case multipleDomains:
 		return "ambiguous"
-	case len(res.MACs) > 1 || len(res.Anomalies) > 0:
+	case len(res.MACs) > 1:
+		return "conflict"
+	case multipleBridges:
+		return "ambiguous"
+	case conflict || len(res.Anomalies) > 0:
 		return "conflict"
 	case len(switches) > 1:
-		return x.dualHoming(res.Attached, switches)
+		return x.dualHoming(res.Attached, switches, bindingKnown)
+	default:
+		return singleStatus(res, switches, bindingKnown, remoteConfirmed)
+	}
+}
+
+func singleStatus(res Result, switches map[string]attachment, bindingKnown, remoteConfirmed bool) string {
+	switch {
 	case len(switches) == 1:
+		if !bindingKnown || !switches[res.Attached[0].Switch].confirmed {
+			return "incomplete"
+		}
 		return "local"
 	case len(res.Remote) > 0:
+		if !bindingKnown || !remoteConfirmed {
+			return "incomplete"
+		}
 		return "remote_only"
 	case len(res.Missing) > 0:
 		return "incomplete"
@@ -350,6 +480,10 @@ func (x *Index) indexOwners(r Region) {
 	for _, sw := range r.Switches {
 		if sw.Config == nil {
 			continue
+		}
+		if sw.Configured() && sw.Config.VPC != nil && r.Peers[sw.Name] != "" {
+			d := *sw.Config.VPC
+			x.peerDomains[regionSwitch{r.Name, sw.Name}] = &d
 		}
 		if a, ok := sw.Config.VTEPAddress(); ok {
 			x.owners[regionVTEP{r.Name, a.String()}] = append(x.owners[regionVTEP{r.Name, a.String()}], sw.Name)
@@ -386,8 +520,7 @@ func (x *Index) add(r Region, sw *device.Switch) {
 					x.markPeer(&row)
 				}
 			}
-			// Distinct remote tables are independent routing evidence.
-			record(row, !row.Local || row.IP != "")
+			record(row)
 		}
 	}
 	for _, e := range sw.State.MACIPs {
@@ -395,7 +528,6 @@ func (x *Index) add(r Region, sw *device.Switch) {
 		route(Location{Source: device.DimMACIPs, Region: region, Switch: sw.Name, VLAN: vlan, VNI: vni, MAC: e.MAC, IP: e.IP,
 			Producer: e.Producer, Sequence: e.Sequence, Flags: e.Flags}, e.NextHops)
 		x.byIP[e.IP] = append(x.byIP[e.IP], e.MAC)
-		x.claims.add(sw, region, e)
 	}
 	for _, e := range sw.State.L2Routes {
 		vlan, vni := vniOf(sw.Config, e.Topology)
@@ -404,12 +536,21 @@ func (x *Index) add(r Region, sw *device.Switch) {
 	}
 	for _, e := range sw.State.MACs {
 		if loc, ok := x.fdbLocation(region, sw, e); ok {
-			record(loc, false)
+			record(loc)
 		}
 	}
 }
 
-func (x *Index) recorder(sw *device.Switch, r Region) func(Location, bool) {
+func configuredVRF(sw *device.Switch, vlan fabric.VLAN) string {
+	if sw.Configured() {
+		if svi, ok := sw.Config.Interfaces[vlan.SVI()]; ok {
+			return cmp.Or(svi.VRF, "default")
+		}
+	}
+	return ""
+}
+
+func (x *Index) recorder(sw *device.Switch, r Region) func(Location) {
 	type placement struct {
 		vlanMAC
 		local      bool
@@ -424,13 +565,11 @@ func (x *Index) recorder(sw *device.Switch, r Region) func(Location, bool) {
 		conflict bool
 	}
 	memberships := map[string]membership{}
-	return func(loc Location, retain bool) {
+	return func(loc Location) {
 		if d, ok := r.Domains[sw][loc.VLAN]; ok {
-			loc.VNI, loc.VRF, loc.Conflict = d.VNI, d.VRF, d.Conflict
-		} else if sw.Config != nil && sw.Configured() {
-			if svi, ok := sw.Config.Interfaces[loc.VLAN.SVI()]; ok {
-				loc.VRF = cmp.Or(svi.VRF, "default")
-			}
+			loc.VNI, loc.VRF, loc.Conflict = d.VNI, d.VRF, loc.Conflict || d.Conflict
+		} else {
+			loc.VRF = configuredVRF(sw, loc.VLAN)
 		}
 		if loc.Local && loc.Port != "" && sw.Has(device.DimPortChannels) {
 			m, known := memberships[loc.Port]
@@ -445,13 +584,15 @@ func (x *Index) recorder(sw *device.Switch, r Region) func(Location, bool) {
 		}
 		k := placement{vlanMAC{loc.VLAN, loc.MAC}, loc.Local, loc.Port, loc.VTEP}
 		// A partial table must not hide a corroborating complete local FDB.
-		complete := sw.Has(loc.Source) && (loc.PortSource == "" || sw.Has(loc.PortSource))
+		confirmed := complete(sw.Coverage, loc)
 		prev, ok := seen[k]
-		if !x.preserve && !retain && ok && (prev || !complete) {
+		if !x.preserve && ok && !loc.independent() && (prev || !confirmed) {
 			return
 		}
 		x.byMAC[loc.MAC] = append(x.byMAC[loc.MAC], loc)
-		seen[k] = prev || complete
+		if loc.IP == "" {
+			seen[k] = prev || confirmed
+		}
 	}
 }
 
@@ -487,27 +628,30 @@ func (x *Index) markPeer(loc *Location) {
 
 // place marks a route local (attached here) or remote (behind a VTEP).
 func (x *Index) place(loc *Location, hop string) {
-	if a, err := netip.ParseAddr(hop); err == nil {
+	if a, err := netip.ParseAddr(hop); err == nil && a.Zone() == "" && !a.IsUnspecified() && !a.IsMulticast() {
 		loc.VTEP = a.Unmap().String()
 		loc.Owners = x.owners[regionVTEP{loc.Region, loc.VTEP}]
 		return
 	}
-	switch {
-	case strings.EqualFold(loc.Producer, "Local") || strings.EqualFold(loc.Producer, "HMM"):
+	if strings.EqualFold(loc.Producer, "Local") || strings.EqualFold(loc.Producer, "HMM") {
 		loc.Local = true
 		if port, kind := device.CanonicalInterface(hop); kind == device.KindEthernet || kind == device.KindPortChannel {
 			loc.Port = port
 		}
-	case hop != "":
-		loc.VTEP, loc.Owners = hop, x.owners[regionVTEP{loc.Region, hop}]
+	} else {
+		loc.Conflict = true
 	}
 }
 
 func (x *Index) anomalies(res Result, ip string) []string {
 	var out []string
-	if len(res.MACs) > 1 {
-		if macs := x.claims.duplicates()[ip]; len(macs) > 1 {
-			out = append(out, fmt.Sprintf("IP 对应 %d 个 MAC：%s", len(macs), joinMACs(macs)))
+	if ip != "" && len(res.MACs) > 1 {
+		// Only the scoped result can identify a conflict for this query.
+		claims := ipClaims{}
+		claims.addRows(res.Attached)
+		claims.addRows(res.Remote)
+		for _, conflict := range claims.conflicts() {
+			out = append(out, conflict.String())
 		}
 	}
 	type host struct {
@@ -533,67 +677,13 @@ func (x *Index) anomalies(res Result, ip string) []string {
 	}
 	for _, ls := range [][]Location{res.Attached, res.Remote} {
 		for _, l := range ls {
-			if strings.Contains(l.Flags, "Dup") || strings.Contains(l.Flags, "PF") {
+			if l.duplicate() {
 				out = append(out, fmt.Sprintf("MAC %s 在 %s 被 EVPN 标记为重复/冻结（%s）", l.MAC, l.Switch, l.Flags))
 			}
 		}
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
-}
-
-// A VRF scopes routed addresses. Without one, an address is visible within
-// its bridge domain (a VNI can map to different local VLAN numbers).
-type scopedIP struct {
-	segment segment
-	vrf     string
-	ip      string
-}
-
-type ipClaims map[scopedIP][]fabric.MAC
-
-func (claims ipClaims) add(sw *device.Switch, region string, route device.MACIPRoute) {
-	if route.IP == "" {
-		return
-	}
-	vlan, vni := vniOf(sw.Config, route.Topology)
-	l := Location{Region: region, VLAN: vlan, VNI: vni}
-	k := scopedIP{segment: l.segment(), ip: route.IP}
-	if sw.Config != nil {
-		if vrf := sw.Config.Interfaces["Vlan"+vlan.String()].VRF; vrf != "" {
-			k.vrf = vrf
-			k.segment = segment{region: region}
-		}
-	}
-	if !slices.Contains(claims[k], route.MAC) {
-		claims[k] = append(claims[k], route.MAC)
-	}
-}
-
-func (claims ipClaims) duplicates() map[string][]fabric.MAC {
-	out := map[string][]fabric.MAC{}
-	for k, macs := range claims {
-		if len(macs) > 1 {
-			out[k.ip] = append(out[k.ip], macs...)
-		}
-	}
-	for ip, macs := range out {
-		slices.Sort(macs)
-		out[ip] = slices.Compact(macs)
-	}
-	return out
-}
-
-// DuplicateIPs finds addresses claimed by different MACs in the same
-// region and routing or bridging domain without building a location index.
-func DuplicateIPs(switches []*device.Switch) map[string][]fabric.MAC {
-	claims := ipClaims{}
-	for _, sw := range switches {
-		for _, e := range sw.State.MACIPs {
-			claims.add(sw, sw.Region, e)
-		}
-	}
-	return claims.duplicates()
 }
 
 // Observations retains each matching source row, including independent FDB

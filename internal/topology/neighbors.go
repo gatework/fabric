@@ -132,9 +132,15 @@ func neighbors(r *fabric.Region, switches []*device.Switch, links []LinkCheck, e
 		}
 	}
 	slices.SortFunc(out, func(x, y Neighbor) int {
-		return cmp.Or(cmp.Compare(x.Switch, y.Switch), cmp.Compare(x.Kind, y.Kind), device.ComparePorts(x.Port, y.Port))
+		return cmp.Or(cmp.Compare(x.Switch, y.Switch), cmp.Compare(x.Kind, y.Kind), device.ComparePorts(x.Port, y.Port),
+			cmp.Compare(x.Device, y.Device), device.ComparePorts(x.RemotePort, y.RemotePort),
+			cmp.Compare(y.Address, x.Address), cmp.Compare(y.Platform, x.Platform))
 	})
-	return out
+	// Repeated aliases of a neighbor describe one wire. Prefer rows that
+	// carry an address and platform, independent of the order received.
+	return slices.CompactFunc(out, func(a, b Neighbor) bool {
+		return a.Switch == b.Switch && a.Port == b.Port && a.Device == b.Device && a.RemotePort == b.RemotePort
+	})
 }
 
 // Observe returns reported adjacencies only. In a scoped query a CDP advertisement

@@ -99,7 +99,7 @@ func TestReadyForChangeRequiresExactBindings(t *testing.T) {
 }
 
 func boundMembers(n int) (*device.Config, *device.VPCStatus) {
-	c := &device.Config{VPC: &device.VPCDomain{ID: 10, VirtualPeerLink: "192.0.2.1"}, Interfaces: map[string]device.Interface{}}
+	c := &device.Config{VPC: &device.VPCDomain{ID: 10, VirtualPeerLink: "192.0.2.1", VirtualPeerLinkSource: "192.0.2.2"}, Interfaces: map[string]device.Interface{}}
 	v := &device.VPCStatus{DomainID: 10, VirtualPeerLink: true, PeerOK: true, KeepaliveOK: true, ConsistencyOK: true, PerVLANConsistent: true, Type2Consistent: true}
 	for i := 1; i <= n; i++ {
 		id := i * 10
@@ -115,5 +115,84 @@ func BenchmarkReadyForChangeMembers(b *testing.B) {
 		if !v.ReadyForChange(c) {
 			b.Fatal("valid members refused")
 		}
+	}
+}
+
+func TestPureVirtualPeerLinkRequiresEndpoints(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, src, dst string
+		want           device.VPCHealth
+	}{
+		{"valid", "192.0.2.1", "192.0.2.2", device.VPCReady},
+		{"missing source", "", "192.0.2.2", device.VPCUnknown},
+		{"missing destination", "192.0.2.1", "", device.VPCUnknown},
+		{"malformed", "invalid", "192.0.2.2", device.VPCUnknown},
+		{"non IPv4", "2001:db8::1", "192.0.2.2", device.VPCUnknown},
+		{"same endpoints", "192.0.2.2", "192.0.2.2", device.VPCFailed},
+		{"multicast", "192.0.2.2", "224.0.0.1", device.VPCFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c, v := boundMembers(2)
+			c.VPC.VirtualPeerLinkSource = tc.src
+			c.VPC.VirtualPeerLink = tc.dst
+			for _, rows := range [][]device.VPCLink{nil, {{Port: "Po100", Up: true}}} {
+				v.PeerLinks = rows
+				if got := v.DomainHealth(c); got != tc.want || v.ReadyForChange(c) != (tc.want == device.VPCReady) {
+					t.Errorf("rows %v health %d, change ready %v, want %d", rows, got, v.ReadyForChange(c), tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestPeerLinkCannotReuseServerBundle(t *testing.T) {
+	t.Parallel()
+	for _, source := range []string{"both", "configured", "observed"} {
+		t.Run(source, func(t *testing.T) {
+			t.Parallel()
+			c, v := boundMembers(1)
+			v.PeerLinks = []device.VPCLink{{Port: "Po10", Up: true}}
+			switch source {
+			case "configured":
+				v.Members = nil
+			case "observed":
+				delete(c.Interfaces, "port-channel10")
+			}
+			if v.DomainHealth(c) != device.VPCFailed || v.ReadyForChange(c) {
+				t.Fatal("member also accepted as synchronization link")
+			}
+		})
+	}
+}
+
+func TestMissingRowCannotHideExplicitFailure(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		edit func(*device.Config, *device.VPCStatus)
+	}{
+		{"logical physical overlap", func(c *device.Config, v *device.VPCStatus) {
+			c.Interfaces["port-channel100"] = device.Interface{PeerLink: true}
+			c.Interfaces["Ethernet1/1"] = device.Interface{ChannelGroup: 100}
+		}},
+		{"configured link taken by runtime member", func(c *device.Config, v *device.VPCStatus) {
+			c.Interfaces["port-channel100"] = device.Interface{PeerLink: true}
+			v.Members[0].Port = "Po100"
+		}},
+		{"known multicast destination", func(c *device.Config, v *device.VPCStatus) {
+			c.VPC.VirtualPeerLinkSource = ""
+			c.VPC.VirtualPeerLink = "224.0.0.1"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c, v := boundMembers(1)
+			tc.edit(c, v)
+			if got := v.DomainHealth(c); got != device.VPCFailed {
+				t.Errorf("known conflicting evidence, got health=%v", got)
+			}
+		})
 	}
 }

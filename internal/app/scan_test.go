@@ -94,7 +94,7 @@ func TestLateScanInvalidatesHistoryBackup(t *testing.T) {
 	}
 	p := environment.Retention{Modules: []string{"fabric"}, FullDays: 7, DailyDays: 30}
 	pre, err := environment.PreviewHistory(ctx, path, "lab", p, now)
-	if err != nil || pre.Candidates != 2 {
+	if err != nil || pre.Candidates != 1 || pre.Held != 1 {
 		t.Fatal(pre, err)
 	}
 	backup := filepath.Join(root, "before.sqlite")
@@ -118,7 +118,7 @@ func TestLateScanInvalidatesHistoryBackup(t *testing.T) {
 	if _, err := environment.WriteExport(ctx, path, backup, "", true); err != nil {
 		t.Fatal(err)
 	}
-	if removed, err := environment.PruneHistory(ctx, path, "lab", backup, p, now, after.Digest); err != nil || removed.Removed != 2 {
+	if removed, err := environment.PruneHistory(ctx, path, "lab", backup, p, now, after.Digest); err != nil || removed.Removed != 1 || removed.Held != 1 {
 		t.Fatal(removed, err)
 	}
 	if saved, err := ScanRisk(ctx, backup, "lab", "old", true); err != nil || !saved.Reused || saved.Previous != first.Evaluation || saved.Changes["persistent"] != 1 {
@@ -245,7 +245,8 @@ func testRebuildOldPolicy(t *testing.T, oldPolicy string) {
 	} else {
 		// A v2 archive already has a binding but predates the evidence table.
 		updateScanDB(t, path, `UPDATE fabric_batches SET version=2;
-            DELETE FROM private_history_views WHERE name='fabric_scale_errors_v4';
+            DELETE FROM private_history_views WHERE name IN ('fabric_scale_errors_v4','fabric_scale_errors_v5');
+            DROP VIEW fabric_scale_errors_v5;
             DROP VIEW fabric_scale_errors_v4;
             DROP VIEW private_evaluation_rows;
             DROP TABLE private_evaluation_evidence;`)

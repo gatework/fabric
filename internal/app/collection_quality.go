@@ -236,7 +236,7 @@ func (r *reader) retryRecovered(ctx context.Context, db *sql.DB, before *reader,
 // responses. A successful transport alone cannot prove a usable table.
 func verifiedResponses(ctx context.Context, m environment.VerifiedMember) bool {
 	sw := rebuildSwitch(ctx, m)
-	if !sw.Configured() || !collectionIdentity(sw.Config, m.Device.Name, m.Device.Mgmt) {
+	if !sw.Configured() || !sw.Config.MatchesCollectionIdentity(m.Device.Name, m.Device.Mgmt) {
 		return false
 	}
 	for _, c := range m.Proofs {

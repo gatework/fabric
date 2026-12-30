@@ -72,7 +72,7 @@ func FabricRules() []assess.Rule[*Fabric] {
 		fabricRule(RuleLinkUndeclared, "存在意图未声明的 leaf–spine 互联", low, cons, cdp, linkState(topology.StateUndeclared)),
 		fabricRule(RuleLinkInconsistent, "互联两端配置不一致（MTU/OSPF/子网）", high, cons, cfg, linkMismatch),
 		fabricRule(RuleLeafSpineMesh, "VTEP 未与全部 spine 互联", med, cons, cfg, unmeshed),
-		fabricRule(RuleDuplicateIP, "同一 IP 被多个 MAC 宣告", high, rt, []evidence.Dimension{device.DimMACIPs}, duplicateIPs),
+		fabricRule(RuleDuplicateIP, "同一 IP 被多个 MAC 宣告", high, rt, []evidence.Dimension{device.DimConfig, device.DimMACIPs}, duplicateIPs),
 		poolRule(),
 	}
 }
@@ -89,8 +89,9 @@ func unanimous[V comparable](values map[string]V) bool {
 	return true
 }
 
-// outliers reports, for each key, the members that hold a minority value.
-func outliers[K comparable, V comparable](f *Fabric, sub func(K) assess.Subject, values map[K]map[string]V, describe func(K, V, []string) string) []assess.Finding {
+// Only a strict majority establishes an expected value. Otherwise report
+// each observed group for review without prescribing a replacement.
+func outliers[K, V comparable](sub func(K) assess.Subject, values map[K]map[string]V, describe func(K, V, []string) string) []assess.Finding {
 	var out []assess.Finding
 	for k, byMember := range values {
 		// For a unanimous group no tie-break, sorting or text conversion is needed.
@@ -105,25 +106,34 @@ func outliers[K comparable, V comparable](f *Fabric, sub func(K) assess.Subject,
 		if len(a.Outliers) == 0 {
 			continue
 		}
-		want, ok := a.Value, true
-		devs := a.Outliers
 		if a.Tied || a.Count <= len(members)/2 {
-			// No clear majority: every member is in question.
-			var zero V
-			want, ok, devs = zero, false, members
+			out = append(out, noMajority(sub(k), members))
+			continue
 		}
-		var who []string
-		for _, d := range devs {
-			who = append(who, d.ID)
+		who := make([]string, len(a.Outliers))
+		for i, d := range a.Outliers {
+			who[i] = d.ID
 		}
-		var expected any
-		if ok {
-			expected = want
-		}
-		out = append(out, assess.Finding{Subject: sub(k), Detail: describe(k, want, who), Expected: text(expected), Actual: text(who)})
+		out = append(out, found(sub(k), describe(k, a.Value, who), a.Value, who))
 	}
 	slices.SortFunc(out, bySubject)
 	return out
+}
+
+func noMajority[V comparable](sub assess.Subject, members []drift.Member[V]) assess.Finding {
+	groups := make(map[V][]string)
+	who := make([]string, len(members))
+	for i, m := range members {
+		who[i] = m.ID
+		groups[m.Value] = append(groups[m.Value], m.ID)
+	}
+	values := make([]string, 0, len(groups))
+	for val, names := range groups {
+		values = append(values, fmt.Sprintf("%s（%s）", orText(text(val), "未配置"), strings.Join(names, ", ")))
+	}
+	slices.Sort(values)
+	detail := fmt.Sprintf("%s 未形成严格多数，请核对各组配置 %s", sub, strings.Join(values, "；"))
+	return found(sub, detail, nil, who)
 }
 
 func vlanMapping(f *Fabric, sub assess.Subject) []assess.Finding {
@@ -139,7 +149,7 @@ func vlanMapping(f *Fabric, sub assess.Subject) []assess.Finding {
 			values[v][sw.Name] = def.VNI
 		}
 	}
-	return outliers(f, func(v fabric.VLAN) assess.Subject { return sub.Child("vlan", v.String()) }, values,
+	return outliers(func(v fabric.VLAN) assess.Subject { return sub.Child("vlan", v.String()) }, values,
 		func(v fabric.VLAN, want fabric.VNI, who []string) string {
 			return fmt.Sprintf("VLAN %s 多数映射到 VNI %s，以下交换机不同：%s", v, want, strings.Join(who, ", "))
 		})
@@ -164,7 +174,7 @@ func vniGateway(f *Fabric, sub assess.Subject) []assess.Finding {
 			values[seg.VNI][sw.Name] = gateway{VRF: seg.SVI.VRF, Address: addr}
 		}
 	}
-	return outliers(f, func(v fabric.VNI) assess.Subject { return sub.Child("vni", v.String()) }, values,
+	return outliers(func(v fabric.VNI) assess.Subject { return sub.Child("vni", v.String()) }, values,
 		func(v fabric.VNI, want gateway, who []string) string {
 			return fmt.Sprintf("VNI %s 多数网关为 %s（vrf %s），以下交换机不同：%s", v, want.Address, want.VRF, strings.Join(who, ", "))
 		})
@@ -177,7 +187,7 @@ func anycastMAC(f *Fabric, sub assess.Subject) []assess.Finding {
 			values["mac"][sw.Name] = sw.Config.AnycastGatewayMAC
 		}
 	}
-	return outliers(f, func(string) assess.Subject { return sub.Child("setting", "anycast_gateway_mac") }, values,
+	return outliers(func(string) assess.Subject { return sub.Child("setting", "anycast_gateway_mac") }, values,
 		func(_ string, want fabric.MAC, who []string) string {
 			return fmt.Sprintf("多数 anycast 网关 MAC 为 %s，以下交换机不同：%s", want, strings.Join(who, ", "))
 		})
@@ -196,7 +206,7 @@ func l3vniMapping(f *Fabric, sub assess.Subject) []assess.Finding {
 			values[name][sw.Name] = v.VNI
 		}
 	}
-	return outliers(f, func(name string) assess.Subject { return sub.Child("vrf", name) }, values,
+	return outliers(func(name string) assess.Subject { return sub.Child("vrf", name) }, values,
 		func(name string, want fabric.VNI, who []string) string {
 			return fmt.Sprintf("VRF %s 多数 L3VNI 为 %s，以下交换机不同：%s", name, want, strings.Join(who, ", "))
 		})
@@ -330,7 +340,7 @@ func templateNames(f *Fabric, sub assess.Subject) []assess.Finding {
 		}
 		values["templates"][sw.Name] = strings.Join(slices.Sorted(maps.Keys(used)), ",")
 	}
-	return outliers(f, func(string) assess.Subject { return sub.Child("bgp", "templates") }, values,
+	return outliers(func(string) assess.Subject { return sub.Child("bgp", "templates") }, values,
 		func(_ string, want string, who []string) string {
 			return fmt.Sprintf("多数 VTEP 继承模板 %q，以下交换机不同：%s", want, strings.Join(who, ", "))
 		})
@@ -497,15 +507,10 @@ func unmeshed(f *Fabric, sub assess.Subject) []assess.Finding {
 }
 
 func duplicateIPs(f *Fabric, sub assess.Subject) []assess.Finding {
-	dups := endpoint.DuplicateIPs(f.Switches)
 	var out []assess.Finding
-	for _, ip := range slices.Sorted(maps.Keys(dups)) {
-		macs := dups[ip]
-		parts := make([]string, len(macs))
-		for i, m := range macs {
-			parts[i] = string(m)
-		}
-		out = append(out, found(sub.Child("ip", ip), fmt.Sprintf("IP %s 被 %d 个 MAC 宣告：%s", ip, len(macs), strings.Join(parts, "、")), 1, len(macs)))
+	for _, c := range endpoint.IPConflicts(f.Switches) {
+		key := sub.Child(c.Kind, c.Domain).Child("ip", c.IP.String())
+		out = append(out, found(key, c.String(), 1, len(c.MACs)))
 	}
 	return out
 }

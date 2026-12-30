@@ -25,14 +25,27 @@ var ErrPartial = errors.New("fabric: incomplete device evidence")
 
 // ReadRequest scopes collection before opening a session or loading cached bodies.
 type ReadRequest struct {
+	Collection     string
 	Intent         *fabric.Intent
 	Scope          map[netip.Addr]bool
 	Mode           cache.Mode
 	Selector       device.Selector
 	Dimensions     []evidence.Dimension
 	Region, Switch string
+	SecondRegion   string
 	Bits           int
 	Compare        bool
+}
+
+func (q ReadRequest) targets(all []device.Device) []device.Device {
+	list := inventory.ScopeInspection(slices.Clone(all), q.Intent, q.Selector, q.Region, q.Switch, q.Bits)
+	if q.SecondRegion != "" && q.Region != "" && q.SecondRegion != q.Region {
+		list = append(list, inventory.ScopeInspection(slices.Clone(all), q.Intent, q.Selector, q.SecondRegion, q.Switch, q.Bits)...)
+	}
+	if q.Scope != nil {
+		list = slices.DeleteFunc(list, func(d device.Device) bool { return !q.Scope[d.Mgmt] })
+	}
+	return list
 }
 
 // ReadEnvironment loads only selected members and tracks missing intent members.
@@ -40,16 +53,16 @@ func ReadEnvironment(ctx context.Context, layout nboot.Env, profile *nboot.Envir
 	if profile == nil || profile.Inventory == "" {
 		return nil, fmt.Errorf("%w: environment inventory is required", nboot.ErrConfig)
 	}
+	if q.Collection != "" {
+		return readCollection(ctx, layout, *profile, q)
+	}
 	intent, sel, dims := q.Intent, q.Selector, q.Dimensions
 	inv, err := ndinventory.ReadFile(ctx, profile.Inventory)
 	if err != nil {
 		return nil, err
 	}
 	region, name := q.Region, q.Switch
-	targets := inventory.ScopeInspection(inv.All(), intent, sel, region, name, q.Bits)
-	if q.Scope != nil {
-		targets = slices.DeleteFunc(targets, func(d device.Device) bool { return !q.Scope[d.Mgmt] })
-	}
+	targets := q.targets(inv.All())
 	if len(targets) == 0 {
 		empty := inventory.LiveFleet(ctx, intent, q.Bits, nil, false)
 		empty.ExpectDeclared(inv.All(), sel, region, name)
@@ -88,7 +101,11 @@ func ReadEnvironment(ctx context.Context, layout nboot.Env, profile *nboot.Envir
 	}
 	f.SourceEnvironment = profile.Name
 	f.ExpectDeclared(inv.All(), sel, region, name)
+	if q.SecondRegion != "" {
+		f.ExpectDeclared(inv.All(), sel, q.SecondRegion, name)
+	}
 	if incompleteRead(report.Results) || f.RuntimeSkewed() {
+		f.ReadFailed = true
 		return f, ErrPartial
 	}
 	return f, nil
