@@ -85,7 +85,7 @@ func newTopology(e env) *cobra.Command {
 				}
 				out = nil
 			}
-			problems := printTopology(out, audits, view, partial)
+			problems := printTopology(cmd, out, audits, view, partial)
 			if mixed {
 				return exit(ExitIncomplete, "运行证据时间跨度超过 5 分钟，请同时刷新互联两端")
 			}
@@ -240,7 +240,7 @@ func topologyIncomplete(a topology.Audit) bool {
 }
 
 // printTopology writes the audits and returns the number of problems.
-func printTopology(w io.Writer, audits []topology.Audit, view topologyView, partial bool) int {
+func printTopology(cmd *cobra.Command, w io.Writer, audits []topology.Audit, view topologyView, partial bool) int {
 	problems := 0
 	var next []string
 	for _, a := range audits {
@@ -271,7 +271,7 @@ func printTopology(w io.Writer, audits []topology.Audit, view topologyView, part
 		}
 		_ = term.Printf(w, "\n")
 		for _, c := range faults {
-			next = appendUnique(next, "fabric switch show "+vtepEnd(a, c))
+			next = appendUnique(next, nextCommand(cmd, "switch show", vtepEnd(a, c)))
 		}
 	}
 	if w == nil {
@@ -283,9 +283,13 @@ func printTopology(w io.Writer, audits []topology.Audit, view topologyView, part
 	if len(next) > 0 && view.sw == "" {
 		next = next[:min(len(next), 2)]
 		if !view.detail {
-			next = append(next, "fabric topology --detail（故障详情与处置建议）")
+			args := []string{"--detail"}
+			if region, _ := cmd.Flags().GetString("region"); region != "" {
+				args = append(args, "--fabric", region)
+			}
+			next = append(next, nextCommand(cmd, "topology", args...)+"（故障详情与处置建议）")
 		}
-		next = append(next, "fabric topology --switch <名称>（单机邻居树）")
+		next = append(next, nextCommand(cmd, "topology", "--switch", "SWITCH")+"（单机邻居树）")
 		_ = term.Printf(w, "下一步：%s\n", strings.Join(next, " · "))
 	}
 	return problems

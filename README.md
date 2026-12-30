@@ -1,5 +1,7 @@
 # fabric
 
+从[按对象诊断、检修影响与证据复核](docs/workflows.md)开始。接入和变更脚本升级前请核对[资源保存迁移](docs/resource-migration.md)和[计划保存迁移](docs/change-migration.md)。
+
 [多 Fabric 值班手册](docs/duty.md)覆盖终端定位、路径、邻接、分布式网关、IPv4 点查及 MCP 交接。
 
 固定批次的 AI 运维入口见[原子操作目录](docs/atomic-operations.md)与[审核登记、版本迁移及回退](docs/atomic-v3.md)。
@@ -24,14 +26,14 @@
 | 交换机详情 | `fabric switch show <名称>` | 健康评分、上行/下联与互联明细、OSPF 与 BGP EVPN 会话（按对端名称）、NVE、vPC、聚合、本机发现；长表只列异常，`-v` 显示全部 |
 | 变更对比 | `fabric diff --from <旧快照>` | 两次采集之间变了什么：逐台配置变更（按配置块，敏感值遮蔽）与运行状态变化（端口、OSPF、BGP EVPN、NVE、终端迁移） |
 | 路径追踪 | `fabric path <源> <目的>` | 两个终端（MAC/IP）间的转发路径：二层桥接 / 三层路由 / 跨 VRF；双向逐跳验证端口、VNI、网关、EVPN 路由与下一跳、NVE 对端、ECMP，指出断点 |
-| 维护影响 | `fabric impact <名称>` | 重启/升级/下线前评估：spine 会让哪些 VTEP 失联或失去 EVPN 会话；leaf 的单归终端（端口、描述、IP）与由 vPC 对端接管的双归终端，对端能否承载；结论与维护前步骤 |
+| 维护影响 | `fabric impact <名称>` | 重启/升级/下线前评估：spine 会让哪些 VTEP 失联或失去 EVPN 会话；leaf 的单归终端（端口、描述、IP）与由 vPC 对端接管的双归终端，对端能否承载。分别显示采样时和当前结论 |
 | 拓扑 | `fabric topology` | spine–VTEP 拓扑图：两端端口、速率、故障层与原因、冗余与速率对称、vPC 对；`--switch` 画单机邻居树（fabric 互联、vPC peer-link、外部设备、管理网）；`--detail` 列故障两端详情、原因与处置建议；每条互联按 物理 → CDP → 配置 → OSPF 逐层验证 |
 | 检查 | `fabric check` | 42 条规则：VNI 配置链、运行状态、vPC/VTEP、安全、跨 VTEP 一致性、意图/基线偏差、相对上次采集的退化 |
 | 存量纳管 | `fabric adopt` | 从现网反推意图草稿，分歧列为冲突，不猜测 |
 | 基线 | `fabric baseline derive` | 按现网多数值生成黄金配置草稿（默认 → 角色 → 区域 → 区域内角色） |
-| 规划 | `fabric change --plan` | 意图（+基线）→ 每台交换机有序操作 → 模拟收敛 + 安全检查 → NX-OS 命令与回滚脚本 → 分批 |
+| 规划 | `fabric change --plan` | 离线预览命令、风险与波次，增加 `--save-plan` 才生成可审阅的本地计划 |
 | 下发 | `fabric change --apply PLAN_ID --confirm PLAN_ID` | 先持久化 checkpoint 回执，再逐行写入并回读。健康检查或启动配置保存失败会停止后续批次。 |
-| 回滚 | `fabric change --plan --rollback-from EXECUTION_ID --switch IP` | `rollback running-config checkpoint <名> atomic` |
+| 恢复规划 | `fabric change --plan --save-plan --live --rollback-from EXECUTION_ID --switch IP` | 授权实时只读回查并保存独立恢复计划，执行前须再次审阅 |
 | 互斥与授权 | `--authz`、`--lease-ttl` | 下发与回滚前取跨工具设备租约（与 wireless、firemon 共享）；可选按角色和站点授权，见 `examples/authz.yml` |
 
 所有视图先给结论再给明细，末尾给出下一步命令。`check` 支持 `--switch`、`--severity` 过滤；`status` 列出每台交换机的主要问题。交换机名、区域名与级别支持 Tab 补全（`fabric completion zsh|bash|fish`），补全读取 `--intent` 或 `fabric.yml` 中的意图。
@@ -45,11 +47,12 @@
 本地意图保存操作要求文件位于当前环境的 `config/` 下。以下示例假定已进入该目录，并已选择环境。
 
 ```sh
-# 新增分布式网关。可用 --switch 限定承载范围
+# 预览新增分布式网关。可用 --switch 限定承载范围
 fabric network add --intent intent.yaml --snapshot SNAPSHOT_ID --region dc1 --name db --tenant PROD --gateway 10.10.60.1/24
-# 新 leaf 上线（自动分配 loopback、互联 /31、vPC 域），导出 day-0 配置
+# 预览新 leaf 上线（自动分配 loopback、互联 /31、vPC 域）
 fabric switch add  --intent intent.yaml --snapshot SNAPSHOT_ID --region dc1 --name LEF31 --mgmt 10.0.0.31 --role leaf \
                    --vpc-peer LEF30 --uplink Ethernet1/49=SPN01:Ethernet1/31 --uplink Ethernet1/50=SPN02:Ethernet1/31
+# 按预览回执保存新设备后，方可用正式意图导出它的 day-0 配置
 fabric switch day0 --intent intent.yaml --name LEF31 -o LEF31.cfg
 # 预览服务器双归 vPC 接入，按双方证据自动分配聚合号
 fabric port free   --intent intent.yaml --snapshot SNAPSHOT_ID --switch LEF01
@@ -57,7 +60,7 @@ fabric assign      --intent intent.yaml --snapshot SNAPSHOT_ID --member LEF01:Et
                    --profile server-trunk --description DB-01
 ```
 
-`network`、`tenant`、`switch` 的增删和 `port release` 用 `--dry-run` 预览。`assign` 默认预览，显式加 `--save` 才保存。写入本地意图会保留 `.bak`。检查计划中的设备、影响和波次后，使用 `change --apply` 执行。
+`network add/remove`、`tenant add`、`switch add/remove`、`port release` 和 `assign` 默认只预览，保留 `--dry-run`。正式保存需在原申请上加 `--save --revision SHA256 --confirm PREVIEW_DIGEST`。两个摘要分别取自预览回执的 `revision` 与 `preview_digest`。执行归属混合或未绑定时，有设备变更的申请须先拆分或补齐归属再预览。JSON 或非交互调用还要指定 `--idempotency-key REQUEST_ID`。按预览结果固定 `--snapshot SNAPSHOT_ID`，尤其是自动选口。保存会保留 `.bak`，不会连接设备。请按回执中的 `handoff` 交接给相应执行方。见[脚本迁移与回执核验](docs/resource-migration.md)。
 
 ## 保障与治理
 
@@ -66,12 +69,13 @@ fabric status   --snapshot SNAPSHOT_ID --intent intent.yaml           # 全网�
 fabric locate   10.1.44.23 --snapshot SNAPSHOT_ID --intent intent.yaml # 终端在哪台交换机哪个口
 fabric topology --snapshot SNAPSHOT_ID --intent intent.yaml           # 布线审计 + leaf×spine 矩阵
 fabric capacity --snapshot SNAPSHOT_ID --intent intent.yaml           # 资源池与单机规模
-fabric change --plan ... --ticket CHG-123 --reason "新增 DB 网段" --window 22:00-06:00
+fabric change --plan --snapshot SNAPSHOT_ID --intent intent.yaml --save-plan --ticket CHG-123 --reason "新增 DB 网段" --window 22:00-06:00
+fabric change --show ID
 fabric change --apply ID --confirm ID [--ack-risk] [--emergency --emergency-reason ...]
 fabric change --show EXECUTION_ID --format markdown  # 变更复盘
 ```
 
-计划自动标注影响（VLAN、租户、端口、vPC、underlay、受影响在线终端）与变更等级（标准/常规/重大）；重大变更逐台下发并需 `--ack-risk`；过期、窗口外、缺工单的计划在连接设备前即被拒绝。
+计划自动标注影响（VLAN、租户、端口、vPC、underlay、受影响在线终端）与变更等级（标准/常规/重大）；重大变更逐台下发并需 `--ack-risk`；执行前核对有效期和窗口。使用 `--require-ticket` 时还会检查工单。
 
 ## 自动化调用
 
@@ -89,15 +93,21 @@ fabric adopt  --snapshot SNAPSHOT_ID -o intent.yaml        # 审阅冲突，改�
 fabric baseline derive --snapshot SNAPSHOT_ID --intent intent.yaml -o baseline.yaml
 fabric check   --snapshot SNAPSHOT_ID --intent intent.yaml --baseline baseline.yaml
 # 在 intent.yaml 中新增网络后：
-fabric change --plan --snapshot SNAPSHOT_ID --intent intent.yaml --save
+fabric change --plan --snapshot SNAPSHOT_ID --intent intent.yaml
+fabric change --plan --snapshot SNAPSHOT_ID --intent intent.yaml --save-plan
 fabric change --show PLAN_ID
 # 以下执行示例仅适用于已绑定固定证据、归属 cli 且通过人工审阅的设备
 fabric change --apply PLAN_ID --confirm PLAN_ID
-fabric change --verify EXECUTION_ID
-fabric change --plan --rollback-from EXECUTION_ID --switch 198.51.100.11
+fabric change --verify EXECUTION_ID  # 明确授权实时只读复验
+fabric change --show EXECUTION_ID    # 离线查看原执行与复验历史，业务需独立复测
+# 仅在需要恢复且获准实时回查时生成新计划
+fabric change --plan --save-plan --live --rollback-from EXECUTION_ID --switch 198.51.100.11
 # 独立审阅恢复计划和原始 checkpoint 后，再决定是否恢复
+fabric change --show ROLLBACK_PLAN_ID
 fabric change --apply ROLLBACK_PLAN_ID --confirm ROLLBACK_PLAN_ID
 ```
+
+详见[变更参数迁移、执行归属与复验](docs/change-migration.md)。
 
 从 v0.15.0 迁移脚本时，在 `change` 后为动作名加上 `--`。每次只选择一个动作。普通计划和 checkpoint 恢复计划都需要先审阅，再使用同一个 `--apply PLAN_ID --confirm PLAN_ID` 入口执行。
 
@@ -107,11 +117,11 @@ fabric change --apply ROLLBACK_PLAN_ID --confirm ROLLBACK_PLAN_ID
 
 使用 `--authz` 时，vPC 两端都在计划中的变更要求双方均有 `view` 和 `deploy` 权限。只读依赖的未变更对端只需 `view`。每波启动和写入前重新检查。若缺少必要权限，本波停止，后续波次跳过。
 
-对 `change --plan --save` 生成的计划，运行配置已经满足时，Fabric 在同一只读会话内核对运行配置和启动配置。只有设备身份、保存规程和配置指纹均匹配才继续，且不会再次发送保存命令。独立核验通过时，`save_receipt.startup_verified` 为真，`attempted`、`sent`、`confirmed` 均为假。设备不支持读取、输出缺失或指纹不匹配时，结果为 `save_failed` 并停止后续波次。保留执行 ID 并用 `change --verify EXECUTION_ID` 只读复核。复核无法替代跳过设备的执行。
+对 `change --plan --save-plan --save-startup` 生成的计划，运行配置已经满足时，Fabric 在同一只读会话内核对运行配置和启动配置。只有设备身份、保存规程和配置指纹均匹配才继续，且不会再次发送保存命令。独立核验通过时，`save_receipt.startup_verified` 为真，`attempted`、`sent`、`confirmed` 均为假。设备不支持读取、输出缺失或指纹不匹配时，结果为 `save_failed` 并停止后续波次。保留执行 ID 并用 `change --verify EXECUTION_ID` 只读复核。复核无法替代跳过设备的执行。
 
 `change --show EXECUTION_ID` 和 `change --verify EXECUTION_ID` 都按设备检查执行汇总与独立账本。出现冲突时保留原始文件、账本和 checkpoint 回执，停止自动化处理并人工核对。
 
-恢复原生 checkpoint 时，先用 `fabric change --plan --rollback-from EXECUTION_ID --switch IP` 生成恢复计划。请保留原计划、执行记录和 checkpoint 回执，复核会比对交换机身份、配置指纹和变更前的邻接状态。仅在设备上手工创建的 checkpoint 缺少这些证据，需按现场恢复流程处理。
+恢复原生 checkpoint 时，先用 `fabric change --plan --save-plan --live --rollback-from EXECUTION_ID --switch IP` 生成恢复计划。请保留原计划、执行记录和 checkpoint 回执，复核会比对交换机身份、配置指纹和变更前的邻接状态。仅在设备上手工创建的 checkpoint 缺少这些证据，需按现场恢复流程处理。
 
 在 [fabric.yml](examples/fabric.yml) 配置 `intent`、`baseline`、`policy`、`snapshot` 和 `known_hosts`。用环境配置的 `env_file: ../secrets/devices.env` 引用凭据。采集批次写入 `data/collections/fabric/batches/`，已发布视图为相邻的 `latest`。显式 `collect --output DIR` 另存导出副本。变更记录在 `data/changes/fabric/`，其中 `plans/` 保存计划。移除旧版的 `snapshots`、`plans` 和 `journal` 目录设置。
 
@@ -149,9 +159,10 @@ fabric collect --environment lab --select 192.0.2.11 --dimension configuration -
 
 ## 服务器端口快速分配
 
-`assign` 默认从运行快照预览布线和每台设备的配置差异。单口默认 access，聚合成员写成「交换机:物理口」。同一台交换机的成员组成 port-channel，跨两台交换机的成员须属于已登记的 vPC 对。
+`assign` 默认从运行快照预览布线和每台设备的配置差异。按网络名推荐时，`--dual` 要求已登记的 vPC 对，两端都须有可用端口。多个候选可用时，用 `--region`、`--tenant`、`--vlan`、`--plane`、`--switch` 或 `--vpc-domain` 缩小范围。选定 `--plane` 时，设备的 `labels.plane` 必须与指定值一致。也可直接指定端口。单口默认 access，同一台交换机的聚合成员组成 port-channel，跨两台交换机的成员须属于已登记的 vPC 对。
 
 ```sh
+fabric assign --server APP01 --network PROD --dual
 fabric assign --switch LEAF01 --port Eth1/10 --vlans 100
 fabric assign --switch LEAF01 --port auto --vlans 100 --server app01 --link mgmt
 fabric assign --member LEAF01:Eth1/10,LEAF01:Eth1/11 --mode trunk --vlans 100,200
@@ -165,8 +176,7 @@ fabric template --list
 fabric template --reference LEAF01:Po20 --reference LEAF01:Po30 --reference OOB01:Eth1/5 -o servers.xlsx
 fabric template --style STYLE -o servers.yaml
 fabric assign --file servers.xlsx
-fabric assign --file servers.xlsx --save --json
-fabric change --apply <计划ID> --confirm <计划ID>
+fabric assign --file servers.xlsx --snapshot SNAPSHOT_ID --save --revision SHA256 --confirm PREVIEW_DIGEST --idempotency-key REQUEST_ID --json
 ```
 
 例如，一台服务器可用三组接线覆盖四个平面。Excel 的“接入”表填写服务器、组名、平面、VLAN 和端口策略；“成员”表将组关联到网卡、交换机和端口。YAML 使用同一个模型。
@@ -183,11 +193,11 @@ fabric change --apply <计划ID> --confirm <计划ID>
 
 `port free` 的 `available` 为真才可作为空闲口候选。端口可按布线单指定，或填 `auto` 根据完整接口和 MAC 证据推荐。已有连接须填写预期 MAC 或邻居。MAC 须由该端口动态学习，邻居须由该端口的 CDP 记录证实。聚合号还会与两端适用的运行表核对。基础设施与 L3VNI 使用的 VLAN 不能分给服务器。样板中的全 VLAN trunk 需要显式确认，未能表达的设置在模板中逐项列出。CLI 的 `--file` 与直接描述接线的参数互斥。
 
-`--save` 在整批通过配置模拟与命令回验后更新本地意图及其 `.bak`，将布线、逐设备脚本和波次固化到计划。脚本可从 JSON 的 `.result.plan_path` 和 `.result.plan_id` 读取下发参数。下发使用 `fabric change --apply <计划ID> --confirm <计划ID>`。移除旧参数 `--plans` 和 `--journal`。写入前重新核对配置指纹和实际端口占用，部署结果记录在所选环境的执行回执中。
+整批通过配置模拟与命令回验后，显式保存可更新本地意图及其 `.bak`，并将需要变更的布线、逐设备脚本和波次固化到计划。以 `.result.saved`、`.result.committed` 和可选的 `.result.plan_id` 核验保存结果。若有计划，先按 `.result.handoff` 审阅和交接。执行由获授权的人工操作员或 Motor 负责。写入前须重新核对配置指纹和实际端口占用。
 
 规划和下发会同时校验管理地址与 running-config 中的主机名。设备清单的 `name` 是布线单使用的名称。如果交换机具有另一个已知主机名，可在该设备的意图中显式声明，例如 `aliases: [leaf01-legacy]`。别名按大小写无关比较，在同一份意图内必须唯一。
 
-保存后若设备配置已满足申请，`fabric assign --save` 会保存本地接线意图，并返回空的计划路径。只有返回了计划路径才需要下发。
+若设备配置已满足申请，保存仅登记本地接线意图，回执中的 `handoff.action` 为 `unchanged`，无需下发。
 
 ## 退出码
 

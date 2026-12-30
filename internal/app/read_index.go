@@ -394,6 +394,7 @@ func (r *reader) coverage(ctx context.Context, db *sql.DB) error {
 }
 
 func (r *reader) gap(g Gap) {
+	r.needProbe(g.Subject, g.Dimension)
 	p := &r.page
 	p.Coverage = "partial"
 	p.GapCount++

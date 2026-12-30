@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -63,7 +64,7 @@ func (e env) reportPending(cmd *cobra.Command, r review.ProvisionReceipt, err er
 		code = "plan_recovery_refused"
 	}
 	message := "意图已提交，禁止重复保存。请核对回执并仅修复发布状态"
-	route := []string{"fabric", "intent", "repair", "--environment", e.environmentName, "--revision", r.Revision, "--intent-digest", r.IntentDigest}
+	route := append(strings.Fields(invocationName(cmd)), "intent", "repair", "--environment", e.environmentName, "--revision", r.Revision, "--intent-digest", r.IntentDigest)
 	if r.RequestID != "" {
 		route = append(route, "--save-id", r.RequestID)
 	}

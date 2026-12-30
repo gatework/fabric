@@ -595,6 +595,14 @@ func TestReviewedCheckpointAndExecution(t *testing.T) {
 				t.Fatalf("journaled save not recovered accurately: %+v", partial.Results[0])
 			}
 			if fault == "none" {
+				// Simulate a distinct read-only startup observation for both switches.
+				startup := make(map[netip.Addr]startupSwitch)
+				for _, row := range rep.Results {
+					item, _ := b.Item(row.Switch)
+					ip := item.Plan.Target().Mgmt
+					startup[ip] = startupSwitch{fakes[ip], row.Record.Observed, item.SaveProcedure}
+				}
+				dial = func(addr netip.Addr) deploy.Switch { return startup[addr] }
 				if proof, ok := deploy.Verify(ctx, root, b, partial, a, dial); !ok {
 					t.Fatalf("verified writes and saves lost with summary: %+v", proof)
 				}

@@ -120,6 +120,8 @@ type Trace struct {
 	Verdict topology.Verdict `json:"verdict"`
 	// Break is the first failing hop, if any.
 	Break *Hop `json:"break,omitempty"`
+	// BranchSummary is the aggregate hop for multi-attachment display.
+	BranchSummary *Hop `json:"-"`
 }
 
 // Fabric is what a trace reads: the endpoint index, the observed switches
@@ -143,14 +145,41 @@ func (f Fabric) TraceScoped(from, to, srcVRF, dstVRF string) (Trace, error) {
 
 // TraceIn applies independent scopes before resolving either attachment.
 func (f Fabric) TraceIn(from, to string, src, dst endpoint.Scope) (Trace, error) {
-	a, err := f.end(from, src)
+	left, err := f.attachments(from, src)
 	if err != nil {
 		return Trace{}, err
 	}
-	b, err := f.end(to, dst)
+	right, err := f.attachments(to, dst)
 	if err != nil {
 		return Trace{}, err
 	}
+	if len(left) == 1 && len(right) == 1 {
+		return f.branch(left[0], right[0]), nil
+	}
+	return f.branches(left, right), nil
+}
+
+// ErrNotFound reports an endpoint no switch has learned.
+var ErrNotFound = fmt.Errorf("reach: endpoint not learned")
+
+// ErrIncomplete reports insufficient evidence to identify an attachment.
+var ErrIncomplete = fmt.Errorf("reach: incomplete endpoint evidence")
+
+// ErrAmbiguous reports multiple possible endpoint attachments.
+var ErrAmbiguous = fmt.Errorf("reach: ambiguous endpoint")
+
+// Candidates lists the observed endpoint claims used to resolve a scoped trace.
+// Remote sightings retain their producer; a remote sighting alone cannot establish an attachment.
+func (f Fabric) Candidates(query, vrf string) endpoint.Result {
+	return f.CandidatesIn(query, endpoint.Scope{VRF: vrf})
+}
+
+// CandidatesIn applies exactly the same region and network scope as TraceIn.
+func (f Fabric) CandidatesIn(query string, scope endpoint.Scope) endpoint.Result {
+	return f.Index.LookupScoped(query, scope)
+}
+
+func (f Fabric) branch(a, b End) Trace {
 	t := Trace{From: a, To: b, Mode: mode(a, b)}
 	sa, sb := f.switchOf(a.Region, a.Switch), f.switchOf(b.Region, b.Switch)
 	// Equal VNIs and VRF names do not establish a cross-region path.
@@ -196,61 +225,58 @@ hopsCheck:
 		}
 	}
 	t.ModeCode, t.VerdictCode = t.Mode.Code(), t.Verdict.Code()
-	return t, nil
+	return t
 }
 
-// ErrNotFound reports an endpoint no switch has learned.
-var ErrNotFound = fmt.Errorf("reach: endpoint not learned")
-
-// ErrIncomplete reports insufficient evidence to identify an attachment.
-var ErrIncomplete = fmt.Errorf("reach: incomplete endpoint evidence")
-
-// ErrAmbiguous reports multiple possible endpoint attachments.
-var ErrAmbiguous = fmt.Errorf("reach: ambiguous endpoint")
-
-// Candidates lists the observed endpoint claims used to resolve a scoped trace.
-// Remote sightings retain their producer; a remote sighting alone cannot establish an attachment.
-func (f Fabric) Candidates(query, vrf string) endpoint.Result {
-	return f.CandidatesIn(query, endpoint.Scope{VRF: vrf})
-}
-
-// CandidatesIn applies exactly the same region and network scope as TraceIn.
-func (f Fabric) CandidatesIn(query string, scope endpoint.Scope) endpoint.Result {
-	return f.Index.LookupScoped(query, scope)
-}
-
-func (f Fabric) end(query string, scope endpoint.Scope) (End, error) {
+func (f Fabric) attachments(query string, scope endpoint.Scope) ([]End, error) {
 	res := f.Index.LookupScoped(query, scope)
 	if res.Status == "ambiguous" || res.Status == "conflict" {
-		return End{}, fmt.Errorf("%w: %s, specify region and VRF", ErrAmbiguous, query)
+		return nil, fmt.Errorf("%w: %s, specify region and VRF", ErrAmbiguous, query)
 	}
 	if len(res.Attached) == 0 && scope.VRF != "" && len(f.Index.LookupScoped(query, endpoint.Scope{Region: scope.Region, VLAN: scope.VLAN, VNI: scope.VNI}).Attached) > 0 {
-		return End{}, fmt.Errorf("%w: %s in %s", ErrIncomplete, query, scope.VRF)
+		return nil, fmt.Errorf("%w: %s in %s", ErrIncomplete, query, scope.VRF)
 	}
 	if len(res.Attached) == 0 {
 		if len(res.Remote) > 0 {
-			return End{}, fmt.Errorf("%w: %s observed remotely, attachment unknown", ErrIncomplete, query)
+			return nil, fmt.Errorf("%w: %s observed remotely, attachment unknown", ErrIncomplete, query)
 		}
 		if len(res.Missing) != 0 {
-			return End{}, fmt.Errorf("%w: %s (%s)", ErrIncomplete, query, strings.Join(res.Missing, ", "))
+			return nil, fmt.Errorf("%w: %s (%s)", ErrIncomplete, query, strings.Join(res.Missing, ", "))
 		}
-		return End{}, fmt.Errorf("%w: %s", ErrNotFound, query)
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, query)
 	}
 	if res.Status == "incomplete" {
-		return End{}, fmt.Errorf("%w: %s vPC forwarding evidence", ErrIncomplete, query)
+		return nil, fmt.Errorf("%w: %s vPC forwarding evidence", ErrIncomplete, query)
 	}
 	l := res.Attached[0]
 	for _, other := range res.Attached[1:] {
 		sameSite := other.Switch == l.Switch && attachment(other) == attachment(l) || other.Switch != l.Switch && res.Status == "dual_homed"
 		if other.MAC != l.MAC || !sameSegment(l, other) || !sameSite {
-			return End{}, fmt.Errorf("%w: %s (%s/%s, %s/%s)", ErrAmbiguous, query, l.Switch, l.Port, other.Switch, other.Port)
+			return nil, fmt.Errorf("%w: %s (%s/%s, %s/%s)", ErrAmbiguous, query, l.Switch, l.Port, other.Switch, other.Port)
 		}
 	}
-	i := slices.IndexFunc(res.Attached, f.complete)
-	if i < 0 {
-		return End{}, fmt.Errorf("%w: %s attachment table", ErrIncomplete, query)
+	ends := make([]End, 0, 2)
+	for _, loc := range res.Attached {
+		if !f.complete(loc) || slices.ContainsFunc(ends, func(e End) bool { return e.Switch == loc.Switch }) {
+			continue
+		}
+		ends = append(ends, f.attachmentEnd(query, loc, res))
 	}
-	l = res.Attached[i]
+	expected := 1
+	if res.Status == "dual_homed" {
+		expected = 2
+	}
+	if len(ends) != expected {
+		return nil, fmt.Errorf("%w: %s attachment table", ErrIncomplete, query)
+	}
+	slices.SortFunc(ends, func(a, b End) int { return cmp.Compare(a.Switch, b.Switch) })
+	if _, err := netip.ParseAddr(query); err == nil && slices.ContainsFunc(ends, func(e End) bool { return e.IP == "" }) {
+		return nil, fmt.Errorf("%w: %s address binding", ErrIncomplete, query)
+	}
+	return ends, nil
+}
+
+func (f Fabric) attachmentEnd(query string, l endpoint.Location, res endpoint.Result) End {
 	e := End{Region: l.Region, Query: query, Switch: l.Switch, Port: attachment(l), VRF: l.VRF, VLAN: l.VLAN, VNI: l.VNI, MAC: l.MAC, IP: l.IP}
 	if e.IP == "" {
 		for _, x := range append(slices.Clone(res.Attached), res.Remote...) {
@@ -260,10 +286,7 @@ func (f Fabric) end(query string, scope endpoint.Scope) (End, error) {
 			}
 		}
 	}
-	if _, err := netip.ParseAddr(query); err == nil && e.IP == "" {
-		return End{}, fmt.Errorf("%w: %s address binding", ErrIncomplete, query)
-	}
-	return e, nil
+	return e
 }
 
 // sameSegment falls back to the local VLAN only when neither observation

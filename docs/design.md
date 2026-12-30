@@ -74,7 +74,7 @@ fabric port release              release the entire attachment
 fabric port free                 assignable ports, quiet ones first
 ```
 
-Use `assign --save` to publish wiring after review. An assignment must pass on every target. Adding a switch without an observation can produce a day-0 configuration. A targeted retirement with a supplied fleet must account for every affected switch.
+Resource commands preview by default. Use `--save --revision SHA256 --confirm PREVIEW_DIGEST --idempotency-key REQUEST_ID` after reviewing the preview. The confirmation binds the resolved intent file, snapshot, parsed request, allocation, target commands, effective owner and governance inputs. It cannot authorize a deployment. A proposed device change requires one explicit execution owner. Automatic port selection requires the preview's `--snapshot` when saving. An assignment must pass on every target. Adding a switch without an observation can produce a day-0 configuration. A targeted retirement with a supplied fleet must account for every affected switch. See [resource migration](resource-migration.md).
 
 ## Assure and govern
 

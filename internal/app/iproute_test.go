@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gatework/fabric"
 	"github.com/gatework/fabric/vendors/nxos"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
@@ -215,5 +216,47 @@ func TestPointRouteRotation(t *testing.T) {
 	}
 	if err := environment.VerifyHistory(ctx, path, "lab"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRoutePointFreezesLogicalAreaAndUsesPhysicalGrant(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	root := t.TempDir()
+	path, err := environment.Path(root, "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, d, c := samplePoint(t, "198.51.100.35", "blue")
+	q.Switch, q.Region = "leaf", "west"
+	d.Site = "campus"
+	intent := &fabric.Intent{Regions: []*fabric.Region{{Name: "west", Switches: []*fabric.Switch{{Name: "leaf", Mgmt: fabric.Addr{Addr: d.Mgmt}}}}}}
+	selected, area, ok := q.SelectPoint(intent, []nd.Device{d})
+	if !ok || area != "west" || selected.Site != "campus" {
+		t.Fatal(selected, area, ok)
+	}
+	row, err := PublishRoute(ctx, root, q, selected, c, c.Outputs[0].RecordedAt, nil, nil)
+	if err != nil || row.Region != "west" {
+		t.Fatal(row, err)
+	}
+	intent.Regions[0].Name = "east"
+	pinned := RouteQuery{Environment: "lab", Region: "west", IP: q.IP, VRF: q.VRF, Collection: row.Collection, Allow: func(d nd.Device) bool { return d.Site == "campus" }}
+	if got, err := LookupRoutes(ctx, path, pinned); err != nil || len(got) != 1 || got[0].Region != "west" {
+		t.Fatalf("bound scope %+v %v", got, err)
+	}
+	for _, region := range []string{"east", "campus"} {
+		other := pinned
+		other.Region = region
+		if got, err := LookupRoutes(ctx, path, other); err != nil || len(got) != 0 {
+			t.Fatalf("query reinterpreted old receipt %+v %v", got, err)
+		}
+	}
+	pinned.Allow = func(d nd.Device) bool { return d.Site == "west" }
+	if got, err := LookupRoutes(ctx, path, pinned); err != nil || len(got) != 0 {
+		t.Fatalf("mapping widened authorization %+v %v", got, err)
+	}
+	intent.Regions = append(intent.Regions, &fabric.Region{Name: "west", Switches: intent.Regions[0].Switches})
+	if _, _, ok := q.SelectPoint(intent, []nd.Device{d}); ok {
+		t.Fatal("ambiguous point scope")
 	}
 }

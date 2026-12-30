@@ -16,15 +16,18 @@ import (
 // ProvisionReceipt distinguishes a visible intent replacement from a durable
 // intent and plan. Once Committed, retry only recovery, never the allocation.
 type ProvisionReceipt struct {
-	Indexed      bool   `json:"indexed,omitempty"`
-	RequestID    string `json:"request_id,omitempty"`
-	Committed    bool   `json:"committed"`
-	Saved        bool   `json:"saved"`
-	Phase        string `json:"phase,omitempty"`
-	Revision     string `json:"revision"`
-	IntentDigest string `json:"intent_digest,omitempty"`
-	PlanID       string `json:"plan_id,omitempty"`
-	Path         string `json:"-"`
+	PreviewDigest string `json:"preview_digest,omitempty"`
+	Confirmed     bool   `json:"confirmed"`
+	Replayed      bool   `json:"replayed,omitempty"`
+	Indexed       bool   `json:"indexed,omitempty"`
+	RequestID     string `json:"request_id,omitempty"`
+	Committed     bool   `json:"committed"`
+	Saved         bool   `json:"saved"`
+	Phase         string `json:"phase,omitempty"`
+	Revision      string `json:"revision"`
+	IntentDigest  string `json:"intent_digest,omitempty"`
+	PlanID        string `json:"plan_id,omitempty"`
+	Path          string `json:"-"`
 }
 
 // RepairProvision verifies both revisions and the entire staged or published
@@ -53,6 +56,13 @@ func RepairProvision(ctx context.Context, intentPath, plans, environment string,
 		}
 	}
 	r = ProvisionReceipt{RequestID: expected.RequestID, Committed: true, Phase: "intent_sync", Revision: expected.Revision, IntentDigest: expected.IntentDigest, PlanID: expected.PlanID}
+	if r.RequestID != "" {
+		record, err := matchingSaveRecord(ctx, intentPath, r)
+		if err != nil {
+			return r, err
+		}
+		r.PreviewDigest, r.Confirmed = record.Receipt.PreviewDigest, record.Receipt.Confirmed
+	}
 	if err := disk.SyncDir(filepath.Dir(intentPath)); err != nil {
 		return r, err
 	}

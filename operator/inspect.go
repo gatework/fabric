@@ -206,7 +206,7 @@ func (c *invocation) loadInspection(id string, q app.ReadRequest) (*fleet.Fleet,
 func (c *invocation) evaluate(in inspectionInput, q app.ReadRequest, f *fleet.Fleet, cfg bootstrap.Config) (any, string, string) {
 	switch c.task.path {
 	case "impact":
-		r, err := assure.Maintenance(f, in.Target)
+		r, err := app.CurrentMaintenance(f, in.Target, time.Now())
 		if err != nil {
 			return nil, "invalid", ""
 		}

@@ -36,15 +36,15 @@ func TestAssignExplicitPlacement(t *testing.T) {
 	if err := os.WriteFile(path, original, 0600); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"assign", "--member", "DC1-LEF01:Eth1/8,DC1-LEF02:Eth1/8", "--vlans", "250", "--intent", path, "<capture>", snap, "--json", "--save", "-o", t.TempDir()}
+	args := []string{"assign", "--member", "DC1-LEF01:Eth1/8,DC1-LEF02:Eth1/8", "--vlans", "250", "--intent", path, "<capture>", snap, "--json", "--save", "--revision", intentRevision(t, path), "--idempotency-key", "extension", "-o", t.TempDir()}
 	var out, diag bytes.Buffer
-	if code := runFixture(t, args, testEnv(&out, &diag)); code != ExitIncomplete {
+	if code := runFixture(t, append(args, "--confirm", intentRevision(t, path)), testEnv(&out, &diag)); code != ExitIncomplete {
 		t.Fatalf("implicit extension %d %s %s", code, &out, &diag)
 	}
 	if current, err := os.ReadFile(path); err != nil || !bytes.Equal(current, original) {
 		t.Fatal("rejected batch modified intent")
 	}
-	result := runOK(t, append(args, "--extend-networks")...)
+	result := runResourceSave(t, append(args, "--extend-networks")...)
 	var doc struct{ Result assignmentReport }
 	if err := json.Unmarshal([]byte(result), &doc); err != nil {
 		t.Fatal(err)

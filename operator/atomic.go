@@ -27,7 +27,7 @@ func insightRoutes() []atomicRoute {
 // IsAtomic identifies the directly callable Fabric operations. Permission
 // projection still takes place independently for every caller.
 func IsAtomic(id string) bool {
-	if id == "fabric.refresh.one" {
+	if id == "fabric.refresh.one" || id == "fabric.workflow" || id == "fabric.workflow.refresh" || id == "fabric.workflow.refresh.preview" {
 		return true
 	}
 	for _, route := range insightRoutes() {
@@ -90,9 +90,13 @@ func insightPath(ctx context.Context, s scope, q *app.InsightRequest) (string, e
 	return insightPathFor(ctx, s, q, "")
 }
 
-func insightPathFor(ctx context.Context, s scope, q *app.InsightRequest, action string) (string, error) {
+func workflowLayout() bootstrap.Env {
 	home, _ := os.UserHomeDir()
-	layout := bootstrap.Env{App: "fabric", Home: home, Environ: bootstrap.Environ(os.Environ())}
+	return bootstrap.Env{App: "fabric", Home: home, Environ: bootstrap.Environ(os.Environ())}
+}
+
+func insightPathFor(ctx context.Context, s scope, q *app.InsightRequest, action string) (string, error) {
+	layout := workflowLayout()
 	var err error
 	if s.bound {
 		q.Environment = cmp.Or(s.environment, "default")

@@ -60,8 +60,8 @@ func TestEndPreservesReconciledDefaultVRF(t *testing.T) {
 	s.Coverage = s.Coverage.With(device.DimConfig, evidence.StatusComplete).With(device.DimMACs, evidence.StatusComplete)
 	s.State.MACs = []device.MACEntry{{VLAN: 100, MAC: "0200.0000.0001", Port: "Eth1/5"}}
 	f := Fabric{Index: endpoint.Build([]endpoint.Region{{Name: s.Region, Switches: []*device.Switch{s}}}), Switches: []*device.Switch{s}}
-	end, err := f.end("0200.0000.0001", endpoint.Scope{Region: s.Region, VRF: "default", VLAN: 100, VNI: 10100})
-	if err != nil || end.VRF != "default" {
-		t.Fatalf("lost normalized VRF %+v, %v", end, err)
+	ends, err := f.attachments("0200.0000.0001", endpoint.Scope{Region: s.Region, VRF: "default", VLAN: 100, VNI: 10100})
+	if err != nil || len(ends) != 1 || ends[0].VRF != "default" {
+		t.Fatalf("lost normalized VRF %+v, %v", ends, err)
 	}
 }

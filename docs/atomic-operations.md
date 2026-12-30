@@ -136,7 +136,7 @@ fabric risk evaluate --environment lab --collection-id BATCH --rule-id fabric.bg
 1. 保存首次响应中的 `collection_id`、`evaluation_id` 和 `policy_digest`，在同一身份与授权下分页。评估默认值发生变化时旧游标失效。同版本重建后也应重新开始分页。旧投影升级后在副本使用新 `evaluation_id`。要读取已退役的原评估，需在原库使用原 ID。跨策略比较会返回两个摘要，策略不同会得到 `incomparable`。
 2. 通过 `object.resolve` 获取限定范围的对象，再向 `fact.list` 传 `fields` 数组，一次至多 16 个字段。出现 `ambiguous_object` 时补充区域、VRF、VLAN、VNI 或设备范围。不要按返回顺序挑选同名对象。
 3. `diagnose` 接受单条 `rule_id` 或一种 `scenario`，可选 `endpoint`、`segment`、`overlay`、`connectivity`、`vpc`、`maintenance`。汇总只代表当前页。缺少观测时先检查 `next_actions` 中的 `fabric.collect.preview`，预览不会触发设备会话。授权补采后用新批次复验。
-4. 变更请求应先预览，再在保存请求中传入原 `revision` 和唯一 `idempotency-key`。同一身份、环境、意图文件、键和参数会取回原回执，换参复用键会失败。仅有 `revision` 时，保存端根据固定请求生成键。本地同时省略二者时，不保证跨进程在重新规划前识别重复请求。
+4. [资源操作](resource-migration.md)默认预览。保存时传入原 `revision` 和 `confirm`，后者取自 `preview_digest`。自动选口须固定原 `snapshot`。有设备配置变更时，归属混合或未绑定须拆分或补齐清单并重新预览。本地脚本和 JSON 还须传入唯一 `idempotency-key`。同一身份、环境、意图文件、键和参数会取回原回执，换参复用键会失败。受管 MCP 保存与交互式终端可由服务根据请求生成键。
 5. 首次保存可能包含分配明细，重复提交只返回历史提交凭据。以 `result.request_id`、`intent_digest` 和可选 `plan_id` 关联回执，外层 `request_id` 标识每次调用。`committed` 成立但发布未完成时按 `repair_route` 在本地修复。回执不授予下发权限。备份意图时一并保存相邻的 `.bak`、`.save-*.json` 与计划目录，回执只保存请求摘要和发布状态。
 
 `fabric.operational.v6` 的策略摘要覆盖规则目录、投影版本与恢复时限。设备档案与按需区域计算分开。已审核基线和意图以批次引用为准，独立 baseline 仅关联已有评估。详见[版本登记、迁移及试点](atomic-v3.md)。升级、故障批次、备份与过期恢复见[离线风险扫描、归档与恢复](risk-history.md)。

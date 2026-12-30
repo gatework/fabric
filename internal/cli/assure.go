@@ -200,7 +200,10 @@ func newLocate(e env) *cobra.Command {
 					return err
 				}
 			} else {
-				res := index.LookupGrouped(args[0], scope)
+				res, err := groupedLocation(e, index, args[0], &scope, asJSON)
+				if err != nil {
+					return err
+				}
 				status = locateStatus(res.Status, degraded)
 				res.Status = status
 				if asJSON {
@@ -318,4 +321,17 @@ func printCapacity(e env, regions []capacity.Region, top int) {
 		}
 	}
 	_ = term.Printf(w, "\n预留口是 down 但带描述、地址或聚合配置的端口：端口紧张时优先核对并回收（fabric port free --switch <名称>）。\n")
+}
+
+func groupedLocation(e env, index *endpoint.Index, target string, scope *endpoint.Scope, asJSON bool) (endpoint.GroupedResult, error) {
+	res := index.LookupGrouped(target, *scope)
+	if asJSON || res.Status != "ambiguous" {
+		return res, nil
+	}
+	selected, ok, err := selectDomain(e, res, *scope)
+	if err != nil || !ok {
+		return res, err
+	}
+	*scope = selected
+	return index.LookupGrouped(target, selected), nil
 }

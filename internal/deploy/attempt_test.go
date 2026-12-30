@@ -81,8 +81,8 @@ func TestFinalizePreservesAcknowledgedSaveAfterJournalFailure(t *testing.T) {
 			t.Fatalf("lost durable save acknowledgement: %+v", r)
 		}
 		proofs, ok := deploy.Verify(ctx, st.Root(), b, report, a, dial)
-		if ok || len(proofs) != 2 || proofs[0].Status != "verified" {
-			t.Fatalf("expected only the first switch to verify: %+v", proofs)
+		if ok || len(proofs) != 2 || proofs[0].Running != "verified" || proofs[0].Health != "verified" || proofs[0].Startup != "not_verified" || proofs[0].Status == "verified" {
+			t.Fatalf("historical save acknowledgement replaced independent readback: %+v", proofs)
 		}
 	}
 	// A checkpoint copied from another execution must not be joined to
@@ -244,11 +244,18 @@ func TestUnconfirmedSaveBlocksLaterWavesAndConflictingSummary(t *testing.T) {
 			r.SaveReceipt == nil || *r.SaveReceipt != (apply.SaveReceipt{StartupVerified: true}) {
 			t.Fatalf("readback is not a device save: %+v", r)
 		}
-		if proof, ok := deploy.Verify(ctx, root, b, got, a, dial); !ok {
+		other, _ := b.Item(got.Results[1].Switch)
+		checked := func(addr netip.Addr) deploy.Switch {
+			if addr == other.Plan.Target().Mgmt {
+				return startupSwitch{second, got.Results[1].Record.Observed, other.SaveProcedure}
+			}
+			return dial(addr)
+		}
+		if proof, ok := deploy.Verify(ctx, root, b, got, a, checked); !ok {
 			t.Fatalf("matching startup: %v", proof)
 		}
 		sw.digest = evidence.DigestString("different startup")
-		if proof, ok := deploy.Verify(ctx, root, b, got, a, dial); ok || proof[0].Status == "verified" {
+		if proof, ok := deploy.Verify(ctx, root, b, got, a, checked); ok || proof[0].Status == "verified" {
 			t.Fatalf("stale startup evidence accepted: %v", proof)
 		}
 	})

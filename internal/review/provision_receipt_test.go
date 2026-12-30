@@ -38,6 +38,8 @@ func TestRestorePreparedSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := ProvisionReceipt{Revision: string(evidence.DigestOf(original)), IntentDigest: string(evidence.DigestOf(current)), RequestID: string(k.ID), Phase: "prepared"}
+	k.PreviewDigest = string(evidence.DigestOf([]byte("reviewed")))
+	r.PreviewDigest, r.Confirmed = k.PreviewDigest, true
 	if err := k.persist(ctx, path, r); err != nil {
 		t.Fatal(err)
 	}
@@ -54,8 +56,9 @@ func TestRestorePreparedSave(t *testing.T) {
 	if !found || !errors.Is(err, ErrSavePending) || !got.Committed || got.Saved {
 		t.Fatalf("interrupted commit: %+v %v", got, err)
 	}
+	got.PreviewDigest, got.Confirmed = "", false
 	got, err = RepairProvision(ctx, path, "", "lab", got)
-	if err != nil || !got.Saved {
+	if err != nil || !got.Saved || !got.Confirmed || got.PreviewDigest != k.PreviewDigest {
 		t.Fatal(got, err)
 	}
 	if err := RecordPublication(ctx, path, got); err != nil {

@@ -78,7 +78,7 @@ func TestTopologyIncompleteNeverPrintsSuccess(t *testing.T) {
 		t.Fatal("unknown declared healthy")
 	}
 	var out bytes.Buffer
-	printTopology(&out, []topology.Audit{a}, topologyView{}, topologyIncomplete(a))
+	printTopology(newTopology(env{}), &out, []topology.Audit{a}, topologyView{}, topologyIncomplete(a))
 	if strings.Contains(out.String(), "全部互联逐层验证通过") {
 		t.Fatal(out.String())
 	}

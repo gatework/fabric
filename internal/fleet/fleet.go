@@ -486,16 +486,21 @@ func (f *Fleet) UnseenRoles(region string) []fabric.Role { return slices.Clone(f
 // ObservedDevice projects the observed identity for authorizations and leases.
 func ObservedDevice(sw *device.Switch) nd.Device { return (snapshotIdentity{}).observed(sw).device }
 
-// OwnerFor returns one common execution owner, or the empty string for
-// unresolved or mixed ownership. The unchanged vPC peer is in scope too.
+// OwnerFor returns a common execution owner. Unknown and mixed ownership
+// both block execution, but only the latter calls for splitting the plan.
+// The unchanged vPC peer is in scope too.
 func (f *Fleet) OwnerFor(addresses []string) string {
 	var owner string
 	for _, addr := range addresses {
 		next := f.Owners[addr]
-		if (next != "cli" && next != "motor") || owner != "" && next != owner {
+		if next != "cli" && next != "motor" {
 			return ""
 		}
-		owner = next
+		if owner != "" && next != owner {
+			owner = "mixed"
+		} else {
+			owner = next
+		}
 	}
 	return owner
 }

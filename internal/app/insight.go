@@ -232,6 +232,8 @@ func emptyPage(id string) Insight {
 }
 
 type reader struct {
+	access                []AccessImpact
+	refreshGaps           map[string][]string
 	taskProofs            map[string][]taskProof
 	runtimeWindow         fleet.RuntimeWindow
 	digest                string

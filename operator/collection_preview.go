@@ -66,7 +66,15 @@ func ScopedCollectionPreview(native op.Operation) op.Operation {
 			status = "partial"
 			issues = append(issues, obj{"code": "target_unavailable"})
 		}
-		return obj{"schema": native.ID + ".v1", "status": status, "result": result, "evidence": []string{}, "issues": issues, "next_actions": []obj{}}, nil
+		actions := []app.NextAction{}
+		if result.Collection != "" && result.Count == 1 {
+			next := obj{"subject_id": result.Targets[0], "collection_id": result.Collection, "dimension": result.Dimensions}
+			if _, ok := props["environment"]; ok {
+				next["environment"] = caller.Environment
+			}
+			actions = append(actions, app.NextAction{Operation: "fabric.refresh.one", Reason: "single_device_only", Arguments: next, Permissions: []string{"collect"}})
+		}
+		return obj{"schema": native.ID + ".v1", "status": status, "result": result, "evidence": []string{}, "issues": issues, "next_actions": actions}, nil
 	}
 	return item.WithResultVersions(1)
 }

@@ -73,6 +73,9 @@ func assignmentFixture(t *testing.T) (string, string) {
 func TestServerWiringAcrossFormats(t *testing.T) {
 	t.Parallel()
 	in, snap := assignmentFixture(t)
+	var out, diag bytes.Buffer
+	e := testEnv(&out, &diag)
+	id := ownedResourceSnapshot(t, &e, snap)
 	plans := t.TempDir()
 	before, _ := os.ReadFile(in)
 	m := func(sw, nic string) provision.AccessMember {
@@ -98,17 +101,21 @@ func TestServerWiringAcrossFormats(t *testing.T) {
 		if err = os.WriteFile(reqFile, raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		out := runOK(t, "assign", "--file", reqFile, "--intent", in, "<capture>", snap, "--json", "-o", plans)
+		out.Reset()
+		args := []string{"assign", "--file", reqFile, "--intent", in, "--snapshot", id, "--json", "-o", plans}
+		if code := runFixture(t, args, e); code != ExitOK {
+			t.Fatalf("preview %d %s %s", code, out.String(), diag.String())
+		}
 		var envelope struct {
 			Result            assignmentReport
 			Schema, Operation string
 		}
-		if err = json.Unmarshal([]byte(out), &envelope); err != nil {
+		if err = json.Unmarshal(out.Bytes(), &envelope); err != nil {
 			t.Fatal(err)
 		}
 		rep := envelope.Result
 		if envelope.Schema != "gatework.operation.v2" || envelope.Operation != "fabric.assign" || len(rep.Wiring) != 3 || len(rep.Commands) != 3 || rep.PlanPath != "" || rep.Saved {
-			t.Fatalf("unexpected preview %s", out)
+			t.Fatalf("unexpected preview %s", out.String())
 		}
 		if strings.Contains(rep.Commands["OOB01"], "router") || !strings.Contains(rep.Commands["OOB01"], "access vlan 100") {
 			t.Fatalf("unexpected OOB script %s", rep.Commands["OOB01"])
@@ -116,7 +123,7 @@ func TestServerWiringAcrossFormats(t *testing.T) {
 		if format == "yaml" {
 			first = rep
 		} else if !reflect.DeepEqual(first, rep) {
-			t.Fatal("YAML and Excel produced different wiring or scripts")
+			t.Fatalf("YAML and Excel differed: %+v vs %+v", first, rep)
 		}
 	}
 	if got, _ := os.ReadFile(in); !bytes.Equal(got, before) {
@@ -128,9 +135,13 @@ func TestServerWiringAcrossFormats(t *testing.T) {
 	if entries, _ := os.ReadDir(plans); len(entries) != 0 {
 		t.Fatal("preview wrote plan")
 	}
-	out := runOK(t, "assign", "--file", reqFile, "--save", "--intent", in, "<capture>", snap, "--json", "-o", plans)
+	out.Reset()
+	args := []string{"assign", "--file", reqFile, "--save", "--revision", intentRevision(t, in), "--confirm", first.PreviewDigest, "--idempotency-key", "assignment", "--intent", in, "--snapshot", id, "--json", "-o", plans}
+	if code := runFixture(t, args, e); code != ExitOK {
+		t.Fatalf("cross-format save %d %s %s", code, out.String(), diag.String())
+	}
 	var saved struct{ Result assignmentReport }
-	if err := json.Unmarshal([]byte(out), &saved); err != nil {
+	if err := json.Unmarshal(out.Bytes(), &saved); err != nil {
 		t.Fatal(err)
 	}
 	b, err := review.ReadBundle(t.Context(), saved.Result.PlanPath)
@@ -154,7 +165,7 @@ func TestAssignRefusesWholeRequest(t *testing.T) {
 		{[]string{"--switch", "OOB01", "--port", "Eth1/8", "--vlans", "209"}, ExitIncomplete},
 		{[]string{"--file", "absent.xlsx", "--member", "DC1-LEF01:Eth1/10"}, ExitError},
 	} {
-		args := append([]string{"assign", "--save", "--intent", intent, "<capture>", snap, "-o", root}, tt.args...)
+		args := append([]string{"assign", "--save", "--revision", intentRevision(t, intent), "--confirm", intentRevision(t, intent), "--idempotency-key", "invalid-assignment", "--intent", intent, "<capture>", snap, "-o", root}, tt.args...)
 		if code, out, msg := runCLI(t, args...); code != tt.code {
 			t.Fatalf("%v: %d %s %s", tt.args, code, out, msg)
 		}
@@ -279,8 +290,8 @@ func TestAssignSaveRecordsAlreadyConformingPort(t *testing.T) {
 	if err := snapshot.WriteDir(t.Context(), filepath.Join(dir, host.String()), c); err != nil {
 		t.Fatal(err)
 	}
-	out := runOK(t, "assign", "--switch", "OOB01", "--port", "Eth1/8", "--vlans", "100", "--expect-mac", "5254.00aa.0003",
-		"--server", "registered-bmc", "--intent", intent, "<capture>", dir, "--save", "--output", t.TempDir())
+	out := runResourceSave(t, "assign", "--switch", "OOB01", "--port", "Eth1/8", "--vlans", "100", "--expect-mac", "5254.00aa.0003",
+		"--server", "registered-bmc", "--intent", intent, "<capture>", dir, "--save", "--revision", intentRevision(t, intent), "--idempotency-key", "existing-port", "--output", t.TempDir())
 	body, err := os.ReadFile(intent)
 	if err != nil || !strings.Contains(string(body), "registered-bmc") || !strings.Contains(out, "无需下发") || strings.Contains(out, "预览完成") {
 		t.Fatalf("conforming registration: %s, %v", out, err)

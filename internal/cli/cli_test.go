@@ -164,7 +164,7 @@ func TestPlanAndDryRunDeploy(t *testing.T) {
 	snap := snapshotWithMACs(t)
 	plans := t.TempDir()
 	var out, errb bytes.Buffer
-	code := runFixture(t, []string{"change", "--plan", "<capture>", snap, "--intent", "../../testdata/intent.yaml", "--switch", "DC1-LEF01,DC1-LEF02", "--plans", plans}, testEnv(&out, &errb))
+	code := runFixture(t, []string{"change", "--plan", "--save-plan", "<capture>", snap, "--intent", "../../testdata/intent.yaml", "--switch", "DC1-LEF01,DC1-LEF02", "--plans", plans}, testEnv(&out, &errb))
 	if code != ExitOK || !strings.Contains(out.String(), "2 台需要变更") {
 		t.Fatalf("plan code %d\n%s\n%s", code, out.String(), errb.String())
 	}
@@ -198,7 +198,7 @@ func TestPlanAndDryRunDeploy(t *testing.T) {
 	t.Cleanup(func() { _ = attempt.Close() })
 	out.Reset()
 	code = runFixture(t, []string{"change", "--show", attempt.ID, "--plans", plans, "--journal", ledger, "--format", "markdown"}, testEnv(&out, &errb))
-	if code != ExitOK || !strings.Contains(out.String(), "# 变更复盘") || !strings.Contains(out.String(), "执行中断") || !strings.Contains(out.String(), "DC1-LEF01") {
+	if code != ExitOK || !strings.Contains(out.String(), "# 变更复盘") || !strings.Contains(out.String(), "暂无复验回执") || !strings.Contains(out.String(), "业务复测未核实") || !strings.Contains(out.String(), "执行中断") || !strings.Contains(out.String(), "DC1-LEF01") {
 		t.Fatalf("execution report: %d %s %s", code, out.String(), errb.String())
 	}
 	errb.Reset()

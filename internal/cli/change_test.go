@@ -44,6 +44,13 @@ func TestChangeModesRejectConflictsBeforeIO(t *testing.T) {
 	for _, args := range [][]string{
 		{"--show", id, "--apply", id, "--confirm", id},
 		{"--plan", "--apply", id, "--confirm", id},
+		{"--plan", "--save"},
+		{"--plan", "--save=false"},
+		{"--plan", "--live"},
+		{"--show", id, "--save-plan"},
+		{"--show", id, "--save-startup"},
+		{"--plan", "--rollback-from", id[:32], "--switch", "192.0.2.1", "--save-plan"},
+		{"--plan", "--rollback-from", id[:32], "--switch", "192.0.2.1", "--live"},
 		{"--verify", "attempt", "--emergency"},
 		{"--apply", id, "--confirm", id, "--prune"},
 		{"--show", id, "--snapshot", id},
@@ -74,7 +81,7 @@ func TestChangeHelpListsAllModes(t *testing.T) {
 	if code != ExitOK || diag != "" {
 		t.Fatalf("change help: %d, %s", code, diag)
 	}
-	for _, flag := range []string{"--plan", "--show", "--apply", "--verify", "--rollback-from", "--confirm"} {
+	for _, flag := range []string{"--plan", "--show", "--apply", "--verify", "--rollback-from", "--confirm", "--save-plan", "--save-startup", "--live"} {
 		if !strings.Contains(out, flag) {
 			t.Errorf("missing %s", flag)
 		}
@@ -91,12 +98,28 @@ func TestPlanIndexesSelectedEnvironment(t *testing.T) {
 	delete(e.environ, "GATEWORK_ENVIRONMENT")
 	plans := t.TempDir()
 	args := []string{"change", "--environment", "fixture", "--plan", "--snapshot", ref, "--intent", "../../testdata/intent.yaml", "--switch", "DC1-LEF01,DC1-LEF02", "--plans", plans}
-	if code := run(t.Context(), args, e); code != ExitOK {
+	if code := run(t.Context(), append(args, "--json"), e); code != ExitOK || !strings.Contains(out.String(), "fabric.change.plan_preview") || !strings.Contains(strings.ReplaceAll(out.String(), " ", ""), `"saved":false`) {
+		t.Fatalf("preview exit %d: %s %s", code, diag.String(), out.String())
+	}
+	out.Reset()
+	if code := run(t.Context(), append(args, "--json", "--save-startup"), e); code != ExitOK || !strings.Contains(strings.ReplaceAll(out.String(), " ", ""), `"save":true`) || !strings.Contains(strings.ReplaceAll(out.String(), " ", ""), `"saved":false`) {
+		t.Fatalf("startup preview exit %d: %s %s", code, diag.String(), out.String())
+	}
+	if entries, err := os.ReadDir(plans); err != nil || len(entries) != 0 {
+		t.Fatalf("preview wrote plans: %v %v", entries, err)
+	}
+	out.Reset()
+	args = append(args, "--save-plan")
+	if code := run(t.Context(), args, e); code != ExitOK || strings.Contains(out.String(), "--apply") {
 		t.Fatalf("plan exit %d: %s", code, diag.String())
 	}
 	entries, err := os.ReadDir(filepath.Join(plans, "v2"))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("issued plans: %v %v", entries, err)
+	}
+	b, err := reviewed(t.Context(), filepath.Join(plans, "v2"), entries[0].Name())
+	if err != nil || b.Save {
+		t.Fatalf("local plan save changed startup policy: %v", err)
 	}
 	var module string
 	path, err := environment.Path(filepath.Join(data, "v2"), "fixture")

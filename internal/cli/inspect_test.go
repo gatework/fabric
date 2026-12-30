@@ -129,7 +129,7 @@ func TestImpactJudgesMaintenance(t *testing.T) {
 	t.Parallel()
 	snap := snapshotDir(t)
 	code, out, errb := runCLI(t, "impact", "DC1-LEF01", "<capture>", snap, "--intent", testIntent)
-	if !strings.Contains(out, "维护影响评估") || code == ExitError {
+	if !strings.Contains(out, "维护影响评估") || !strings.Contains(out, "采样时") || !strings.Contains(out, "当前") || !strings.Contains(out, "--snapshot") || code == ExitError {
 		t.Errorf("impact: code %d\n%s\n%s", code, out, errb)
 	}
 	if code, _, errb := runCLI(t, "impact", "NO-SUCH", "<capture>", snap, "--intent", testIntent); code != ExitError || !strings.Contains(errb, "Tab") {
