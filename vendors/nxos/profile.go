@@ -125,18 +125,38 @@ func EmptyPortChannelTable(cfg *device.Config) bool {
 // dimension whose command is missing is complete when the configuration
 // proves it absent, and not requested otherwise.
 func Assemble(ctx context.Context, id device.Identity, outputs map[string]string) *device.Switch {
+	return assemble(ctx, id, outputs, nil)
+}
+
+func assemble(ctx context.Context, id device.Identity, outputs map[string]string, d *RosterDecoder) *device.Switch {
 	sw := &device.Switch{Identity: id}
-	for _, p := range Probes() {
+	// Build coverage once. Updating an immutable Coverage for each probe
+	// would copy every preceding dimension on every switch. Only the
+	// configuration must be visible while decoding the remaining tables.
+	probes := Probes()
+	statuses := make(map[evidence.Dimension]evidence.Status, len(probes))
+	for _, p := range probes {
 		text, ok := outputs[p.Command]
 		switch {
 		case ok:
-			Observe(ctx, sw, p.Dimension, text)
+			statuses[p.Dimension] = record(ctx, sw, p.Dimension, text, d)
 		case Absent(sw.Config, p.Dimension):
-			sw.Coverage = sw.Coverage.With(p.Dimension, evidence.StatusComplete)
+			statuses[p.Dimension] = evidence.StatusComplete
 		default:
-			sw.Coverage = sw.Coverage.With(p.Dimension, evidence.StatusNotRequested)
+			statuses[p.Dimension] = evidence.StatusNotRequested
+		}
+		if p.Dimension == device.DimConfig {
+			sw.Coverage = sw.Coverage.With(p.Dimension, statuses[p.Dimension])
 		}
 	}
+	coverage, err := evidence.NewCoverage(statuses)
+	if err != nil {
+		// Preserve Observe's fail-closed treatment of invalid statuses.
+		for dim, status := range statuses {
+			coverage = coverage.With(dim, status)
+		}
+	}
+	sw.Coverage = coverage
 	return sw
 }
 

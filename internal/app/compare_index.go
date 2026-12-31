@@ -48,6 +48,9 @@ func (r *reader) compare(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
+			if i > 0 {
+				s.priorInventory = a.priorInventory
+			}
 			s.q.Evaluation = item.id
 			s.q.Subject = ""
 			if err := s.selectMembers(ctx, db); err != nil {
@@ -323,9 +326,13 @@ func (r *reader) preview(ctx context.Context, db *sql.DB) error {
 }
 
 func rebuildSwitch(ctx context.Context, m environment.VerifiedMember) *device.Switch {
+	return nxos.Assemble(ctx, switchIdentity(m), nxos.Outputs(ctx, m.Capture))
+}
+
+func switchIdentity(m environment.VerifiedMember) device.Identity {
 	d := m.Device
 	role, _ := fabric.ParseRole(d.Role)
-	return nxos.Assemble(ctx, device.Identity{Name: d.Name, Mgmt: d.Mgmt, Region: d.Site, Role: role}, nxos.Outputs(ctx, m.Capture))
+	return device.Identity{Name: d.Name, Mgmt: d.Mgmt, Region: d.Site, Role: role}
 }
 
 // Never turn a missing side of a comparison into a positive observation.

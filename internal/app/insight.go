@@ -232,8 +232,11 @@ func emptyPage(id string) Insight {
 }
 
 type reader struct {
+	learning              bool // collect only optional, verified endpoint clues for a first-hop request
 	access                []AccessImpact
 	refreshGaps           map[string][]string
+	priorInventory        *inventoryData    // Validated first side of a risk comparison.
+	reviewKeys            map[string]string // local object identities independent of display tokens
 	taskProofs            map[string][]taskProof
 	runtimeWindow         fleet.RuntimeWindow
 	digest                string

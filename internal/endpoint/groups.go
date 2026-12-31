@@ -15,6 +15,9 @@ import (
 type Group struct {
 	Result
 
+	// SharedIPConflict depends on all matching bridges in this VRF.
+	SharedIPConflict bool `json:"-"`
+
 	Region string      `json:"region"`
 	VRF    string      `json:"vrf,omitempty"`
 	VNI    fabric.VNI  `json:"vni,omitempty"`
@@ -87,6 +90,7 @@ func (x *Index) LookupGrouped(query string, scope Scope) GroupedResult {
 			k := scopedIP{key.addressDomain(), addr.Unmap()}
 			if msg := messages[k]; msg != "" {
 				g.Anomalies = append(g.Anomalies, msg)
+				g.SharedIPConflict = k.segment.vrf != ""
 			}
 		}
 		g.Status = x.classify(g.Result, byIP)

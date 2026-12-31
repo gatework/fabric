@@ -69,9 +69,6 @@ func readPatrol(ctx context.Context, q patrol.Query, ephemeral bool) (patrol.Rep
 		if err := patrolRisks(ctx, db, q, after, &report); err != nil {
 			return err
 		}
-		if err := patrolNetwork(ctx, db, q, after, &report); err != nil {
-			return err
-		}
 		if after.caller.Fields["hostname"] {
 			after.patrolNames(&report, ephemeral)
 		}
@@ -93,6 +90,9 @@ func noPatrolEvidence(err error) (patrol.Report, error) {
 func patrolReader(ctx context.Context, db *sql.DB, q patrol.Query, caller op.Caller, collection string) (reader, error) {
 	r := reader{path: q.Path, caller: caller, action: "risk.list", operation: "risk.list", page: emptyPage(collection), limit: 100, now: q.Now,
 		q: InsightRequest{Environment: q.Environment, Region: q.Region, Collection: collection, Limit: 100}}
+	// Patrol and review must identify the same object even when the
+	// projected display labels change between callers or invocations.
+	r.reviewKeys = make(map[string]string)
 	if err := r.selectMembers(ctx, db); err != nil {
 		return reader{}, err
 	}
@@ -139,15 +139,12 @@ func patrolRisks(ctx context.Context, db *sql.DB, q patrol.Query, after reader, 
 		if err != nil {
 			return err
 		}
-		for _, f := range r.page.Findings {
-			item := patrolRisk(f)
-			if item.Status == "unknown" && !slices.Contains(out.Gaps, "risk_evidence_incomplete") {
-				out.Gaps = append(out.Gaps, "risk_evidence_incomplete")
-			}
-			out.Items = append(out.Items, item)
-		}
+		r.patrolRiskItems(q, out)
 		if r.page.NextCursor == "" {
-			return nil
+			if q.Review {
+				return reviewNetwork(ctx, db, q, before, after, out)
+			}
+			return patrolNetwork(ctx, db, q, after, out)
 		}
 		r.q.Cursor = r.page.NextCursor
 	}
@@ -195,7 +192,7 @@ func patrolRisk(f Finding) patrol.Item {
 func patrolNetwork(ctx context.Context, db *sql.DB, q patrol.Query, r reader, out *patrol.Report) error {
 	r.action = "patrol"
 	r.page = emptyPage(q.After)
-	rows, err := r.taskRows(ctx, db)
+	rows, err := r.taskRows(ctx, db, nil)
 	if err != nil {
 		return err
 	}
@@ -225,6 +222,10 @@ func patrolNetwork(ctx context.Context, db *sql.DB, q patrol.Query, r reader, ou
 func (r *reader) patrolInspection(row TaskRow) patrol.Item {
 	item := patrol.Item{Region: row.Scope.Region, Subject: row.Scope.Device, Rule: "fabric." + row.Layer + "." + row.Item,
 		Status: "fail", Change: "incomparable", Severity: "high", Next: "fabric.peers.inspect", Impact: 1, Unit: "设备"}
+	item.Identity = row.reviewObject
+	for _, dim := range row.reviewDimensions() {
+		item.Dimensions = append(item.Dimensions, string(dim))
+	}
 	if row.Layer == "gateway" {
 		item.Next = "fabric.gateway.inspect"
 		item.Summary = "分布式网关"
@@ -289,14 +290,21 @@ func lastPatrolCollection(ctx context.Context, q patrol.Query) (string, error) {
 
 }
 
+func patrolTTLs(q patrol.Query) (time.Duration, time.Duration, error) {
+	if q.Profile == nil {
+		return bootstrap.DefaultRuntimeTTL, bootstrap.DefaultConfigTTL, nil
+	}
+	policy, err := q.Profile.ResolveCollection("fabric", 0)
+	if err != nil {
+		return 0, 0, err
+	}
+	return policy.RuntimeTTL, policy.ConfigTTL, nil
+}
+
 func (r *reader) patrolFreshness(q patrol.Query, out *patrol.Report) error {
-	runtimeTTL, configTTL := bootstrap.DefaultRuntimeTTL, bootstrap.DefaultConfigTTL
-	if q.Profile != nil {
-		policy, err := q.Profile.ResolveCollection("fabric", 0)
-		if err != nil {
-			return err
-		}
-		runtimeTTL, configTTL = policy.RuntimeTTL, policy.ConfigTTL
+	runtimeTTL, configTTL, err := patrolTTLs(q)
+	if err != nil {
+		return err
 	}
 	stale := false
 	for _, refs := range r.taskProofs {
@@ -322,4 +330,27 @@ func (r *reader) patrolFreshness(q patrol.Query, out *patrol.Report) error {
 	}
 
 	return nil
+}
+
+func (r *reader) patrolRiskItems(q patrol.Query, out *patrol.Report) {
+	var refs map[string]EvidenceRef
+	if q.Review {
+		refs = make(map[string]EvidenceRef, len(r.page.Evidence))
+		for _, e := range r.page.Evidence {
+			refs[e.ID] = e
+		}
+	}
+	for _, f := range r.page.Findings {
+		item := patrolRisk(f)
+		if q.Review {
+			r.reviewRisk(q, f, refs, &item)
+		} else {
+			item.Identity = r.reviewKeys[f.Subject.ID]
+			item.Dimensions = ruleDimensions(f.Rule)
+		}
+		if item.Status == "unknown" && !slices.Contains(out.Gaps, "risk_evidence_incomplete") {
+			out.Gaps = append(out.Gaps, "risk_evidence_incomplete")
+		}
+		out.Items = append(out.Items, item)
+	}
 }

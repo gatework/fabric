@@ -26,12 +26,16 @@ var configLimits = parse.Limits{MaxBytes: 32 << 20, MaxLines: 500_000}
 // ParseConfig parses "show running-config" output. Lines the model does not
 // cover are counted by keyword in Config.Unparsed and never fail the parse.
 func ParseConfig(ctx context.Context, text string) (*device.Config, error) {
+	return parseConfig(ctx, text, nil)
+}
+
+func parseConfig(ctx context.Context, text string, scratch *blockScratch) (*device.Config, error) {
 	if !utf8.ValidString(text) {
 		return nil, fmt.Errorf("%w: invalid UTF-8", ErrMalformed)
 	}
 	cfg := device.NewConfig()
 	cfg.Management.DomainLookup = true
-	p := configParser{cfg: cfg}
+	p := configParser{cfg: cfg, scratch: scratch}
 	if err := p.parse(ctx, text); err != nil {
 		return nil, capture.ParseError("nxos: configuration", err)
 	}
@@ -47,6 +51,7 @@ func ParseConfig(ctx context.Context, text string) (*device.Config, error) {
 
 type configParser struct {
 	malformed bool
+	scratch   *blockScratch
 	cfg       *device.Config
 	replay    bool                 // configuration commands can replace observed addresses
 	infra     *set.Builder[uint16] // nil until the first valid infra-vlans clause
@@ -61,7 +66,7 @@ func (p *configParser) parse(ctx context.Context, text string) error {
 	if len(text) > configLimits.MaxBytes {
 		return &parse.LimitError{Resource: "bytes", Limit: configLimits.MaxBytes, Observed: len(text)}
 	}
-	if err := walkBlocks(ctx, text, p.top); err != nil {
+	if err := walkBlocks(ctx, text, p.top, p.scratch); err != nil {
 		return err
 	}
 	if p.infra != nil {

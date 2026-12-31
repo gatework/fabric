@@ -246,27 +246,74 @@ type indexedMember struct {
 	device nd.Device
 }
 
+// inventoryData contains no authority decisions. An overlapping inventory
+// read may supply only members, in which case both sides decode normally.
+type inventoryData struct {
+	members []indexedMember
+	records []string
+}
+
 func loadInventory(ctx context.Context, db *sql.DB, collection string, count int) ([]indexedMember, error) {
-	rows, err := db.QueryContext(ctx, `SELECT device_key,device_json FROM private_members WHERE collection_id=? ORDER BY device_key`, collection)
-	if err != nil {
+	var data inventoryData
+	if err := data.read(ctx, db, collection, count, nil, false); err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	// The stored count is just a hint. Bound the initial allocation even
-	// for a damaged header. Decode borrowed JSON before advancing the row.
-	out := make([]indexedMember, 0, min(max(count, 0), 1024))
-	var raw sql.RawBytes
-	for rows.Next() {
-		out = append(out, indexedMember{})
-		m := &out[len(out)-1]
-		if err := rows.Scan(&m.key, &raw); err != nil {
-			return nil, err
-		}
-		if json.Unmarshal(raw, &m.device) != nil || cache.DeviceKey(m.device, m.device.Labels["view"]) != m.key {
-			return nil, environment.ErrReplayUnavailable
-		}
+	return data.members, nil
+}
+
+// Compare ordered rows in one read view. Only reuse a validated member
+// when both the device key and the complete stored JSON match. Site,
+// labels and other authorization inputs are not all part of the key.
+func (data *inventoryData) read(ctx context.Context, db *sql.DB, collection string, count int, prior *inventoryData, remember bool) error {
+	rows, err := db.QueryContext(ctx, `SELECT device_key,device_json FROM private_members WHERE collection_id=? ORDER BY device_key`, collection)
+	if err != nil {
+		return err
 	}
-	return out, rows.Err()
+	defer rows.Close()
+	capacity := min(max(count, 0), 1024)
+	if prior == nil {
+		prior = &inventoryData{}
+	}
+	if len(prior.records) == 0 {
+		data.members = make([]indexedMember, 0, capacity)
+	}
+	if remember {
+		data.records = make([]string, 0, capacity)
+	}
+	var key, raw string
+	var buf []byte
+	n := 0
+	for rows.Next() {
+		if err := rows.Scan(&key, &raw); err != nil {
+			return err
+		}
+		// Share the immutable prefix until the first changed row.
+		if data.members == nil && n < len(prior.records) && prior.members[n].key == key && prior.records[n] == raw {
+			n++
+			continue
+		}
+		if data.members == nil {
+			data.members = make([]indexedMember, 0, capacity)
+			if n != 0 {
+				data.members = append(data.members, prior.members[:n]...)
+			}
+		}
+		data.members = append(data.members, indexedMember{key: key})
+		m := &data.members[n]
+		buf = append(buf[:0], raw...)
+		if json.Unmarshal(buf, &m.device) != nil || cache.DeviceKey(m.device, m.device.Labels["view"]) != key {
+			return environment.ErrReplayUnavailable
+		}
+		// Bound additional retained text to 1 MiB, even on corrupt counts.
+		if n < cap(data.records) && len(raw) <= 1024 && n == len(data.records) {
+			data.records = append(data.records, raw)
+		}
+		n++
+	}
+	if data.members == nil {
+		data.members = prior.members[:n:n]
+	}
+	return rows.Err()
 }
 
 func (r *reader) localKeys(ctx context.Context, db *sql.DB) error {
@@ -297,6 +344,9 @@ func (r *reader) deviceID(key string) string {
 	}
 	token := r.token("device", key)
 	r.devices[key] = token
+	if r.reviewKeys != nil {
+		r.reviewKeys[token] = key
+	}
 	return token
 }
 
@@ -503,6 +553,9 @@ func (r *reader) publish(o objectRow) ObjectRef {
 	out.ID = out.Scope.Device
 	if o.kind != "switch" {
 		out.ID = r.objectID(o.key, o.subject)
+		if r.reviewKeys != nil {
+			r.reviewKeys[out.ID] = o.key + "\x00" + o.subject
+		}
 	}
 	if o.perm == "" || op.IsIdentityField(o.perm) && r.caller.Fields[o.perm] {
 		out.Name = o.detail
