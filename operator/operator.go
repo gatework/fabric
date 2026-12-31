@@ -117,7 +117,7 @@ func catalog(s scope) []op.Operation {
 	for i := range ops {
 		ops[i] = ops[i].WithResultVersions(resultVersion(ops[i].ID))
 	}
-	return managedAccess(patrol.Bind(ops, "fabric", ReadPatrol, s.environment))
+	return managedAccess(patrol.BindWithReview(ops, "fabric", ReadPatrol, s.environment))
 }
 
 func resultVersion(id string) int {

@@ -130,17 +130,22 @@ func dashes(t string) bool {
 // Observe parses the output of the command collected for dim and records
 // it in the switch: the state table, the coverage status and issues.
 func Observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, text string) {
+	status := record(ctx, sw, dim, text, nil)
+	sw.Coverage = sw.Coverage.With(dim, status)
+}
+
+func record(ctx context.Context, sw *device.Switch, dim evidence.Dimension, text string, d *RosterDecoder) evidence.Status {
 	if sw.Issues == nil {
 		sw.Issues = map[evidence.Dimension][]evidence.Issue{}
 	}
 	resetObservation(sw, dim)
-	status, issues := observe(ctx, sw, dim, text)
-	sw.Coverage = sw.Coverage.With(dim, status)
+	status, issues := observe(ctx, sw, dim, text, d)
 	if len(issues) > 0 {
 		sw.Issues[dim] = issues
 	} else {
 		delete(sw.Issues, dim)
 	}
+	return status
 }
 
 // Each response replaces the previous table, including on failed refresh.
@@ -174,7 +179,7 @@ func resetObservation(sw *device.Switch, dim evidence.Dimension) {
 	}
 }
 
-func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, text string) (evidence.Status, []evidence.Issue) {
+func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, text string, d *RosterDecoder) (evidence.Status, []evidence.Issue) {
 	if err := ctx.Err(); err != nil {
 		return evidence.StatusFailed, []evidence.Issue{{Code: string(capture.ParseFailure(err))}}
 	}
@@ -189,7 +194,11 @@ func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, tex
 		return evidence.StatusUnsupported, []evidence.Issue{{Code: IssueUnsupported}}
 	}
 	if dim == device.DimConfig {
-		cfg, err := ParseConfig(ctx, text)
+		var scratch *blockScratch
+		if d != nil {
+			scratch = &d.scratch
+		}
+		cfg, err := parseConfig(ctx, text, scratch)
 		if err != nil || cfg.Fingerprint == string(evidence.DigestString("")) {
 			return evidence.StatusFailed, []evidence.Issue{{Code: cmp.Or(string(capture.ParseFailure(err)), IssueConfigMalformed)}}
 		}
@@ -209,15 +218,17 @@ func observe(ctx context.Context, sw *device.Switch, dim evidence.Dimension, tex
 	if !ok {
 		return evidence.StatusUnsupported, []evidence.Issue{{Code: IssueUnsupported}}
 	}
-	r := parse(ctx, &sw.State, text)
+	status, issues := d.parse(ctx, &sw.State, dim, text, parse)
 	if err := ctx.Err(); err != nil {
 		resetObservation(sw, dim)
 		return evidence.StatusFailed, []evidence.Issue{{Code: string(capture.ParseFailure(err))}}
 	}
-	return r.status(), r.scan.Issues()
+	return status, issues
 }
 
-func showParser(dim evidence.Dimension) (func(context.Context, *device.State, string) *result, bool) {
+type tableParser func(context.Context, *device.State, string) *result
+
+func showParser(dim evidence.Dimension) (tableParser, bool) {
 	switch dim {
 	case device.DimNVEPeers:
 		return parseNVEPeers, true

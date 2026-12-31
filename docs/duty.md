@@ -17,6 +17,10 @@ fabric locate 10.10.100.22 --fabric dc1 --vrf PROD --detail --offline
 - **Fabric** 对应意图里的一个 Region。`--fabric dc1` 与 `--region dc1` 等价，同传时必须一致。没有意图时，优先使用清单的 `site`，缺失时可能按管理地址前缀推断。推断结果需核对。路由点查按设备的 `site` 筛选，部署时请让它与 Region 同名。
 - **证据源**可选已导入的 `--snapshot` 快照 ID，或给 `locate`、`path`、`peers`、`gateway` 指定 `--collection` 采集批次 ID。固定批次使用当批成员和绑定意图，不能与 `--snapshot`、`--intent` 或 `--live` 合用。交接时优先固定批次，避免两人看到不同时间的结果。下文 `$BATCH` 取自 Fabric 采集回执的 `collection_id`。
 
+## 跨班次核对学习记录
+
+在 NetOps 中运行 `netops diagnose endpoint 10.10.100.22 --collection fabric="$BATCH" --json`，检查 `replay.fabric_learning` 中的区域、VRF、VLAN、VNI、观测区间和本地、远端、对端学习表项数。再用 `fabric locate 10.10.100.22 --collection "$BATCH" --detail --json` 核对相同范围的分组。总览可能因时效或覆盖不足显示不完整，分组仍会保留历史冲突。不要把表项数量当作设备数量。部分覆盖和截断时应缩小范围复核，接入端口与业务可用性需另取证。
+
 ## 从终端追到端口
 
 ```sh

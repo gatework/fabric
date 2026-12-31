@@ -1,12 +1,12 @@
 package app
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/gatework/fabric"
@@ -23,25 +23,28 @@ import (
 // TaskRow is projected before serialization. No switch, intent or raw
 // observation can be embedded in a response, even accidentally.
 type TaskRow struct {
-	Scope     Scope             `json:"scope"`
-	Switch    string            `json:"switch,omitempty"`
-	Item      string            `json:"item"`
-	Status    string            `json:"status"`
-	Stale     bool              `json:"stale,omitempty"`
-	Reason    string            `json:"reason,omitempty"`
-	Layer     string            `json:"layer,omitempty"`
-	Protocol  string            `json:"protocol,omitempty"`
-	Peer      string            `json:"peer,omitempty"`
-	Interface string            `json:"interface,omitempty"`
-	Address   string            `json:"address,omitempty"`
-	MAC       string            `json:"mac,omitempty"`
-	IP        string            `json:"ip,omitempty"`
-	Expected  string            `json:"expected,omitempty"`
-	Actual    string            `json:"actual,omitempty"`
-	Source    string            `json:"source,omitempty"`
-	Prefix    string            `json:"prefix,omitempty"`
-	Default   bool              `json:"default,omitempty"`
-	NextHop   *device.IPNextHop `json:"next_hop,omitempty"`
+	// Private join data is set only for an authorized review, before projection.
+	reviewObject string
+	remote       [2]string
+	Scope        Scope             `json:"scope"`
+	Switch       string            `json:"switch,omitempty"`
+	Item         string            `json:"item"`
+	Status       string            `json:"status"`
+	Stale        bool              `json:"stale,omitempty"`
+	Reason       string            `json:"reason,omitempty"`
+	Layer        string            `json:"layer,omitempty"`
+	Protocol     string            `json:"protocol,omitempty"`
+	Peer         string            `json:"peer,omitempty"`
+	Interface    string            `json:"interface,omitempty"`
+	Address      string            `json:"address,omitempty"`
+	MAC          string            `json:"mac,omitempty"`
+	IP           string            `json:"ip,omitempty"`
+	Expected     string            `json:"expected,omitempty"`
+	Actual       string            `json:"actual,omitempty"`
+	Source       string            `json:"source,omitempty"`
+	Prefix       string            `json:"prefix,omitempty"`
+	Default      bool              `json:"default,omitempty"`
+	NextHop      *device.IPNextHop `json:"next_hop,omitempty"`
 }
 
 // IsTask declares which operations expose the extended table result.
@@ -94,18 +97,26 @@ type taskRegion struct {
 func (r *reader) inspectTask(ctx context.Context, db *sql.DB) error {
 	r.page.Evaluation = ""
 	r.digest += "/tasks-v2"
-	if _, err := r.position(); err != nil {
-		return err
-	}
-	rows, err := r.taskRows(ctx, db)
+	pos, err := r.position()
 	if err != nil {
 		return err
+	}
+	var page *inspectionPage
+	if r.action == "peers.inspect" || r.action == "gateway.inspect" {
+		page = &inspectionPage{start: pos, limit: min(r.limit, taskEvidenceLimit)}
+	}
+	rows, err := r.taskRows(ctx, db, page)
+	if err != nil {
+		return err
+	}
+	if page != nil {
+		return page.finish(r)
 	}
 	return r.taskPage(rows)
 }
 
 // taskRows verifies one authorized roster once, even when patrol needs both checks.
-func (r *reader) taskRows(ctx context.Context, db *sql.DB) ([]TaskRow, error) {
+func (r *reader) taskRows(ctx context.Context, db *sql.DB, page *inspectionPage) ([]TaskRow, error) {
 	docs, err := r.references(ctx, db)
 	if err != nil {
 		return nil, err
@@ -113,7 +124,7 @@ func (r *reader) taskRows(ctx context.Context, db *sql.DB) ([]TaskRow, error) {
 	r.page.Evaluation = ""
 	r.page.Review = &ReviewSummary{Source: r.action}
 	r.runtimeWindow = fleet.RuntimeWindow{}
-	r.taskProofs = make(map[string][]taskProof)
+	r.taskProofs = make(map[string][]taskProof, len(r.keys))
 	if r.subject != "" {
 		return nil, op.ErrArguments
 	}
@@ -141,15 +152,15 @@ func (r *reader) taskRows(ctx context.Context, db *sql.DB) ([]TaskRow, error) {
 			continue
 		}
 		if r.action == "endpoint.lookup" {
-			rows = append(rows, r.endpointRows(name, g)...)
+			rows = r.appendEndpointRows(rows, name, g)
 		}
 		if r.action == "peers.inspect" || r.action == "patrol" {
-			rows = append(rows, r.inspectionRows(g, assure.InspectPeers(name, g.intent, g.switches))...)
+			rows = r.appendInspectionRows(page, rows, g, assure.InspectPeers(name, g.intent, g.switches))
 		}
 		if r.action == "gateway.inspect" || r.action == "patrol" {
 			// A verified local switch can prove a placement mismatch even when
 			// the complete region is unavailable. Do not infer missing peers.
-			rows = append(rows, r.inspectionRows(g, assure.InspectGateways(name, gatewayIntent, g.switches))...)
+			rows = r.appendInspectionRows(page, rows, g, assure.InspectGateways(name, gatewayIntent, g.switches))
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -161,41 +172,66 @@ func (r *reader) taskRows(ctx context.Context, db *sql.DB) ([]TaskRow, error) {
 	return rows, nil
 }
 
-func (r *reader) inspectionRows(g *taskRegion, items []assure.Inspection) []TaskRow {
-	out := make([]TaskRow, 0, len(items))
-	q, f := r.q, r.caller.Fields
-	for _, v := range items {
+// Patrol consumes every selected row including private joins. Interactive
+// queries need the same verdict but only project the requested page.
+func (r *reader) appendInspectionRows(page *inspectionPage, out []TaskRow, g *taskRegion, items []assure.Inspection) []TaskRow {
+	if page == nil {
+		out = slices.Grow(out, len(items))
+	}
+	q := r.q
+	for j := range items {
+		v := &items[j]
 		if g.ids[v.Switch] == "" || q.Layer != "" && q.Layer != v.Layer || q.Protocol != "" && q.Protocol != v.Protocol {
 			continue
 		}
 		if !v.MatchesVRF(q.VRF) || q.VLAN != 0 && q.VLAN != int(v.VLAN) || q.VNI != 0 && q.VNI != int(v.VNI) {
 			continue
 		}
-		row := TaskRow{Scope: Scope{Region: v.Region, Device: g.ids[v.Switch], VRF: v.VRF, VNI: int(v.VNI), VLAN: int(v.VLAN)}, Item: v.Item, Status: v.Status, Reason: v.Reason, Layer: v.Layer, Protocol: v.Protocol, Interface: v.Interface}
-		if f["hostname"] {
-			row.Switch = v.Switch
+		if page != nil {
+			page.add(r, g, v)
+			continue
 		}
-		if !g.partial && f["hostname"] && f["ip"] && f["mac"] && f["interface_description"] {
-			row.Peer, row.Address, row.Expected, row.Actual = v.Peer, v.Address, v.Expected, v.Actual
-		}
-		out = append(out, row)
+		out = append(out, r.inspectionRow(g, *v))
 	}
 	return out
 }
 
-func (r *reader) endpointRows(name string, g *taskRegion) []TaskRow {
+func (r *reader) inspectionRow(g *taskRegion, v assure.Inspection) TaskRow {
+	f := r.caller.Fields
+	row := TaskRow{Scope: Scope{Region: v.Region, Device: g.ids[v.Switch], VRF: v.VRF, VNI: int(v.VNI), VLAN: int(v.VLAN)}, Item: v.Item, Status: v.Status, Reason: v.Reason, Layer: v.Layer, Protocol: v.Protocol, Interface: v.Interface}
+	if r.reviewKeys != nil {
+		row.reviewObject = inspectionObject(r.reviewKeys[row.Scope.Device], v)
+		row.remote = g.authorizedPeers(v.Peer)
+	}
+	if f["hostname"] {
+		row.Switch = v.Switch
+	}
+	if !g.partial && f["hostname"] && f["ip"] && f["mac"] && f["interface_description"] {
+		row.Peer, row.Address, row.Expected, row.Actual = v.Peer, v.Address, v.Expected, v.Actual
+	}
+	return row
+}
+
+func (r *reader) appendEndpointRows(out []TaskRow, name string, g *taskRegion) []TaskRow {
+	target, _ := lookupValue(r.q)
+	groups := g.endpointGroups(target, name, r.q.VRF, r.q.VLAN, r.q.VNI)
+	return r.appendGroups(out, name, g, groups)
+}
+
+func (g *taskRegion) endpointGroups(target, name, vrf string, vlan, vni int) endpoint.GroupedResult {
 	set := &fleet.Fleet{Switches: g.switches}
 	if g.intent != nil {
 		set.Intent = &fabric.Intent{Schema: fabric.IntentSchema, Regions: []*fabric.Region{g.intent}}
 	}
-	target, _ := lookupValue(r.q)
-	groups := assure.Endpoints(set).LookupGrouped(target, endpoint.Scope{Region: name, VRF: r.q.VRF, VLAN: fabric.VLAN(r.q.VLAN), VNI: fabric.VNI(r.q.VNI)})
-	var out []TaskRow
+	return assure.Endpoints(set).LookupGrouped(target, endpoint.Scope{Region: name, VRF: vrf, VLAN: fabric.VLAN(vlan), VNI: fabric.VNI(vni)})
+}
+func (r *reader) appendGroups(out []TaskRow, name string, g *taskRegion, groups endpoint.GroupedResult) []TaskRow {
 	f := r.caller.Fields
 	if groups.Status == "incomplete" || slices.ContainsFunc(groups.Coverage, func(v endpoint.RegionCoverage) bool { return v.Complete < v.Total }) {
 		r.gap(Gap{Code: "endpoint_coverage_incomplete"})
 	}
 	for _, group := range groups.Groups {
+		out = slices.Grow(out, len(group.Attached)+len(group.Remote))
 		for _, locs := range [][]endpoint.Location{group.Attached, group.Remote} {
 			for _, l := range locs {
 				row := endpointRow(f, name, g, group.Status, l)
@@ -268,17 +304,7 @@ func (r *reader) taskPage(rows []TaskRow) error {
 		if row.Stale {
 			continue // Retain the historical observation without asserting a current failure.
 		}
-		if row.Reason == "divergent" || row.Reason == "gateway_not_observed" {
-			r.page.Differences++
-		}
-		switch row.Status {
-		case "fail", "conflict", "discard", "not_found":
-			s.Verdict = "fail"
-		case "unknown", "incomplete", "ambiguous":
-			if s.Verdict != "fail" {
-				s.Verdict = "unknown"
-			}
-		}
+		r.tallyTask(row.Status, row.Reason)
 		if r.action == "endpoint.lookup" {
 			scope := row.Scope
 			scope.Device = ""
@@ -293,14 +319,6 @@ func (r *reader) taskPage(rows []TaskRow) error {
 	}
 	if r.page.GapCount > 0 && (s.Verdict != "fail" || r.action == "endpoint.lookup") {
 		s.Verdict = "unknown"
-	}
-	if r.action == "peers.inspect" || r.action == "gateway.inspect" {
-		rows = slices.DeleteFunc(rows, func(row TaskRow) bool {
-			return r.q.FailuresOnly && row.Status != "fail" || r.q.Issues && assure.InspectionRank(row.Status, row.Reason) > 2
-		})
-		slices.SortStableFunc(rows, func(a, b TaskRow) int {
-			return cmp.Compare(assure.InspectionRank(a.Status, a.Reason), assure.InspectionRank(b.Status, b.Reason))
-		})
 	}
 	pos, err := r.position()
 	if err != nil || pos > int64(len(rows)) {
@@ -366,65 +384,6 @@ func (r *reader) explainPoint(ctx context.Context, db *sql.DB) error {
 	}
 	r.attachPoint(result)
 	return nil
-}
-
-func (r *reader) taskRoster(ctx context.Context, db *sql.DB, docs documents) (map[string]*taskRegion, error) {
-	allowed := make(map[string]bool, len(r.keys))
-	for _, k := range r.keys {
-		allowed[k] = true
-	}
-	batch, err := environment.OpenPinnedBatch(ctx, db, environment.CollectionRef{Environment: r.q.Environment, Module: "fabric", ID: r.q.Collection})
-	if err != nil {
-		return nil, err
-	}
-	defer batch.Close()
-	regions := map[string]*taskRegion{}
-	for _, m := range r.members {
-		if !allowed[m.key] {
-			continue
-		}
-		name := m.device.Site
-		if regions[name] == nil {
-			regions[name] = &taskRegion{ids: map[string]string{}}
-		}
-		g := regions[name]
-		member, err := batch.Member(ctx, m.key)
-		if err != nil {
-			return nil, err
-		}
-		sw, err := r.verifiedSwitch(ctx, member, m.key)
-		if errors.Is(err, errReviewGap) {
-			g.partial = true
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if docs.intent != nil {
-			_, s := reviewedIdentity(docs.intent, sw)
-			if s == nil {
-				r.gap(Gap{Code: "intent_identity_conflict", Subject: r.deviceID(m.key)})
-				g.partial = true
-				continue
-			}
-			sw.Name = s.Name
-		}
-		if _, ok := g.ids[sw.Name]; ok {
-			g.partial = true
-			g.ids[sw.Name] = ""
-			r.gap(Gap{Code: "ambiguous_switch"})
-			continue
-		}
-		g.ids[sw.Name] = r.deviceID(m.key)
-		g.switches = append(g.switches, sw)
-	}
-	for _, m := range r.members {
-		if g := regions[m.device.Site]; g != nil && !allowed[m.key] {
-			g.partial = true
-		}
-	}
-
-	return regions, nil
 }
 
 func endpointRow(f map[string]bool, name string, g *taskRegion, status string, l endpoint.Location) TaskRow {
@@ -534,6 +493,34 @@ func (r *reader) attachTaskProofs() {
 				return
 			}
 			add(p)
+		}
+	}
+}
+
+func (g *taskRegion) authorizedPeers(peers string) [2]string {
+	var owners [2]string
+	if g.intent != nil && peers != "" {
+		for n, peer := range strings.Split(peers, ",") {
+			if n < len(owners) {
+				owners[n] = g.ids[peer]
+			}
+		}
+	}
+	return owners
+}
+
+// tallyTask always runs before a display filter or a page boundary.
+func (r *reader) tallyTask(status, reason string) {
+	s := r.page.Review
+	if reason == "divergent" || reason == "gateway_not_observed" {
+		r.page.Differences++
+	}
+	switch status {
+	case "fail", "conflict", "discard", "not_found":
+		s.Verdict = "fail"
+	case "unknown", "incomplete", "ambiguous":
+		if s.Verdict != "fail" {
+			s.Verdict = "unknown"
 		}
 	}
 }

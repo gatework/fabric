@@ -11,9 +11,9 @@ import (
 // database for the duration of its own call, so it must not load in a goroutine
 // that could outlive environment.Read. Each waiter can cancel independently.
 type inventoryRead struct {
-	done    chan struct{}
-	members []indexedMember
-	err     error
+	done chan struct{}
+	data inventoryData
+	err  error
 }
 
 type inventoryKey struct {
@@ -23,6 +23,18 @@ type inventoryKey struct {
 var inventoryReads sync.Map // inventoryKey -> *inventoryRead
 
 func (r *reader) inventory(ctx context.Context, db *sql.DB) ([]indexedMember, error) {
+	before := r.action == "risk.compare" && r.q.Evaluation == r.q.Before
+	data, err := r.inventoryData(ctx, db, before)
+	if err != nil {
+		return nil, err
+	}
+	if before {
+		r.priorInventory = data
+	}
+	return data.members, nil
+}
+
+func (r *reader) inventoryData(ctx context.Context, db *sql.DB, remember bool) (*inventoryData, error) {
 	key := inventoryKey{r.path, r.q.Environment, r.q.Collection, r.digest}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -33,8 +45,8 @@ func (r *reader) inventory(ctx context.Context, db *sql.DB) ([]indexedMember, er
 		if !loaded {
 			defer close(call.done)
 			defer inventoryReads.Delete(key)
-			call.members, call.err = loadInventory(ctx, db, r.q.Collection, r.memberCount)
-			return call.members, call.err
+			call.err = call.data.read(ctx, db, r.q.Collection, r.memberCount, r.priorInventory, remember)
+			return &call.data, call.err
 		}
 		owner, ok := value.(*inventoryRead)
 		if !ok {
@@ -47,7 +59,7 @@ func (r *reader) inventory(ctx context.Context, db *sql.DB) ([]indexedMember, er
 			if errors.Is(owner.err, context.Canceled) || errors.Is(owner.err, context.DeadlineExceeded) {
 				continue
 			}
-			return owner.members, owner.err
+			return &owner.data, owner.err
 		}
 	}
 }

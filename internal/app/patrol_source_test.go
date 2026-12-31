@@ -15,6 +15,7 @@ import (
 	"github.com/gatework/fabric/internal/check"
 	"github.com/gatework/netops/v2/assess"
 	nd "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	op "github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/patrol"
 	"github.com/gatework/netops/v2/store/environment"
@@ -93,6 +94,16 @@ func TestPatrolRechecksEveryFailureClock(t *testing.T) {
 		})
 		if i < 0 || p.Items[i].Change != tc.change || p.Items[i].Status != tc.status || len(p.Items[i].Evidence) == 0 {
 			t.Fatalf("pair %s: %+v", tc.id, p.Items)
+		}
+		if tc.status == "fail" {
+			replay := q
+			replay.Review = true
+			v, err := Patrol(testCaller(t, "other", false), replay)
+			if err != nil || p.Items[i].Identity == "" || !slices.ContainsFunc(v.Items, func(item patrol.Item) bool {
+				return item.Rule == p.Items[i].Rule && item.Identity == p.Items[i].Identity
+			}) {
+				t.Fatal("patrol did not preserve the risk selector", err)
+			}
 		}
 	}
 	q.After, q.Before = "a", "d"
@@ -235,4 +246,100 @@ func TestPatrolEphemeralCLIStable(t *testing.T) {
 	if _, err := ReadPatrol(t.Context(), q); !errors.Is(err, op.ErrDenied) {
 		t.Fatal("assistant obtained local identity", err)
 	}
+}
+
+func TestReviewChangesRequireSamePeerAndNewerProof(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Second)
+	root := t.TempDir()
+	nve := domainRead(t, "nve_peers.txt")
+	cfg := domainRead(t, "leaf.cfg")
+	for n, raw := range []string{nve, strings.Replace(nve, "Down", "Up  ", 1), strings.Replace(nve, "10.0.1.13 ", "10.0.1.14 ", 1), nve} {
+		at := now.Add(time.Duration(n-5) * time.Minute)
+		seen := at
+		if n == 3 {
+			seen = now.Add(-5 * time.Minute)
+		}
+		m := domainMemberClocks(t, 1, at, map[evidence.Dimension]time.Time{device.DimNVEPeers: seen}, domainTable{device.DimConfig, cfg}, domainTable{device.DimNVEPeers, raw})
+		domainPublish(t, root, []string{"a", "b", "c", "d"}[n], at, m)
+	}
+	q := patrol.Query{Review: true, Environment: "lab", Path: filepath.Join(root, "lab.sqlite"), Before: "a", Now: now}
+	for _, tc := range []struct{ after, status, change string }{{"b", "pass", "resolved"}, {"c", "unknown", "incomparable"}, {"d", "fail", "incomparable"}} {
+		q.After = tc.after
+		p, err := Patrol(testCaller(t, "on-call", false), q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rows []patrol.Item
+		for _, v := range p.Items {
+			if v.Rule == "fabric.nve.nve" {
+				rows = append(rows, v)
+			}
+		}
+		if !slices.ContainsFunc(rows, func(v patrol.Item) bool { return v.Status == tc.status && v.Change == tc.change && v.Identity != "" }) {
+			t.Errorf("pair %s: %+v", tc.after, rows)
+		}
+		if tc.status == "fail" {
+			checkPatrolHandoff(t, q, rows, "fabric.nve.nve")
+		}
+		for _, v := range rows {
+			if strings.Contains(v.Identity, "10.0.") || strings.Contains(v.Summary, "10.0.") {
+				t.Fatal("address leaked")
+			}
+		}
+	}
+}
+
+func TestReviewGatewayUsesVerifiedIntent(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	path := filepath.Join(root, "lab.sqlite")
+	at := time.Now().UTC().Add(-5 * time.Minute)
+	body, err := os.ReadFile("../../testdata/intent.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerActive(t, path, "intent", "i1", string(body))
+	refs, err := References(t.Context(), path, "lab", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n, id := range []string{"a", "b"} {
+		when := at.Add(time.Duration(n) * time.Minute)
+		cfg := domainRead(t, "leaf.cfg")
+		if n == 0 {
+			cfg = strings.ReplaceAll(cfg, "10.10.100.1/24", "10.10.100.2/24")
+		}
+		m := domainMember(t, 1, when, domainTable{device.DimConfig, cfg})
+		BindReferences(&m, refs)
+		domainPublish(t, root, id, when, m)
+	}
+	q := patrol.Query{Review: true, Environment: "lab", Path: path, Before: "a", After: "b"}
+	p, err := Patrol(testCaller(t, "on-call", false), q)
+	if err != nil || !slices.ContainsFunc(p.Items, func(i patrol.Item) bool {
+		return i.Rule == "fabric.gateway.addresses" && i.Change == "resolved" && i.Status == "pass" && i.Layer == "configuration" && len(i.Evidence) == 2
+	}) {
+		t.Errorf("configuration review: %+v %v", p.Items, err)
+	}
+}
+
+func checkPatrolHandoff(t *testing.T, q patrol.Query, rows []patrol.Item, rule string) {
+	t.Helper()
+	q.Review = false
+	report, err := Patrol(testCaller(t, "other", false), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range report.Items {
+		if item.Rule != rule || item.Status != "fail" {
+			continue
+		}
+		if item.Identity == "" || !slices.ContainsFunc(rows, func(v patrol.Item) bool {
+			return v.Rule == item.Rule && v.Region == item.Region && v.Identity == item.Identity && slices.Equal(v.Dimensions, item.Dimensions)
+		}) {
+			t.Fatal("patrol and review have different identities")
+		}
+		return
+	}
+	t.Fatalf("missing patrol failure for %s", rule)
 }

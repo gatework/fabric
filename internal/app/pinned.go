@@ -18,6 +18,7 @@ import (
 	"github.com/gatework/fabric/internal/plan"
 	"github.com/gatework/fabric/vendors/nxos"
 	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/evidence"
 	op "github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/store/environment"
@@ -101,7 +102,7 @@ func (r *reader) reviewPinned(ctx context.Context, db *sql.DB) error {
 
 // Decode only the inputs needed by this operation. The original member still
 // owns every command and index, including duplicates, for receipt verification.
-func (r *reader) reviewInputs(ctx context.Context, m environment.VerifiedMember) (*device.Switch, []evidence.Dimension) {
+func (r *reader) reviewInputs(ctx context.Context, m environment.VerifiedMember, decoder *nxos.RosterDecoder) (*device.Switch, []evidence.Dimension) {
 	dims := []evidence.Dimension{device.DimConfig}
 	switch r.action {
 	case "endpoint.lookup":
@@ -112,6 +113,13 @@ func (r *reader) reviewInputs(ctx context.Context, m environment.VerifiedMember)
 		dims = assure.SelectedPeerDimensions(r.q.Layer, r.q.Protocol)
 	case "gateway.inspect":
 		dims = assure.GatewayDimensions()
+		if r.learning {
+			for _, d := range LocateDimensions() {
+				if !slices.Contains(dims, d) {
+					dims = append(dims, d)
+				}
+			}
+		}
 	default:
 		switch {
 		case r.action == "region.evaluate" && r.q.Rule != "":
@@ -125,13 +133,13 @@ func (r *reader) reviewInputs(ctx context.Context, m environment.VerifiedMember)
 		}
 	}
 	original := m.Capture.Outputs
-	m.Capture.Outputs = nil
+	m.Capture.Outputs = make([]capture.Output, 0, min(len(original), len(dims)))
 	for _, o := range original {
 		if dim, ok := nxos.Dimension(o.Command); ok && slices.Contains(dims, dim) {
 			m.Capture.Outputs = append(m.Capture.Outputs, o)
 		}
 	}
-	return rebuildSwitch(ctx, m), dims
+	return decoder.Assemble(ctx, switchIdentity(m), nxos.Outputs(ctx, m.Capture)), dims
 }
 
 func (r *reader) reviewedSwitch(ctx context.Context, db *sql.DB, key string) (*device.Switch, error) {
@@ -140,13 +148,14 @@ func (r *reader) reviewedSwitch(ctx context.Context, db *sql.DB, key string) (*d
 	if err != nil {
 		return nil, err
 	}
-	return r.verifiedSwitch(ctx, m, key)
+	return r.verifiedSwitch(ctx, m, key, nil)
 }
-func (r *reader) verifiedSwitch(ctx context.Context, m environment.VerifiedMember, key string) (*device.Switch, error) {
+
+func (r *reader) verifiedSwitch(ctx context.Context, m environment.VerifiedMember, key string, decoder *nxos.RosterDecoder) (*device.Switch, error) {
 	if allow := op.DeviceAuthorization(ctx); allow != nil && !allow("fabric", m.Device.Clone()) {
 		return nil, op.ErrDenied
 	}
-	sw, dims := r.reviewInputs(ctx, m)
+	sw, dims := r.reviewInputs(ctx, m, decoder)
 	if err := r.checkTaskEvidence(sw, m, dims, key); err != nil {
 		return nil, err
 	}
@@ -467,16 +476,8 @@ func (r *reader) checkTaskEvidence(sw *device.Switch, m environment.VerifiedMemb
 				continue
 			}
 			sw.Coverage = sw.Coverage.With(dim, evidence.StatusPartial)
-			if isFleetTask(r.action) || r.action == "patrol" {
-				r.gap(Gap{Code: p.reason, Dimension: string(dim), Subject: r.deviceID(key)})
-				clearUnverified(sw, dim)
-			}
-			if dim != device.DimConfig && (r.action == "path.trace" || r.action == "maintenance.assess") {
-				r.gap(Gap{Code: p.reason, Dimension: string(dim), Subject: r.deviceID(key)})
-				// Partially decoded rows cannot participate in a forwarding or takeover verdict.
-				if pos >= 0 || p.reason == "ambiguous_observation" {
-					return errReviewGap
-				}
+			if err := r.discardIncomplete(sw, dim, key, pos, p); err != nil {
+				return err
 			}
 			continue
 		}
@@ -485,8 +486,7 @@ func (r *reader) checkTaskEvidence(sw *device.Switch, m environment.VerifiedMemb
 		}
 		r.page.Review.EvidenceCount++
 		if r.taskProofs != nil {
-			id := r.deviceID(key)
-			r.taskProofs[id] = append(r.taskProofs[id], taskProof{key, dim, pos, p})
+			r.addTaskProof(taskProof{key, dim, pos, p}, len(dims))
 		} else if len(r.page.Evidence) < 32 {
 			r.attach(key, environment.ObservationID(r.q.Collection, key, pos), EvidenceRef{Dimension: string(dim), Quality: p.quality, Identity: p.identity, ObservedAt: p.at.Format(time.RFC3339Nano)})
 		}
@@ -496,4 +496,31 @@ func (r *reader) checkTaskEvidence(sw *device.Switch, m environment.VerifiedMemb
 	}
 
 	return nil
+}
+
+func (r *reader) discardIncomplete(sw *device.Switch, dim evidence.Dimension, key string, pos int, p proof) error {
+	if isFleetTask(r.action) || r.action == "patrol" {
+		// Optional endpoint tables must not invalidate an independent SVI.
+		if !r.learning || slices.Contains(assure.GatewayDimensions(), dim) {
+			r.gap(Gap{Code: p.reason, Dimension: string(dim), Subject: r.deviceID(key)})
+		}
+		clearUnverified(sw, dim)
+	}
+	if dim != device.DimConfig && (r.action == "path.trace" || r.action == "maintenance.assess") {
+		r.gap(Gap{Code: p.reason, Dimension: string(dim), Subject: r.deviceID(key)})
+		// Partially decoded rows cannot participate in a forwarding or takeover verdict.
+		if pos >= 0 || p.reason == "ambiguous_observation" {
+			return errReviewGap
+		}
+	}
+	return nil
+}
+
+func (r *reader) addTaskProof(p taskProof, dimensions int) {
+	id := r.deviceID(p.key)
+	proofs := r.taskProofs[id]
+	if proofs == nil {
+		proofs = make([]taskProof, 0, dimensions)
+	}
+	r.taskProofs[id] = append(proofs, p)
 }

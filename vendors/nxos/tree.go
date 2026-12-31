@@ -40,10 +40,32 @@ func (n *node) has(words ...string) bool {
 	return true
 }
 
+// A roster can contain thousands of configurations. Reuse space for the
+// first few lines in each block. Larger blocks and lines grow normally.
+// No parsed values or source text survive in this buffer between switches.
+type blockScratch [16]struct {
+	line     node
+	fields   [8]string
+	children [8]*node
+}
+
+func (s *blockScratch) newNode(i int) *node {
+	if s == nil || i >= len(s) {
+		return new(node)
+	}
+	slot := &s[i]
+	slot.line.fields = slot.fields[:0]
+	slot.line.children = slot.children[:0]
+	return &slot.line
+}
+
 // walkBlocks dispatches a complete top-level block as soon as the next
 // begins. Only strings may escape the visitor. Nodes and slices belong
 // to this invocation and are reused across blocks.
-func walkBlocks(ctx context.Context, source string, visit func(*node)) error {
+func walkBlocks(ctx context.Context, source string, visit func(*node), scratch *blockScratch) error {
+	if scratch != nil {
+		defer clear(scratch[:])
+	}
 	type frame struct {
 		indent int
 		n      *node
@@ -75,7 +97,7 @@ func walkBlocks(ctx context.Context, source string, visit func(*node)) error {
 			used = 0
 		}
 		if used == len(block) {
-			block = append(block, new(node))
+			block = append(block, scratch.newNode(used))
 		}
 		n := block[used]
 		used++

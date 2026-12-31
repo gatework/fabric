@@ -2,6 +2,8 @@
 
 从[按对象诊断、检修影响与证据复核](docs/workflows.md)开始。接入和变更脚本升级前请核对[资源保存迁移](docs/resource-migration.md)和[计划保存迁移](docs/change-migration.md)。
 
+值班复核使用 `fabric review --fabric west --before "$OLD" --after "$NEW" --json` 或 MCP `fabric_review`。核对同区域、设备和意图的邻接与网关。双归部分路径异常按冗余降级处理。来源不足时保留待核，比较不核销风险，也不能证明端到端恢复。
+
 [多 Fabric 值班手册](docs/duty.md)覆盖终端定位、路径、邻接、分布式网关、IPv4 点查及 MCP 交接。
 
 固定批次的 AI 运维入口见[原子操作目录](docs/atomic-operations.md)与[审核登记、版本迁移及回退](docs/atomic-v3.md)。

@@ -258,7 +258,7 @@ func newRoot(e env) *cobra.Command {
 	collector := newCollect(e)
 	collector.AddCommand(newCollectRoute(e))
 	root.AddCommand(
-		patrol.Command("fabric", app.ReadPatrol, layout), newPeers(e), newGateway(e), newRoute(e),
+		patrol.Command("fabric", app.ReadPatrol, layout), patrol.ReviewCommand("fabric", app.ReadPatrol, layout), newPeers(e), newGateway(e), newRoute(e),
 		newParse(e), collector, newCache(e, cachecmd.Command), newCache(e, cachecmd.Snapshots), newCheck(e), newBackup(e), newBaseline(e),
 		newAdopt(e), newIntent(e), newChange(e),
 		newNetwork(e), newTenant(e), newSwitch(e), newPort(e), newAssign(e), newTemplate(e),
@@ -266,7 +266,7 @@ func newRoot(e env) *cobra.Command {
 	)
 	(ncli.Workflows{
 		Query:    []string{"workflow", "topology", "locate", "path", "route", "peers", "gateway"},
-		Inspect:  []string{"patrol", "status", "check", "diff", "impact", "capacity", "backup", "risk"},
+		Inspect:  []string{"patrol", "review", "status", "check", "diff", "impact", "capacity", "backup", "risk"},
 		Collect:  []string{"collect", "workflow-refresh"},
 		Evidence: []string{"cache", "snapshot", "parse", "evidence"},
 		Intent:   []string{"reference", "adopt", "intent", "baseline", "network", "tenant", "switch", "port", "assign", "template"},
