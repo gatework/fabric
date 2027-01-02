@@ -2,11 +2,15 @@ package netconnector
 
 import (
 	"context"
+	"errors"
 
+	"github.com/gatework/fabric/device"
+	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/collection"
 	nd "github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/ops"
 
 	"github.com/gatework/fabric/vendors/nxos"
@@ -33,5 +37,41 @@ func collectRuntime(ctx context.Context, s ops.Session, d nd.Device, text string
 	if len(commands) == 0 {
 		return capture.Capture{}, nil
 	}
-	return ops.RunProbes(ctx, s, d, []ops.ProbeStage{{Commands: commands}})
+	out, err := ops.RunProbes(ctx, s, d, []ops.ProbeStage{{Commands: commands}})
+	if dims != nil || err == nil || ctx.Err() != nil || !discoveryRejected(s, out, commands, err) {
+		return out, err
+	}
+	// Keep the original rejection and its receipt. The alternative is useful
+	// for diagnosis, but must not turn a failed collection into a clean one.
+	fallback, next := ops.RunProbes(ctx, s, d, []ops.ProbeStage{{Commands: (nxos.Profile{}).Commands(device.DimCDP)}})
+	out.Outputs = append(out.Outputs, fallback.Outputs...)
+	return out, errors.Join(err, next)
+}
+
+func discoveryRejected(s ops.Session, out capture.Capture, commands []string, err error) bool {
+	live, ok := s.(interface{ Healthy() bool })
+	if !ok || !live.Healthy() {
+		return false
+	}
+	for _, code := range failure.Classify(err) {
+		if code != failure.CodeRejected && code != failure.CodeUnsupported {
+			return false
+		}
+	}
+	rejected := false
+	for _, cmd := range commands {
+		o, ok := out.Output(cmd)
+		if !ok || o.Identity != cache.IdentityMatched {
+			return false
+		}
+		if o.OK() {
+			continue
+		}
+		dim, _ := nxos.Dimension(cmd)
+		if dim != device.DimLLDP || o.Failure != failure.CodeRejected && o.Failure != failure.CodeUnsupported {
+			return false
+		}
+		rejected = true
+	}
+	return rejected
 }

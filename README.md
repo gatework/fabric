@@ -29,7 +29,7 @@
 | 变更对比 | `fabric diff --from <旧快照>` | 两次采集之间变了什么：逐台配置变更（按配置块，敏感值遮蔽）与运行状态变化（端口、OSPF、BGP EVPN、NVE、终端迁移） |
 | 路径追踪 | `fabric path <源> <目的>` | 两个终端（MAC/IP）间的转发路径：二层桥接 / 三层路由 / 跨 VRF；双向逐跳验证端口、VNI、网关、EVPN 路由与下一跳、NVE 对端、ECMP，指出断点 |
 | 维护影响 | `fabric impact <名称>` | 重启/升级/下线前评估：spine 会让哪些 VTEP 失联或失去 EVPN 会话；leaf 的单归终端（端口、描述、IP）与由 vPC 对端接管的双归终端，对端能否承载。分别显示采样时和当前结论 |
-| 拓扑 | `fabric topology` | spine–VTEP 拓扑图：两端端口、速率、故障层与原因、冗余与速率对称、vPC 对；`--switch` 画单机邻居树（fabric 互联、vPC peer-link、外部设备、管理网）；`--detail` 列故障两端详情、原因与处置建议；每条互联按 物理 → CDP → 配置 → OSPF 逐层验证 |
+| 拓扑 | `fabric topology` | 无意图时默认绘制双 Spine 母线图，标出端口、vPC 配对与不对称上行，其他邻居按树展示。`--all` 附问题和端口表。无可用邻居表时按同一 `/30` 或 `/31` 的配置推断连接，上行数量不对称仅提示核实。提供意图时展示 spine–VTEP 拓扑图：两端端口、速率、故障层与原因、冗余与速率对称、vPC 对；`--switch` 画单机邻居树（fabric 互联、vPC peer-link、外部设备、管理网）；`--detail` 列故障两端详情、原因与处置建议；每条互联按 物理 → LLDP/CDP → 配置 → OSPF 逐层验证 |
 | 检查 | `fabric check` | 42 条规则：VNI 配置链、运行状态、vPC/VTEP、安全、跨 VTEP 一致性、意图/基线偏差、相对上次采集的退化 |
 | 存量纳管 | `fabric adopt` | 从现网反推意图草稿，分歧列为冲突，不猜测 |
 | 基线 | `fabric baseline derive` | 按现网多数值生成黄金配置草稿（默认 → 角色 → 区域 → 区域内角色） |
@@ -81,7 +81,21 @@ fabric change --show EXECUTION_ID --format markdown  # 变更复盘
 
 ## 自动化调用
 
-常用命令支持 `--json`。标准输出为 `gatework.operation.v2`，按 `operation` 和 `result_version` 选择业务结果。状态未知或缺少应采成员时，`fabric status --json` 返回 1。MCP 的设备下发仅提供人工交接。格式 4 计划绑定环境、清单版本、执行方、固定证据、业务变化和保存规程，执行回执区分设备肯定应答与启动配置核验。旧计划需要重新生成并审批。
+运行 `bin/fabric commands` 查看功能分组，用 `bin/fabric <命令> --help` 查看参数。查询默认显示文本摘要。原来依赖 `parse`、`evidence`、`risk`、`reference` 默认输出 JSON 的脚本，请显式加 `--json` 或 `--format json`。持续运行的 `risk schedule` 需配合 `--once` 才能输出单次结果。
+
+```sh
+bin/fabric commands --json | jq '.result.commands[] | select(.runnable) | .path'
+bin/fabric parse --file vendors/nxos/testdata/leaf.cfg --json | jq '.result.hostname'
+bin/fabric topology --offline --json > topology.json
+```
+
+**短命令脚本迁移**　个人终端的 `status`、`locate`、`path`、`impact`、`peers`、`gateway` 在可自动选择授权批次时，文本和 JSON 均使用 `fabric.workflow`。固定旧结构可用 `--direct --json`。运行 `fabric evidence collections` 查看授权批次，使用 `fabric workflow --collection-id ID --json` 固定来源。
+
+单次调用的标准输出为一份 `gatework.operation.v2` 文档。诊断信息写入标准错误，脚本请分开读取。按 `operation` 和 `result_version` 选择业务结果，先检查 `status`、`issues` 和退出码，再读 `result`。`capacity` 汇总存在不完整设备、`port free` 存在缺证或邻居冲突的候选口时，均保留已有结果并返回 `partial`（退出码 1）。固定快照状态未知或缺少应采成员时，`fabric status` 文本和 JSON 均返回 1，仍可包含部分数据。无意图的拓扑同样返回 1，区域内的 `neighbors` 来自邻居表，`configured_links` 仅为无可用邻居表时按配置推断的端口对，不能证明链路已通或冗余达标。
+
+导出和补全命令默认保留可重定向的原始文件内容。指定 `--json` 后，补全脚本位于 `result.script`，基线、意图草稿和模板分别位于 `result.baseline`、`result.intent` 和 `result.template`，是否落盘看 `result.saved`。
+
+MCP 的设备下发仅提供人工交接。格式 4 计划绑定环境、清单版本、执行方、固定证据、业务变化和保存规程，执行回执区分设备肯定应答与启动配置核验。旧计划需要重新生成并审批。
 
 ## 快速开始
 
@@ -153,7 +167,7 @@ fabric collect --environment lab --select 192.0.2.11 --dimension configuration -
 
 `fabric collect --all --json` 返回 `result.collection_id`。私有环境库按设备保存 `gatework.observation.v2`，供 SWTele 按该 ID 读取。投影记录每个维度对应的原始命令序号和观察时间，保留缺失、失败以及配置已确认该功能未启用的区别。重复命令以最后一次响应为准。公开位置索引与私有投影复用同一次解码。
 
-新采集使用 Fabric 私有投影 5 和规则 `fabric.operational.v6`。旧库保留原判定和原 ID，重建只在已核验的副本上逐批显式执行。详见[风险历史与重建步骤](docs/risk-history.md)。`risk compare` 保留两批之间的变化，另按后一批之前的历史核对恢复条件。只有 `risk scan` 能核销风险。各项恢复证据都要在 15 分钟内，且分别晚于本次未结风险对应的最新失败。该门槛独立于缓存复用时长。缺少依据时保持待核。
+新采集使用 Fabric 私有投影 6 和规则 `fabric.operational.v7`。旧库保留原判定和原 ID，重建只在已核验的副本上逐批显式执行。详见[风险历史与重建步骤](docs/risk-history.md)。`risk compare` 保留两批之间的变化，另按后一批之前的历史核对恢复条件。只有 `risk scan` 能核销风险。各项恢复证据都要在 15 分钟内，且分别晚于本次未结风险对应的最新失败。该门槛独立于缓存复用时长。缺少依据时保持待核。
 
 按 IP 查找终端时，同区域同 VRF 的多 MAC 宣告会报告冲突，跨 VRF 复用请限定查询范围。双归还要求同一桥域、两端 vPC 成员和活动 VLAN 均可核实。虚拟 peer-link 的两个端点须互为源和目的，配置逻辑口时还要看到唯一匹配的 Up 行。
 
@@ -193,7 +207,7 @@ fabric assign --file servers.xlsx --snapshot SNAPSHOT_ID --save --revision SHA25
 
 扩展限于本区域已声明且原来只在其他 VTEP 上承载的网络。检查 JSON 的 `.result.extensions`，逐条确认交换机、VLAN 与 VNI。已有配置冲突、意图原本已覆盖却缺失的网络、全 VLAN trunk、带外交换机缺少的 VLAN 都不能借此补建。先单独处理这些差异，再重新采集。
 
-`port free` 的 `available` 为真才可作为空闲口候选。端口可按布线单指定，或填 `auto` 根据完整接口和 MAC 证据推荐。已有连接须填写预期 MAC 或邻居。MAC 须由该端口动态学习，邻居须由该端口的 CDP 记录证实。聚合号还会与两端适用的运行表核对。基础设施与 L3VNI 使用的 VLAN 不能分给服务器。样板中的全 VLAN trunk 需要显式确认，未能表达的设置在模板中逐项列出。CLI 的 `--file` 与直接描述接线的参数互斥。
+`port free` 的 `available` 为真才可作为空闲口候选。端口可按布线单指定，或填 `auto` 根据完整配置、接口、MAC、聚合及邻居证据推荐。缺少两种邻居表或目标口邻居冲突时，手工指定也不能放行。已有连接须填写预期 MAC 或邻居。MAC 须由该端口动态学习，邻居须由该端口的 LLDP 或 CDP 记录证实。聚合号还会与两端适用的运行表核对。基础设施与 L3VNI 使用的 VLAN 不能分给服务器。样板中的全 VLAN trunk 需要显式确认，未能表达的设置在模板中逐项列出。CLI 的 `--file` 与直接描述接线的参数互斥。
 
 整批通过配置模拟与命令回验后，显式保存可更新本地意图及其 `.bak`，并将需要变更的布线、逐设备脚本和波次固化到计划。以 `.result.saved`、`.result.committed` 和可选的 `.result.plan_id` 核验保存结果。若有计划，先按 `.result.handoff` 审阅和交接。执行由获授权的人工操作员或 Motor 负责。写入前须重新核对配置指纹和实际端口占用。
 

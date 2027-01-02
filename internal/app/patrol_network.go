@@ -194,7 +194,7 @@ func (v TaskRow) reviewDimensions() []evidence.Dimension {
 	if d := v.primaryDimension(); d != device.DimConfig {
 		dims = append(dims, d)
 	}
-	if v.Item == "cdp" {
+	if v.Item == "lldp" || v.Item == "cdp" {
 		dims = append(dims, device.DimInterfaces)
 	}
 	return dims

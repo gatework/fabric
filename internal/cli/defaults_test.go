@@ -112,7 +112,7 @@ func TestCapacityUsesConfiguredSnapshotInEnvironment(t *testing.T) {
 		out.Reset()
 		errb.Reset()
 		code := run(t.Context(), append([]string{"capacity", "--settings", settings, "--offline", "--json"}, args...), e)
-		if code != ExitOK || !strings.Contains(out.String(), "DC1-LEF01") {
+		if code != ExitIncomplete || !strings.Contains(out.String(), "DC1-LEF01") || !strings.Contains(out.String(), "capacity_incomplete") {
 			t.Fatalf("configured snapshot with %v: exit %d, stderr %q", args, code, errb.String())
 		}
 	}
@@ -161,6 +161,7 @@ func TestEnvironmentQueryUsesSelectedDimensionsAndSource(t *testing.T) {
 		{Command: "show mac address-table", Raw: "VLAN MAC Address Type age Secure NTFY Ports\n", RecordedAt: at.Add(time.Second)},
 		{Command: "show port-channel summary", Raw: "Group Port-channel Type Protocol Member Ports\n", RecordedAt: at.Add(time.Second)},
 		{Command: "show cdp neighbors detail", Raw: "Device ID:peer\nInterface: Ethernet1/10, Port ID (outgoing port): Ethernet1/20\n", RecordedAt: at.Add(time.Second)},
+		{Command: "show lldp neighbors detail", Raw: "Chassis id: 0011.2233.4455\nLocal Port id: Eth1/49\nPort id: Eth1/1\nSystem Name: spine.example.net\nTotal entries displayed: 1\n", RecordedAt: at.Add(time.Second)},
 		{Command: "show ip ospf neighbors", RecordedAt: at.Add(-24 * time.Hour)},
 	}}
 	if err := raw.Save(t.Context(), c); err != nil {
@@ -182,6 +183,25 @@ func TestEnvironmentQueryUsesSelectedDimensionsAndSource(t *testing.T) {
 		errb.Reset()
 		return run(t.Context(), args, e)
 	}
+	if code := invoke("topology", "--offline"); code != ExitIncomplete || !strings.Contains(out.String(), "LLDP 实测") || !strings.Contains(out.String(), "Eth1/49") || strings.Contains(out.String(), "Eth1/10") {
+		t.Fatalf("offline LLDP preference: %d %s %s", code, out.String(), errb.String())
+	}
+	if code := invoke("peers", "--offline", "--protocol", "lldp", "--json"); code == ExitError || !strings.Contains(out.String(), `"protocol":"lldp"`) || strings.Contains(out.String(), "Ethernet1/10") {
+		t.Fatalf("lldp peers: %d %s %s", code, &out, &errb)
+	}
+	// Prefer a fresh complete table over an expired LLDP sample.
+	for i := range c.Outputs {
+		if c.Outputs[i].Command == "show lldp neighbors detail" {
+			c.Outputs[i].RecordedAt = at.Add(-2 * time.Hour)
+		}
+	}
+	if err := raw.Save(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	if code := invoke("topology", "--offline"); code != ExitIncomplete || !strings.Contains(out.String(), "CDP 实测") || strings.Contains(out.String(), "Eth1/49") {
+		t.Fatalf("stale LLDP displaced fresh CDP: %d %s %s", code, &out, &errb)
+	}
+	corrupt("*show-ip-ospf-neighbors.txt")
 	for _, args := range [][]string{{"capacity", "--json"}, {"capacity", "--offline", "--json"}, {"capacity", "--environment", "lab", "--json"}} {
 		if args[1] == "--environment" {
 			e.environ["GATEWORK_ENVIRONMENT"] = "other"
@@ -201,7 +221,7 @@ func TestEnvironmentQueryUsesSelectedDimensionsAndSource(t *testing.T) {
 	if code := invoke("capacity", "--offline"); code != ExitError {
 		t.Fatalf("environment variable precedence: %d", code)
 	}
-	if code := invoke("capacity", "--no-settings", "--snapshot", importCaptureFixture(t, &e, snapshotDir(t)), "--json"); code != ExitOK {
+	if code := invoke("capacity", "--no-settings", "--snapshot", importCaptureFixture(t, &e, snapshotDir(t)), "--json"); code != ExitIncomplete {
 		t.Fatalf("explicit snapshot: %d", code)
 	}
 	e.environ["GATEWORK_ENVIRONMENT"] = "lab"

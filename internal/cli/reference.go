@@ -66,11 +66,15 @@ func runReference(c *cobra.Command, e env, verb, kind, version, file, digest str
 			return readErr
 		}
 		if verb == "list" {
-			return writeJSON(c, refs)
+			if jsonRequested(c) {
+				return writeJSON(c, refs)
+			}
+			printReferences(c.OutOrStdout(), refs)
+			return nil
 		}
 		for _, v := range refs {
 			if v.Kind == kind && v.Version == version {
-				return writeJSON(c, v)
+				return referenceResult(c, v)
 			}
 		}
 		return ncli.ErrNoData
@@ -81,7 +85,15 @@ func runReference(c *cobra.Command, e env, verb, kind, version, file, digest str
 	if err != nil {
 		return err
 	}
-	return writeJSON(c, ref)
+	return referenceResult(c, ref)
+}
+
+func referenceResult(c *cobra.Command, ref app.ReferenceInfo) error {
+	if jsonRequested(c) {
+		return writeJSON(c, ref)
+	}
+	printReferences(c.OutOrStdout(), []app.ReferenceInfo{ref})
+	return nil
 }
 
 func activeReferences(ctx context.Context, root, name string) ([]app.ReferenceInfo, error) {

@@ -57,6 +57,9 @@ func CollectionComplete(ctx context.Context, m environment.VerifiedMember, dimen
 	if len(dimensions) == 0 || slices.Equal(dimensions, []string{"all"}) {
 		dimensions = nil
 		for _, dim := range device.Dimensions() {
+			if dim == device.DimCDP {
+				dim = nxos.DiscoveryDimension(sw.Config)
+			}
 			dimensions = append(dimensions, string(dim))
 		}
 	}

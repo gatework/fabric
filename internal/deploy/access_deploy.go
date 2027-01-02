@@ -48,14 +48,14 @@ func observeProbes(ctx context.Context, sw Switch, obs *device.Switch, probes []
 var errImpactIncreased = errors.New("workflow: unreviewed local endpoints in affected networks or ports")
 
 // verifyAccessPorts rechecks endpoint impact, physical ports and new bundle numbers
-// against one collection. Optional CDP observations can still disprove idleness.
+// against one collection. Discovery evidence is required for every access target.
 func verifyAccessPorts(ctx context.Context, sw Switch, cfg *device.Config, it *review.Item) error {
 	if len(it.AccessTargets) == 0 && len(it.Impact.Disruptive) == 0 {
 		return nil
 	}
 	dims := []evidence.Dimension{device.DimMACs}
 	if len(it.AccessTargets) > 0 {
-		dims = append(provision.AccessPortDimensions(""), device.DimCDP)
+		dims = append(provision.AccessPortDimensions(), nxos.DiscoveryDimension(cfg))
 		if cfg.VPC != nil {
 			dims = append(dims, device.DimVPC)
 		}

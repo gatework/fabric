@@ -85,7 +85,16 @@ func (r regionalRequirement) status(f *Fabric, absent []*fabric.Switch) evidence
 		if !r.includes(sw.Role) {
 			continue
 		}
-		if s := sw.Coverage.Status(r.dimension); !s.Complete() {
+		dim := r.dimension
+		if dim == device.DimCDP {
+			if len(sw.Discovery().Conflicts) > 0 {
+				return evidence.StatusPartial
+			}
+			if src := sw.NeighborSource(); src != "" {
+				dim = src
+			}
+		}
+		if s := sw.Coverage.Status(dim); !s.Complete() {
 			return s
 		}
 		if r.scope == regressionScope && f.Previous != nil {

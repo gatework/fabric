@@ -41,10 +41,10 @@ func LocateDimensions() []evidence.Dimension {
 
 // CapacityDimensions includes occupancy and idle evidence.
 func CapacityDimensions() []evidence.Dimension {
-	return []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs, device.DimNVEPeers, device.DimPortChannels, device.DimCDP}
+	return []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs, device.DimNVEPeers, device.DimPortChannels, device.DimLLDP, device.DimCDP}
 }
 
 // MaintenanceDimensions includes both vPC legs and standby VNI bindings.
 func MaintenanceDimensions() []evidence.Dimension {
-	return []evidence.Dimension{device.DimConfig, device.DimCDP, device.DimInterfaces, device.DimOSPF, device.DimBGP, device.DimPortChannels, device.DimVPC, device.DimNVEVNIs, device.DimMACs, device.DimMACIPs}
+	return []evidence.Dimension{device.DimConfig, device.DimLLDP, device.DimCDP, device.DimInterfaces, device.DimOSPF, device.DimBGP, device.DimPortChannels, device.DimVPC, device.DimNVEVNIs, device.DimMACs, device.DimMACIPs}
 }

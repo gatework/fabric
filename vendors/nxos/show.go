@@ -114,7 +114,7 @@ func featureDisabled(line string) bool {
 	}
 	first, _, _ := strings.Cut(line, " ")
 	switch strings.ToLower(first) {
-	case "vpc", "bgp", "nve", "ospf", "cdp", "evpn", "feature", "lacp":
+	case "vpc", "bgp", "nve", "ospf", "lldp", "cdp", "evpn", "feature", "lacp":
 		return strings.HasSuffix(strings.TrimSuffix(line, "."), "not enabled")
 	}
 	return false
@@ -154,6 +154,8 @@ func resetObservation(sw *device.Switch, dim evidence.Dimension) {
 	switch dim {
 	case device.DimConfig:
 		sw.Config = nil
+	case device.DimLLDP:
+		sw.State.LLDP = nil
 	case device.DimCDP:
 		sw.State.Neighbors = nil
 	case device.DimNVEPeers:
@@ -250,6 +252,8 @@ func showParser(dim evidence.Dimension) (tableParser, bool) {
 		return parseL2Routes, true
 	case device.DimMACIPs:
 		return parseMACIPs, true
+	case device.DimLLDP:
+		return parseLLDP, true
 	case device.DimCDP:
 		return parseCDP, true
 	default:

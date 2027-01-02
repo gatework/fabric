@@ -137,6 +137,12 @@ func TestRetryPreviewAndCancellation(t *testing.T) {
 	if _, err := job.control(t.Context(), e, "submit", "", p.ID, p.Digest); !errors.Is(err, app.ErrRetryUnavailable) {
 		t.Fatalf("cancelled: %v", err)
 	}
+	out.Reset()
+	diag.Reset()
+	code := run(t.Context(), []string{"collect", "retry-submit", "--environment", "default", "--preview-id", p.ID, "--digest", p.Digest, "--json"}, e)
+	if code != ExitIncomplete || !bytes.Contains(out.Bytes(), []byte(`"retry_cancelled"`)) {
+		t.Fatal(code, &out, &diag)
+	}
 	if _, _, err := app.RetryCollectionTargets(t.Context(), job.db, "default", source); err != nil {
 		t.Fatal("cancelled preview consumed the original scope", err)
 	}

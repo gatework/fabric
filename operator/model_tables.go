@@ -51,6 +51,11 @@ func projectAdditional(ctx context.Context, sw *device.Switch, dim evidence.Dime
 				add(modelRow{}, false)
 			}
 		}
+	case device.DimLLDP:
+		for _, n := range st.LLDP {
+			local := modelPort(n.LocalPort)
+			add(modelRow{Interface: local, RemotePort: modelPort(n.RemotePort)}, local != "")
+		}
 	case device.DimCDP:
 		for _, n := range st.Neighbors {
 			// A host's remote port can be an arbitrary name.

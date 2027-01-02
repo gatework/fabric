@@ -33,8 +33,8 @@ func routeArgs(cmd *cobra.Command, q *app.RouteQuery, collect bool) {
 	}
 	cmd.ValidArgsFunction = cobra.NoFileCompletions
 	cmd.Args = func(c *cobra.Command, args []string) error {
-		if err := cobra.ExactArgs(1)(c, args); err != nil {
-			return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
+		if err := exactOperands(1)(c, args); err != nil {
+			return err
 		}
 		if collect && (q.Switch == "" || q.VRF == "") || c.Flags().Changed("vrf") && q.VRF == "" {
 			return fmt.Errorf("%w: 点查需要 --switch 和 --vrf", ncli.ErrUsage)

@@ -30,8 +30,8 @@ func newWorkflowCommand(e env, refresh bool) *cobra.Command {
 	var fields []string
 	var key string
 	var detail bool
-	c := &cobra.Command{Use: "workflow 任务 [对象] [目的]", Short: "按对象查状态、端口、路径、邻接、网关及维护影响，自动选取同范围批次",
-		Long:    "支持 status、locate、path、impact、peers 和 gateway。只读已授权证据。可带原批次和新批次重算，设备复核不代表业务复测。\n脚本使用 --json，遇到多个候选会返回选择列表。",
+	c := &cobra.Command{Use: "workflow [任务] [对象] [目的]", Short: "按对象查状态、端口、路径、邻接、网关及维护影响，自动选取同范围批次",
+		Long:    "省略任务时查看 status。支持 status、locate、path、impact、peers 和 gateway。只读已授权证据。可带原批次和新批次重算，设备复核不代表业务复测。\n脚本使用 --json，遇到多个候选会返回选择列表。",
 		Example: "  fabric workflow locate 192.0.2.10 --allow-field ip\n  fabric workflow path 192.0.2.10 192.0.2.20 --allow-field ip\n  fabric workflow impact LEAF01 --allow-field hostname\n  fabric workflow status --collection-id NEW --previous-collection-id OLD --json",
 		Args:    cobra.MaximumNArgs(3)}
 	f := c.Flags()
@@ -62,7 +62,11 @@ func newWorkflowCommand(e env, refresh bool) *cobra.Command {
 		f.StringVar(&q.RefreshCursor, "refresh-cursor", "", "查看其余补采范围")
 		f.StringVar(&q.Cursor, "cursor", "", "同对象、同批次的下一页")
 	}
-	f.IntVar(&q.Limit, "limit", 20, "页大小（1 到 100）")
+	if refresh {
+		f.IntVar(&q.Limit, "limit", 20, "页大小（1 到 100）")
+	} else {
+		f.IntVar(&q.Limit, "limit", 5, "每页 1 到 100 项，明细默认 20 项")
+	}
 	f.StringVar(&key, "identity-key-file", "", "已有私有身份密钥文件")
 	f.StringSliceVar(&fields, "allow-field", nil, "允许指定明文字段 ip、mac、hostname、interface_description")
 	bindArea(c, e, "region", "fabric")
@@ -76,6 +80,9 @@ func newWorkflowCommand(e env, refresh bool) *cobra.Command {
 	c.RunE = func(cmd *cobra.Command, args []string) error {
 		if refresh && (submit != (digest != "") || f.Changed("digest") != submit || f.Changed("submit") != submit) {
 			return ncli.ErrUsage
+		}
+		if !refresh && len(args) == 0 && !f.Changed("context-ref") {
+			args = []string{"status"}
 		}
 		if err := parseWorkflowArgs(f, args, &q); err != nil {
 			return err
@@ -124,8 +131,8 @@ func parseWorkflowArgs(f *pflag.FlagSet, args []string, q *app.WorkflowRequest) 
 	return nil
 }
 
-// Ordinary personal text queries use the same pinned workflow where a
-// stable local identity exists. Respect explicit sources, scripts and
+// Ordinary personal queries use the same pinned workflow where a
+// stable local identity exists. Respect explicit sources and
 // specialist filters instead of losing them in a narrower projection.
 func bindDailyWorkflows(root *cobra.Command, e env) {
 	for _, name := range []string{"status", "locate", "path", "impact", "peers", "gateway"} {
@@ -135,17 +142,12 @@ func bindDailyWorkflows(root *cobra.Command, e env) {
 		}
 		f := c.Flags()
 		bindWorkflowDetail(f)
+		f.Bool("direct", false, "直接查询原始视图，跳过自动批次工作流（保留原 JSON 结构）")
 		prior := c.RunE
 		c.RunE = func(cmd *cobra.Command, args []string) error {
 			key := dailyKey(cmd, e)
 			if key == "" {
-				err := prior(cmd, args)
-				if err != nil && dailyEligible(cmd, e) {
-					if _, printErr := fmt.Fprintln(e.stderr, "使用统一诊断时，请先配置已有身份密钥 GATEWORK_IDENTITY_KEY_FILE，并核对环境与采集批次。运行 fabric workflow --help 查看用法。"); printErr != nil {
-						return printErr
-					}
-				}
-				return err
+				return prior(cmd, args)
 			}
 			q := app.WorkflowRequest{Task: name}
 			if len(args) > 0 {
@@ -214,7 +216,7 @@ func dailyKey(cmd *cobra.Command, e env) string {
 }
 
 func dailyEligible(cmd *cobra.Command, e env) bool {
-	if e.linked || e.operatorNetwork != "" || jsonRequested(cmd) || op.DeviceAuthorization(cmd.Context()) != nil {
+	if e.linked || e.operatorNetwork != "" || op.DeviceAuthorization(cmd.Context()) != nil {
 		return false
 	}
 	if _, ok := op.CallerFrom(cmd.Context()); ok {
@@ -226,7 +228,11 @@ func dailyEligible(cmd *cobra.Command, e env) bool {
 	ok := true
 	cmd.Flags().Visit(func(f *pflag.Flag) {
 		switch f.Name {
-		case "environment", "region", "fabric", "vrf", "vni", "vlan", "detail", "offline", "no-settings":
+		case "direct":
+			if f.Value.String() == "true" {
+				ok = false
+			}
+		case "format", "json", "environment", "region", "fabric", "vrf", "vni", "vlan", "detail", "offline", "no-settings":
 		case "src-region", "dst-region":
 			if common, _ := cmd.Flags().GetString("region"); common == "" || common != f.Value.String() {
 				ok = false
@@ -244,8 +250,11 @@ func runWorkflow(cmd *cobra.Command, e env, q app.WorkflowRequest, key string, f
 		return err
 	}
 	q.Environment = name
-	if q.ContextRef == "" && !detail && !jsonRequested(cmd) && !cmd.Flags().Changed("limit") {
+	if q.ContextRef == "" && !cmd.Flags().Changed("limit") {
 		q.Limit = 5
+		if detail {
+			q.Limit = 20
+		}
 	}
 	caller, err := workflowCaller(e, path, name, key, fields)
 	if err != nil {
@@ -380,11 +389,11 @@ func renderWorkflowQuery(cmd *cobra.Command, out io.Writer, w app.WorkflowResult
 	} else if w.GapCount != 0 {
 		line("待核  %d 项缺口", w.GapCount)
 	}
-	for _, gap := range w.Gaps {
+	for _, gap := range groupGaps(w.Gaps, detail) {
 		if gap.Code == "narrower_collection" && gap.Reason != "" {
 			line("  最新批次覆盖设备较少，不能据此判断全网。较大范围的历史批次为 %s", gap.Reason)
 		} else {
-			line("  %s  %s  %s", workflowText(gap.Code), gap.Dimension, gap.Subject)
+			line("  %s", joinLabels(workflowText(gap.Code), gap.Dimension, gap.Subject))
 		}
 	}
 	if detail {
@@ -396,10 +405,14 @@ func renderWorkflowQuery(cmd *cobra.Command, out io.Writer, w app.WorkflowResult
 		line("下一步  %s", w.Guidance)
 	}
 	if w.Collection == "" && w.Scope.Environment != "" {
-		line("查看已有批次  %s", term.ShellCommand([]string{"netops", "evidence", "fabric.collections", "--environment", w.Scope.Environment, "--limit", "5"}))
+		line("查看已有批次  %s", collectionHint(cmd, w.Scope.Environment, w.Scope.Region))
 	}
 	if w.HistoryCandidate != "" {
 		line("历史参考  %s  仅供对照，不替代本次评估", w.HistoryCandidate)
+	}
+	if cmd != nil && cmd.Name() != "workflow" && w.ContextRef != "" && detail {
+		replay := workflowFollowUp(cmd, w.Scope, "fabric.workflow", map[string]any{"context_ref": w.ContextRef})
+		line("同批次 JSON  %s --json", replay)
 	}
 	if w.Task == "impact" && w.ContextRef != "" && (detail || w.RefreshTargets == 0) {
 		cmdline := workflowFollowUp(cmd, w.Scope, "fabric.workflow", map[string]any{"context_ref": w.ContextRef})
@@ -424,9 +437,7 @@ func renderWorkflowEvidence(cmd *cobra.Command, line func(string, ...any), w app
 	for _, row := range w.Rows {
 		line("  %s  %s  %s  %s  %s  %s", row.Scope.Region, firstLabel(row.Switch, row.Scope.Device), row.Interface, workflowText(row.Item), workflowText(row.Status), workflowText(row.Reason))
 	}
-	for _, f := range w.Findings {
-		line("  %s  %s  %s  %s", workflowText(f.Severity), f.Rule, workflowText(f.Verdict), f.Subject.ID)
-	}
+	printFindings(line, w.Findings)
 	if w.Review != nil {
 		if w.Review.SampledCode != "" {
 			line("维护判断  采样时 %s  当前 %s", workflowText(w.Review.SampledCode), workflowText(w.Review.CurrentCode))
@@ -510,6 +521,11 @@ func workflowText(value string) string {
 }
 
 var workflowLabels = map[string]string{
+	"neighbor_conflict": "邻居证据冲突",
+	"new":               "新增", "worse": "恶化", "improved": "改善", "resolved": "已恢复", "persistent": "持续", "difference": "差异", "info": "提示",
+	"missing": "缺失", "unconfirmed": "待核", "unverified_retry_lineage": "无法确认补采与原批次的关系", "matched": "身份匹配", "fresh": "有效期内", "stale": "已过期", "health": "健康检查",
+	"not_established": "会话未建立", "not_full": "邻接未达到 Full", "vpc_inconsistent": "vPC 不一致", "nve_down": "NVE 对端不可用", "vni_down": "VNI 不可用",
+	"complete": "完整", "partial": "不完整", "failed": "失败", "unsupported": "不支持", "not_requested": "未请求",
 	"recheck_scope_changed": "复验范围变化", "no_new_observation": "没有更新的观测",
 	"scope_or_clock_mismatch": "范围或时间不一致", "previous_incomplete": "历史缺证，无法证明发生改善", "current_incomplete": "当前缺证", "change_pending": "执行未决，先核对执行回执", "change_invalidated": "变更前证据已失效", "narrower_collection": "本次采集仅覆盖部分设备", "membership_changed": "批次设备成员发生变化", "isolated": "孤立接入", "degraded": "冗余降级", "peer_issues": "对端异常", "no_assessments": "缺少评估记录", "observation_set_incomplete": "采集维度不完整",
 	"recomputed": "已按相同范围重算", "incomparable": "两批证据不可比",
@@ -545,9 +561,6 @@ func workflowFollowUp(cmd *cobra.Command, scope app.WorkflowScope, operation str
 		if no, _ := cmd.Flags().GetBool("no-settings"); no {
 			argv = append(argv, "--no-settings")
 		}
-		if offline, _ := cmd.Flags().GetBool("offline"); offline && action == "workflow" {
-			argv = append(argv, "--offline")
-		}
 	}
 	argv = append(argv, "--environment", scope.Environment)
 	for _, key := range []string{"task", "source", "target", "source_id", "target_id", "region", "vrf", "vlan", "vni", "collection_id", "previous_collection_id", "limit", "context_ref", "access_cursor", "cursor", "refresh_cursor"} {
@@ -562,4 +575,29 @@ func workflowFollowUp(cmd *cobra.Command, scope app.WorkflowScope, operation str
 		argv = append(argv, "--allow-field", strings.Join(scope.Fields, ","))
 	}
 	return term.ShellCommand(argv)
+}
+
+// Only combine identical causes on the current page. Coverage warnings link
+// to a specific historical batch and must stay visible.
+func groupGaps(gaps []app.Gap, detail bool) []app.Gap {
+	if detail || len(gaps) < 2 {
+		return gaps
+	}
+	counts := map[app.Gap]int{}
+	var out []app.Gap
+	for _, g := range gaps {
+		key := g
+		key.Subject = ""
+		counts[key]++
+		if counts[key] == 1 {
+			out = append(out, g)
+		}
+	}
+	for i, g := range out {
+		g.Subject = ""
+		if n := counts[g]; n > 1 {
+			out[i].Subject = fmt.Sprintf("%d 项（--detail 展开）", n)
+		}
+	}
+	return out
 }

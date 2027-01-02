@@ -21,10 +21,12 @@ const (
 	DimMACs         evidence.Dimension = "macs"
 	DimL2Routes     evidence.Dimension = "l2routes"
 	DimMACIPs       evidence.Dimension = "mac_ips"
+	DimLLDP         evidence.Dimension = "lldp"
 	DimCDP          evidence.Dimension = "cdp"
 )
 
-// Dimensions lists every dimension in collection order.
+// Dimensions lists the standard assessment dimensions in collection order.
+// LLDP is an optional topology source, outside the versioned rule catalog.
 func Dimensions() []evidence.Dimension {
 	return []evidence.Dimension{
 		DimConfig, DimCDP, DimNVEPeers, DimNVEVNIs, DimBGP, DimOSPF, DimVPC,

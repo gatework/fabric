@@ -20,6 +20,7 @@ const parallelSource = "fabric.parallel.source"
 // collectionPlan describes the exact upper bound of a session. Configuration
 // is always first. Only a complete configuration can suppress a feature probe.
 type collectionPlan struct {
+	AutoDiscovery  bool   `json:"auto_discovery,omitzero"`
 	MaxAge         string `json:"max_age,omitempty"`
 	reuseAge       time.Duration
 	Concurrency    *nboot.ResolvedCollection `json:"concurrency,omitempty"`
@@ -61,7 +62,7 @@ func planCollection(cmd *cobra.Command) (collectionPlan, error) {
 		}
 	}
 	var catalog []collection.Capability
-	for _, id := range device.Dimensions() {
+	for _, id := range append(device.Dimensions(), device.DimLLDP) {
 		capability := collection.Capability{ID: id, SupportsLive: true}
 		if id != device.DimConfig {
 			capability.Requires = []evidence.Dimension{device.DimConfig}
@@ -72,11 +73,15 @@ func planCollection(cmd *cobra.Command) (collectionPlan, error) {
 	if full {
 		requested = device.Dimensions()
 	}
+	auto := full || kind == "runtime" && !cmd.Flags().Changed("dimension")
+	if auto {
+		requested = append(requested, device.DimLLDP)
+	}
 	dims, err := collection.ResolveDimensions(catalog, requested)
 	if err != nil {
 		return collectionPlan{}, fmt.Errorf("%w: --dimension: %w", ncli.ErrUsage, err)
 	}
-	plan := collectionPlan{Dependencies: []evidence.Dimension{}, Conditional: []evidence.Dimension{}, Optional: []string{}}
+	plan := collectionPlan{AutoDiscovery: auto, Dependencies: []evidence.Dimension{}, Conditional: []evidence.Dimension{}, Optional: []string{}}
 	if cmd.Flags().Lookup("parallel") != nil {
 		plan.Parallel, _ = cmd.Flags().GetInt("parallel")
 		plan.ParallelSource = cmd.Annotations[parallelSource]
@@ -84,6 +89,14 @@ func planCollection(cmd *cobra.Command) (collectionPlan, error) {
 			plan.ParallelSource = "caller"
 		}
 	}
+	classifyProbes(&plan, dims, requested)
+	if full {
+		plan.Optional = nxos.RawCaptures()
+	}
+	return plan, nil
+}
+
+func classifyProbes(plan *collectionPlan, dims, requested []evidence.Dimension) {
 	for _, probe := range nxos.Probes() {
 		id := probe.Dimension
 		if !slices.Contains(dims, id) {
@@ -93,16 +106,21 @@ func planCollection(cmd *cobra.Command) (collectionPlan, error) {
 		if !slices.Contains(requested, id) {
 			plan.Dependencies = append(plan.Dependencies, id)
 		}
-		if nxos.Absent(&device.Config{}, id) {
+		if plan.AutoDiscovery && (id == device.DimLLDP || id == device.DimCDP) || nxos.Absent(&device.Config{}, id) {
 			plan.Conditional = append(plan.Conditional, id)
 		} else {
 			plan.Required = append(plan.Required, id)
 		}
 	}
-	if full {
-		plan.Optional = nxos.RawCaptures()
+}
+
+// A nil probe list enables configuration-dependent selection. An explicit
+// list, including both discovery tables, is never narrowed.
+func (p collectionPlan) probes() []evidence.Dimension {
+	if p.AutoDiscovery {
+		return nil
 	}
-	return plan, nil
+	return p.Dimensions
 }
 
 // forTargets is shared by preview, the worker pool and the publication receipt.
@@ -133,7 +151,7 @@ func validateScope(cmd *cobra.Command, hosts []string, registered bool, intent s
 
 func dimensionNames() []string {
 	var names []string
-	for _, id := range device.Dimensions() {
+	for _, id := range append(device.Dimensions(), device.DimLLDP) {
 		names = append(names, string(id))
 	}
 	return names

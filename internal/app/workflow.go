@@ -327,6 +327,9 @@ func (w *WorkflowResult) run(ctx context.Context, db *sql.DB, path, action strin
 		return err
 	}
 	w.TaskPage = r.page.TaskPage
+	if w.Task == "status" && r.caller.Fields["hostname"] {
+		w.labelDevices(&r)
+	}
 	if err := w.pageImpact(&r, q); err != nil {
 		return err
 	}
@@ -451,4 +454,23 @@ func (q *WorkflowRequest) latestScope(ctx context.Context, path string) (string,
 		}
 	}
 	return top.ID, h, nil
+}
+
+// Keep anonymous IDs when an authorized hostname is missing or ambiguous.
+func (w *WorkflowResult) labelDevices(r *reader) {
+	names := map[string]string{}
+	counts := map[string]int{}
+	for _, m := range r.members {
+		if _, ok := slices.BinarySearch(r.keys, m.key); !ok {
+			continue
+		}
+		label := term.SingleLine(m.device.Name)
+		names[r.deviceID(m.key)] = label
+		counts[label]++
+	}
+	for i, f := range w.Findings {
+		if name := names[f.Subject.Scope.Device]; counts[name] == 1 {
+			w.Findings[i].DisplayDevice = name
+		}
+	}
 }

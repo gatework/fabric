@@ -105,6 +105,8 @@ func copyTable(dst, src *device.State, dim evidence.Dimension) bool {
 		for i, route := range src.MACIPs {
 			dst.MACIPs[i].NextHops = slices.Clone(route.NextHops)
 		}
+	case device.DimLLDP:
+		dst.LLDP = slices.Clone(src.LLDP)
 	case device.DimCDP:
 		dst.Neighbors = slices.Clone(src.Neighbors)
 	default:

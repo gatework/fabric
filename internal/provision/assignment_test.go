@@ -26,7 +26,7 @@ func cabledSwitch(name string, ports ...int) *device.Switch {
 	s := &device.Switch{Name: name, Mgmt: netip.MustParseAddr(address[name]), Config: device.NewConfig()}
 	s.Config.Hostname = name
 	s.State.VPC = &device.VPCStatus{DomainID: 10, VirtualPeerLink: true, PeerOK: true, KeepaliveOK: true, ConsistencyOK: true, PerVLANConsistent: true, Type2Consistent: true}
-	for _, dim := range []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs, device.DimPortChannels, device.DimVPC} {
+	for _, dim := range []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimMACs, device.DimPortChannels, device.DimVPC, device.DimCDP} {
 		s.Coverage = s.Coverage.With(dim, evidence.StatusComplete)
 	}
 	for _, n := range ports {
@@ -331,4 +331,29 @@ func TestRuntimeBundleNumberClaims(t *testing.T) {
 	if err := provision.CheckAccessBundleNumber(sw, 7, false); !errors.Is(err, provision.ErrNotFound) {
 		t.Fatalf("unknown Po summary: %v", err)
 	}
+}
+
+func TestDiscoveryRequiredForAssignment(t *testing.T) {
+	t.Parallel()
+	sw := cabledSwitch(leafA, 8)
+	const port = "Eth1/8"
+	sw.Coverage = sw.Coverage.With(device.DimCDP, evidence.StatusPartial)
+	check := func(peer string, ok bool) {
+		t.Helper()
+		if err := provision.CheckAccessPort(sw, port, "", peer); (err == nil) != ok {
+			t.Errorf("expected eligible=%v: %v", ok, err)
+		}
+	}
+	check("", false)
+	sw.Coverage = sw.Coverage.With(device.DimLLDP, evidence.StatusComplete)
+	check("", true)
+	sw.State.LLDP = []device.LLDPNeighbor{{LocalPort: port, SystemName: "host", RemotePort: "Eth1/1"}}
+	check("", false)
+	sw.State.Interfaces[0].Up = true
+	sw.State.Interfaces[0].Status = "up"
+	check("host", true)
+	sw.Coverage = sw.Coverage.With(device.DimCDP, evidence.StatusComplete)
+	sw.State.Neighbors = []device.CDPNeighbor{{LocalPort: "Ethernet1/8", DeviceID: "other", RemotePort: "Eth1/1"}}
+	check("other", false)
+	check("host", false)
 }

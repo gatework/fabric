@@ -45,13 +45,25 @@ func Probes() []Probe {
 		{device.DimMACs, "show mac address-table"},
 		{device.DimL2Routes, "show l2route evpn mac all"},
 		{device.DimMACIPs, "show l2route evpn mac-ip all"},
+		{device.DimLLDP, "show lldp neighbors detail"},
 	}
+}
+
+// DiscoveryDimension selects the preferred protocol for an automatic probe.
+func DiscoveryDimension(cfg *device.Config) evidence.Dimension {
+	if cfg != nil && cfg.Features["lldp"] {
+		return device.DimLLDP
+	}
+	return device.DimCDP
 }
 
 // EffectiveProbes returns the commands a query needs, in device order.
 // Running configuration supplies identity and determines feature applicability.
 func EffectiveProbes(cfg *device.Config, dims []evidence.Dimension) []Probe {
 	return slices.DeleteFunc(Probes(), func(p Probe) bool {
+		if dims == nil && (p.Dimension == device.DimLLDP || p.Dimension == device.DimCDP) && p.Dimension != DiscoveryDimension(cfg) {
+			return true
+		}
 		return p.Dimension != device.DimConfig && (dims != nil && !slices.Contains(dims, p.Dimension) || Absent(cfg, p.Dimension))
 	})
 }

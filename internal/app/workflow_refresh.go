@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/vendors/nxos"
 	nboot "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
@@ -138,11 +139,16 @@ func (p *workflowPlan) selectTargets(ctx context.Context, db *sql.DB, caller op.
 	p.keys, p.TargetCount = r.keys, len(r.keys)
 	p.request.membership = r.membership()
 	p.request.Region = r.q.Region
+	return p.bindTargets(ctx, db, &r, q)
+}
+
+func (p *workflowPlan) bindTargets(ctx context.Context, db *sql.DB, r *reader, q WorkflowRequest) error {
 	for _, dim := range workflowDimensions(q.Task) {
 		p.Dimensions = append(p.Dimensions, string(dim))
 	}
 	ref := environment.CollectionRef{Module: "fabric", Environment: q.Environment, ID: q.Collection}
 	var changes []any
+	var lldp, cdp bool
 	for _, key := range p.keys {
 		if q.boundaries.Reason(key, time.Time{}) == "change_pending" {
 			return op.ErrDenied
@@ -154,9 +160,24 @@ func (p *workflowPlan) selectTargets(ctx context.Context, db *sql.DB, caller op.
 		if m.Receipt.IdentityConflict() || m.Device.Platform != nxos.Platform || m.Device.Validate() != nil {
 			return op.ErrDenied
 		}
+		if slices.Contains(p.Dimensions, "cdp") {
+			sw := rebuildSwitch(ctx, m)
+			if sw.Has(device.DimLLDP) || nxos.DiscoveryDimension(sw.Config) == device.DimLLDP {
+				lldp = true
+			} else {
+				cdp = true
+			}
+		}
 		p.devices = append(p.devices, m.Device)
 		p.Targets = append(p.Targets, r.deviceID(key))
 		changes = append(changes, q.boundaries[key])
+	}
+	if lldp {
+		if cdp {
+			p.Dimensions = append(p.Dimensions, "lldp")
+		} else {
+			p.Dimensions[slices.Index(p.Dimensions, "cdp")] = "lldp"
+		}
 	}
 	if err := p.guard(op.DeviceAuthorization(ctx))(p.devices); err != nil {
 		return err

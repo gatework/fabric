@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -163,6 +164,17 @@ func (w *indexWriter) configRules(ctx context.Context, sw *device.Switch, root s
 	}
 }
 
+func (w *indexWriter) scaleEvidence(name string) []evidence.Dimension {
+	dims := check.ScaleEvidence(name)
+	if _, ok := w.refs[device.DimLLDP]; name == "ports" && ok {
+		if _, both := w.refs[device.DimCDP]; both {
+			return append(dims, device.DimLLDP)
+		}
+		dims[slices.Index(dims, device.DimCDP)] = device.DimLLDP
+	}
+	return dims
+}
+
 func (w *indexWriter) scale(ctx context.Context, root, name string, usage capacity.Usage) string {
 	const cfg = device.DimConfig
 	obj := w.object(ctx, cfg, "capacity", name, "", scopeKey{})
@@ -171,7 +183,7 @@ func (w *indexWriter) scale(ctx context.Context, root, name string, usage capaci
 	w.fact(ctx, cfg, obj, "total", usage.Total, "")
 	known := usage.Total > 0 && usage.Used >= 0 && w.refs[cfg].quality == "complete"
 	var proofs []assess.Proof
-	for _, dim := range check.ScaleEvidence(name) {
+	for _, dim := range w.scaleEvidence(name) {
 		p := w.refs[dim]
 		known = known && p.quality == "complete"
 		proofs = append(proofs, assess.Proof{Dimension: string(dim), Quality: p.quality, ObservationID: p.id, ObservedAt: p.at})
@@ -196,7 +208,7 @@ func (w *indexWriter) portUsage(ctx context.Context, obj string, s capacity.Swit
 		return
 	}
 	w.fact(ctx, cfg, obj, "utilization_basis", "up_plus_reserved", "")
-	for _, dim := range check.ScaleEvidence("ports") {
+	for _, dim := range w.scaleEvidence("ports") {
 		if w.refs[dim].quality != "complete" {
 			return
 		}
@@ -218,6 +230,12 @@ func (w *indexWriter) access(ctx context.Context, root string, sw *device.Switch
 	w.aggregates(ctx, st.PortChannels)
 	if v := st.VPC; v != nil && v.DomainID > 0 {
 		w.vpc(ctx, root, sw.Config, v)
+	}
+	for _, n := range st.LLDP {
+		const d = device.DimLLDP
+		if n.SystemName != "" {
+			w.edge(ctx, d, w.port(ctx, d, n.LocalPort), "peers_with", w.object(ctx, d, "neighbor", n.SystemName, "hostname", scopeKey{}))
+		}
 	}
 	for _, n := range st.Neighbors {
 		const d = device.DimCDP
@@ -374,5 +392,9 @@ func capacityDimensions(subject ObjectRef) []evidence.Dimension {
 	if subject.Kind != "capacity" {
 		return nil
 	}
-	return check.ScaleEvidence(subject.Name)
+	dims := check.ScaleEvidence(subject.Name)
+	if subject.Name == "ports" {
+		return append(dims, device.DimLLDP)
+	}
+	return dims
 }

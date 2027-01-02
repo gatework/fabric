@@ -77,7 +77,7 @@ func collectionReuse(ctx context.Context, e env, targets []device.Device, now ti
 		c.Outputs = slices.DeleteFunc(c.Outputs, func(o capture.Output) bool {
 			return slices.Contains(plan.Optional, o.Command) && (!freshCommand(o, now, maxAge) || !nxos.UsableOutput(o))
 		})
-		if boundaries.Check(d, c) == nil && completeWithin(ctx, c, now, maxAge, plan.Dimensions...) {
+		if boundaries.Check(d, c) == nil && completeWithin(ctx, c, now, maxAge, plan.probes()...) {
 			result[d.Mgmt] = fleet.ReusableCapture{Capture: c, LastAttempt: m.Receipt.LastAttempt}
 		}
 	}

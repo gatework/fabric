@@ -249,6 +249,7 @@ func FuzzObserve(f *testing.F) {
 		device.DimL2Routes:     {"l2routes.txt"},
 		device.DimMACIPs:       {"macip_new.txt", "macip_old.txt"},
 		device.DimCDP:          {"cdp.txt"},
+		device.DimLLDP:         {"lldp.txt"},
 	}
 	for i, p := range nxos.Probes() {
 		if len(seeds[p.Dimension]) == 0 || i > 255 {
@@ -399,6 +400,26 @@ func TestControllerLocalAddressesDoNotBecomeForwardingEvidence(t *testing.T) {
 		nxos.Observe(t.Context(), sw, dim, raw)
 		if sw.Has(dim) || len(sw.State.MACs)+len(sw.State.MACIPs) > 0 {
 			t.Fatalf("unusable address retained in %s", dim)
+		}
+	}
+}
+
+func TestLLDPCompleteness(t *testing.T) {
+	t.Parallel()
+	raw := readFixture(t, "lldp.txt")
+	for _, tc := range []struct {
+		body     string
+		complete bool
+	}{
+		{raw, true}, {"Total entries displayed: 0", true},
+		{strings.Split(raw, "Total entries")[0], false},
+		{strings.Replace(raw, "displayed: 1", "displayed: 2", 1), false},
+		{strings.Replace(raw, "Local Port id:", "Unknown:", 1), false},
+	} {
+		var sw device.Switch
+		nxos.Observe(t.Context(), &sw, device.DimLLDP, tc.body)
+		if sw.Has(device.DimLLDP) != tc.complete {
+			t.Fatalf("unexpected coverage for %q", tc.body)
 		}
 	}
 }

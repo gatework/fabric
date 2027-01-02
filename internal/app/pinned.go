@@ -129,8 +129,11 @@ func (r *reader) reviewInputs(ctx context.Context, m environment.VerifiedMember,
 				}
 			}
 		case !strings.HasPrefix(r.action, "baseline.") && r.action != "intent.drift":
-			return rebuildSwitch(ctx, m), device.Dimensions()
+			return rebuildSwitch(ctx, m), append(device.Dimensions(), device.DimLLDP)
 		}
+	}
+	if r.action == "region.evaluate" && slices.Contains(dims, device.DimCDP) && !slices.Contains(dims, device.DimLLDP) {
+		dims = append(dims, device.DimLLDP)
 	}
 	original := m.Capture.Outputs
 	m.Capture.Outputs = make([]capture.Output, 0, min(len(original), len(dims)))
@@ -156,8 +159,19 @@ func (r *reader) verifiedSwitch(ctx context.Context, m environment.VerifiedMembe
 		return nil, op.ErrDenied
 	}
 	sw, dims := r.reviewInputs(ctx, m, decoder)
+	if slices.Contains(dims, device.DimLLDP) && slices.Contains(dims, device.DimCDP) {
+		discard := r.unusedNeighbor(sw, &m)
+		if discard != "" {
+			dims = slices.DeleteFunc(dims, func(d evidence.Dimension) bool { return d == discard })
+			clearUnverified(sw, discard)
+			sw.Coverage = sw.Coverage.With(discard, evidence.StatusPartial)
+		}
+	}
 	if err := r.checkTaskEvidence(sw, m, dims, key); err != nil {
 		return nil, err
+	}
+	if len(sw.Discovery().Conflicts) > 0 {
+		r.gap(Gap{Code: "neighbor_conflict", Subject: r.deviceID(key)})
 	}
 	identified := sw.Config.MatchesIdentity(m.Device.Name, m.Device.Mgmt) && sw.Role.Valid()
 	if isFleetTask(r.action) || r.action == "patrol" {
@@ -466,6 +480,28 @@ func verifiedIntentTargets(region *fabric.Region, switches []*device.Switch) boo
 
 func runtimeRule(id string) bool {
 	return slices.ContainsFunc(ruleCatalog[id].meta.Requires, func(dim evidence.Dimension) bool { return dim != device.DimConfig })
+}
+
+// Verify each optional table independently. A fresh table wins over a stale
+// one. Keep both fresh tables to detect conflicting advertisements.
+func (r *reader) unusedNeighbor(sw *device.Switch, m *environment.VerifiedMember) evidence.Dimension {
+	l, lp := commandProofForRead(&m.Member, sw, m.Proofs, device.DimLLDP, true)
+	c, cp := commandProofForRead(&m.Member, sw, m.Proofs, device.DimCDP, true)
+	fresh := func(p proof) bool {
+		return p.quality == "complete" && !p.at.After(r.now) && r.now.Sub(p.at) <= riskMaxAge
+	}
+	switch {
+	case fresh(l) && fresh(c):
+		return ""
+	case fresh(l):
+		return device.DimCDP
+	case fresh(c):
+		return device.DimLLDP
+	case l.quality == "complete", c.quality != "complete" && lp >= 0 && cp < 0:
+		return device.DimCDP
+	default:
+		return device.DimLLDP
+	}
 }
 
 func (r *reader) checkTaskEvidence(sw *device.Switch, m environment.VerifiedMember, dims []evidence.Dimension, key string) error {

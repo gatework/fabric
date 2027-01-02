@@ -16,7 +16,8 @@ func RetryCollectionTargets(ctx context.Context, database, environment, collecti
 
 // RetryParallel returns the maximum worker count for an unclaimed retry.
 func RetryParallel(ctx context.Context, database, environment, source string) (int, error) {
-	return app.RetryParallel(ctx, database, environment, source)
+	workers, _, err := app.RetrySettings(ctx, database, environment, source)
+	return workers, err
 }
 
 // ClaimCollectionRetry reserves one explicit dispatch for an authorized job.

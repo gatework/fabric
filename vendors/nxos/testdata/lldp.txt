@@ -1,0 +1,8 @@
+Chassis id: 0011.2233.4455
+Port id: Ethernet1/1
+Local Port id: Eth1/49
+Port Description: leaf uplink
+System Name: DC1-SPN01.example.net
+System Description: NX-OS
+Time remaining: 118 seconds
+Total entries displayed: 1

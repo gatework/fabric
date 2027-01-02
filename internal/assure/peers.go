@@ -85,12 +85,16 @@ func inspectLinks(region string, intent *fabric.Region, switches []*device.Switc
 	known := map[[2]string]bool{}
 	if intent != nil {
 		ospf := device.IndexOSPF(intent, switches)
+		sources := map[string]string{}
+		for _, sw := range switches {
+			sources[sw.Name] = topology.NeighborSource(sw)
+		}
 		audit := topology.Run(intent, switches)
 		for _, link := range audit.Links {
 			for _, pair := range []fabric.LinkView{{Local: link.A, Remote: link.B}, {Local: link.B, Remote: link.A}} {
 				local, remote := pair.Local, pair.Remote
 				base := Inspection{Region: region, Switch: local.Switch, Interface: local.Interface,
-					Peer: remote.Switch, Layer: "underlay", Protocol: "cdp"}
+					Peer: remote.Switch, Layer: "underlay", Protocol: cmp.Or(sources[local.Switch], "neighbor")}
 				rows = append(rows, linkChecks(base, remote, link)...)
 				known[[2]string{local.Switch, local.Interface}] = true
 				rows = append(rows, ospfCheck(base, ospf, local, remote))
@@ -109,7 +113,7 @@ func linkChecks(base Inspection, remote fabric.LinkEnd, link topology.LinkCheck)
 		if p.Layer == topology.LayerRouting {
 			continue
 		}
-		item := map[topology.Layer]string{topology.LayerPhysical: "port", topology.LayerNeighbor: "cdp", topology.LayerConfig: "link_config"}[p.Layer]
+		item := map[topology.Layer]string{topology.LayerPhysical: "port", topology.LayerNeighbor: base.Protocol, topology.LayerConfig: "link_config"}[p.Layer]
 		why := ""
 		switch p.Verdict {
 		case topology.VerdictUnknown:
@@ -161,21 +165,25 @@ func observedLinks(region string, intent *fabric.Region, sw *device.Switch, know
 		}
 	}
 	if intent == nil {
-		base.Protocol = "cdp"
-		if !sw.Has(device.DimCDP) {
-			rows = append(rows, base.result("cdp", "unknown", "link_unavailable", "", ""))
+		base.Protocol = cmp.Or(topology.NeighborSource(sw), "neighbor")
+		if base.Protocol == "neighbor" {
+			rows = append(rows, base.result(base.Protocol, "unknown", "link_unavailable", "", ""))
 			return rows
 		}
-		for _, n := range sw.State.Neighbors {
+		discovery := sw.Discovery()
+		for n := range topology.Advertisements(sw) {
 			row := base
-			row.Interface, row.Peer = n.LocalPort, topology.NeighborName(n.DeviceID)
+			row.Interface, row.Peer = n.Port, n.Device
 			status, why := "observed", ""
-			if p, ok := sw.State.Port(n.LocalPort); !ok || !sw.Has(device.DimInterfaces) {
+			if p, ok := sw.State.Port(n.Port); !ok || !sw.Has(device.DimInterfaces) {
 				status, why = "unknown", "link_unavailable"
 			} else if !p.Up {
 				status, why = "fail", "link_mismatch"
 			}
-			rows = append(rows, row.result("cdp", status, why, "", n.RemotePort))
+			if discovery.Conflicted(n.Port) {
+				status, why = "unknown", "neighbor_conflict"
+			}
+			rows = append(rows, row.result(base.Protocol, status, why, "", n.RemotePort))
 		}
 	}
 	return rows

@@ -11,7 +11,7 @@
 | 操作信封 | `gatework.operation.v2` 不变 | 先检查 `status`、`issues` 和 `result_version`，再读取结果 |
 | 原有操作 | `object.resolve`、`fact.list`、`relation.list`、`evidence.explain`、`endpoint.attachments`、`segment.inspect`、`vpc.inspect`、`evpn.route`、`nve.peer`、`risk.evaluate`、`risk.list`、`risk.compare`、`diagnose`、`change.preview` 升到结果 v2 | 重新按身份解析对象和证据，丢弃旧游标。地址、主机名互斥，单字段和字段列表互斥，诊断场景与规则互斥 |
 | 新增操作 | [目录](atomic-operations.md) 中从 `reference.list` 到 `refresh.one` 共 18 个结果 v1。套件另有 `netops.fabric.compliance` v1 | 只读工具按设备权限展示，预览变更要求 plan，补采要求 collect，独立合规关联要求双方授权 |
-| 运行规则与投影 | `fabric.operational.v6` 和投影 5 | 五类容量资源分别核对全部依赖。未结风险按各维度最新失败证据复核。历史策略只读，不能跨策略确认恢复 |
+| 运行规则与投影 | `fabric.operational.v7` 和投影 6 | 五类容量资源分别核对全部依赖。未结风险按各维度最新失败证据复核。历史策略只读，不能跨策略确认恢复 |
 | 参考文档 | Fabric 分层基线 YAML schema 1、意图 YAML schema 2 | 版本在同一环境同一种类下唯一，摘要取原始字节。重新排版也要登记新版本。文档正文仅保存在环境私库 |
 
 ### 本机登记、激活和核对

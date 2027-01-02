@@ -78,7 +78,7 @@ func TestAssignExplicitPlacement(t *testing.T) {
 func TestUnidentifiedShowJSON(t *testing.T) {
 	t.Parallel()
 	files := map[evidence.Dimension]string{
-		device.DimConfig: "leaf.cfg", device.DimCDP: "cdp.txt",
+		device.DimConfig: "leaf.cfg", device.DimCDP: "cdp.txt", device.DimLLDP: "lldp.txt",
 		device.DimNVEPeers: "nve_peers.txt", device.DimNVEVNIs: "nve_vni.txt",
 		device.DimBGP: "bgp.txt", device.DimOSPF: "ospf.txt", device.DimVPC: "vpc.txt",
 		device.DimInterfaces: "interfaces.txt", device.DimPortChannels: "port_channels.txt",
@@ -87,7 +87,7 @@ func TestUnidentifiedShowJSON(t *testing.T) {
 	for _, p := range nxos.Probes() {
 		t.Run(string(p.Dimension), func(t *testing.T) {
 			t.Parallel()
-			raw := runOK(t, "parse", "--file", "../../vendors/nxos/testdata/"+files[p.Dimension], "--show", p.Command)
+			raw := runOK(t, "parse", "--json", "--file", "../../vendors/nxos/testdata/"+files[p.Dimension], "--show", p.Command)
 			var res struct{ Result device.Switch }
 			if err := json.Unmarshal([]byte(raw), &res); err != nil || res.Result.Role != fabric.RoleUnset || !res.Result.Has(p.Dimension) {
 				t.Fatalf("parse %s: %v %v", p.Command, err, res.Result.Coverage)

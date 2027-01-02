@@ -27,7 +27,7 @@ func newImpact(e env) *cobra.Command {
 			"leaf / border：本机学到的终端分为单归（会中断）与 vPC 双归（由对端接管），并检查 vPC 对端能否独自承载：上行、peer、keepalive、一致性与对应 vPC 是否 up；外部设备单独列出。\n" +
 			"结论为 可以维护 / 有风险 / 不可维护 / 证据不足，并给出维护前要做的事。只有 可以维护 时退出码为 0。",
 		Example:           "  fabric impact SHA2-SPN01\n  fabric impact SHA2-LEF15 -v",
-		Args:              cobra.ExactArgs(1),
+		Args:              exactOperands(1),
 		ValidArgsFunction: switchArg(e),
 		RunE: ff.query(e, app.MaintenanceDimensions(), func(cmd *cobra.Command, args []string, fleet *inventory.Fleet) error {
 			rep, err := app.CurrentMaintenance(fleet, args[0], time.Now())
@@ -129,7 +129,7 @@ func printImpact(cmd *cobra.Command, w io.Writer, r app.MaintenanceImpact, verbo
 			_ = term.Printf(w, "  %d. %s\n", i+1, s)
 		}
 	}
-	_ = term.Printf(w, "\n下一步：%s · %s\n", nextCommand(cmd, "topology", "--switch", r.Switch), nextCommand(cmd, "switch show", r.Switch))
+	printNextCommands(w, nextCommand(cmd, "topology", "--switch", r.Switch), nextCommand(cmd, "switch show", r.Switch))
 }
 
 func printImpactWindow(w io.Writer, r app.MaintenanceImpact) {

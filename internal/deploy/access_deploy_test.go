@@ -54,7 +54,7 @@ func TestAssignmentDeployChecksLivePorts(t *testing.T) {
 	}
 	outs := map[string]string{
 		"show port-channel summary": "Group Port-channel Type Protocol Member Ports\n",
-		"show cdp neighbors detail": "",
+		"show cdp neighbors detail": "Device ID: mgmt\nInterface: mgmt0, Port ID (outgoing port): eth0\n",
 		"show running-config":       "hostname oob\nvlan 100\ninterface Ethernet1/8\n  shutdown\n",
 		"show interface brief":      "Ethernet VLAN Type Mode Status Reason Speed Port\nEth1/8 1 eth access down Link not connected auto --\nEth1/9 100 eth access up none 10G --\n",
 		"show mac address-table":    "VLAN MAC Address Type age Secure NTFY Ports\n---------+-----------------+--------+---------+------+----+------------------\n",
@@ -86,7 +86,7 @@ func TestAssignmentDeployChecksLivePorts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, state := range []string{"free", "new MAC", "new bundle membership", "new neighbor", "missing table", "lost existing link"} {
+	for _, state := range []string{"free", "new MAC", "new bundle membership", "new neighbor", "missing table", "missing discovery", "lost existing link"} {
 		t.Run(state, func(t *testing.T) {
 			t.Parallel()
 			s := &oobSwitch{fakeSwitch: &fakeSwitch{cfg: sw.Config.Clone(), ops: b.Items[0].Ops}, outputs: maps.Clone(outs), loseLink: state == "lost existing link"}
@@ -98,6 +98,9 @@ func TestAssignmentDeployChecksLivePorts(t *testing.T) {
 			}
 			if state == "new neighbor" {
 				s.outputs["show cdp neighbors detail"] = "Device ID: other\nInterface: Eth1/8, Port ID (outgoing port): eth0\n"
+			}
+			if state == "missing discovery" {
+				s.outputs["show cdp neighbors detail"] = ""
 			}
 			if state == "missing table" {
 				s.outputs["show mac address-table"] = ""

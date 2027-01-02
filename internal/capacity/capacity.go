@@ -132,7 +132,8 @@ func scale(sw *device.Switch, lim Limits) Switch {
 	eth, pcs := 0, 0
 	ports := sw.State.PortIndex()
 	interfacesKnown := sw.Has(device.DimInterfaces)
-	idleEvidence := sw.Has(device.DimMACs) && sw.Has(device.DimPortChannels) && sw.Has(device.DimCDP)
+	idleEvidence := sw.Has(device.DimMACs) && sw.Has(device.DimPortChannels) && sw.NeighborSource() != ""
+	discovery := sw.Discovery()
 	for name, i := range cfg.Interfaces {
 		switch i.Kind {
 		case device.KindEthernet:
@@ -142,6 +143,8 @@ func scale(sw *device.Switch, lim Limits) Switch {
 			eth++
 			st, observed := ports.Port(name)
 			switch {
+			case discovery.Conflicted(name):
+				s.PortsUnknown++
 			case interfacesKnown && observed && st.Up:
 				s.PortsUp++
 			case i.Reserved() || st.PortChannel != 0 || ports.Member(name) || ports.HasNeighbor(name) || ports.LearnedOn(name) > 0:

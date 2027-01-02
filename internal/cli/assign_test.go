@@ -29,6 +29,11 @@ import (
 
 func assignmentFixture(t *testing.T) (string, string) {
 	t.Helper()
+	return assignmentDiscoveryFixture(t, true)
+}
+
+func assignmentDiscoveryFixture(t *testing.T, discovery bool) (string, string) {
+	t.Helper()
 	intent := intentCopy(t)
 	body, err := os.ReadFile(intent)
 	if err != nil {
@@ -60,7 +65,11 @@ func assignmentFixture(t *testing.T) (string, string) {
 			cfg += "\ninterface " + port + "\n  shutdown\n"
 			status += port + " 1 eth access down Link not connected auto --\n"
 		}
-		for cmd, raw := range map[string]string{"show running-config": cfg, "show interface brief": status, "show port-channel summary": "Group Port-channel Type Protocol Member Ports\n", "show vpc brief": string(vpc), "show mac address-table": "VLAN MAC Address Type age Secure NTFY Ports\n---------+-----------------+--------+---------+------+----+------------------\n"} {
+		for cmd, raw := range map[string]string{"show running-config": cfg, "show interface brief": status, "show cdp neighbors detail": "Device ID: mgmt\nInterface: mgmt0, Port ID (outgoing port): eth0\n",
+			"show port-channel summary": "Group Port-channel Type Protocol Member Ports\n", "show vpc brief": string(vpc), "show mac address-table": "VLAN MAC Address Type age Secure NTFY Ports\n---------+-----------------+--------+---------+------+----+------------------\n"} {
+			if !discovery && cmd == "show cdp neighbors detail" {
+				continue
+			}
 			c.Outputs = append(c.Outputs, capture.Output{Command: cmd, Raw: raw, RecordedAt: time.Now().UTC()})
 		}
 		if err = snapshot.WriteDir(t.Context(), filepath.Join(root, addr), c); err != nil {
@@ -283,6 +292,7 @@ func TestAssignSaveRecordsAlreadyConformingPort(t *testing.T) {
 		"show running-config":       "hostname OOB01\nvlan 100\ninterface Ethernet1/8\n  switchport\n  switchport mode access\n  switchport access vlan 100\n  no shutdown\n",
 		"show interface brief":      "Ethernet VLAN Type Mode Status Reason Speed Port\nEth1/8 100 eth access up none 10G --\n",
 		"show mac address-table":    "VLAN MAC Address Type age Secure NTFY Ports\n* 100 5254.00aa.0003 dynamic 0 F F Eth1/8\n",
+		"show cdp neighbors detail": "Device ID: mgmt\nInterface: mgmt0, Port ID (outgoing port): eth0\n",
 		"show port-channel summary": "Group Port-channel Type Protocol Member Ports\n",
 	} {
 		c.Outputs = append(c.Outputs, capture.Output{Command: cmd, Raw: raw, RecordedAt: time.Now().UTC()})
@@ -295,5 +305,32 @@ func TestAssignSaveRecordsAlreadyConformingPort(t *testing.T) {
 	body, err := os.ReadFile(intent)
 	if err != nil || !strings.Contains(string(body), "registered-bmc") || !strings.Contains(out, "无需下发") || strings.Contains(out, "预览完成") {
 		t.Fatalf("conforming registration: %s, %v", out, err)
+	}
+}
+
+func TestMissingDiscoveryAcrossCommands(t *testing.T) {
+	t.Parallel()
+	intent, snap := assignmentDiscoveryFixture(t, false)
+	before := intentRevision(t, intent)
+	for _, args := range [][]string{
+		{"capacity"},
+		{"port", "free", "--switch", "DC1-LEF01"},
+		{"assign", "--server", "APP01", "--network", "web", "--dual"},
+		{"assign", "--switch", "DC1-LEF01", "--port", "Eth1/8", "--vlans", "100", "--save", "--revision", before, "--confirm", before, "--idempotency-key", "no-discovery"},
+	} {
+		code, out, diag := runCLI(t, append(args, "--intent", intent, "<capture>", snap, "--json")...)
+		var doc struct {
+			Status string
+			Result json.RawMessage
+		}
+		if err := json.Unmarshal([]byte(out), &doc); err != nil || code == 0 || code == ExitError || doc.Status == "ok" || strings.Contains(out, `"available":true`) || strings.Contains(out, `"saved":true`) {
+			t.Errorf("%v exit %d %.220s %.160s", args, code, out, diag)
+		}
+		if args[0] == "port" && !strings.Contains(out, "neighbor_missing") {
+			t.Errorf("missing reason %.180s", out)
+		}
+	}
+	if intentRevision(t, intent) != before {
+		t.Fatal("missing evidence changed intent")
 	}
 }

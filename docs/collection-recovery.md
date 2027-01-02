@@ -55,10 +55,10 @@ fabric risk compare --environment lab --before EARLIER_EVALUATION --after LATER_
 | L2 VNI 为 `Down [UC]` | 保留 Down 和未绑定 VLAN 的事实，不虚构 VLAN。NVE 对端缺失、显式 Down 和缺证分开统计 |
 | 端口容量 | 使用量为链路 up 加预留，分别列出 up、预留、确认空闲和未知数。预留口不能直接回收，未知口不能计为空闲 |
 | 多台设备配置不一致 | 没有严格多数时列出各组配置供复核，不能按第一条观测或零值指定整改目标 |
-| 无审核意图 | `topology --offline` 只报告可见 CDP 实测邻接，预期拓扑未知。未获权邻居隐藏身份，不能据此认定错接或冗余达标 |
+| 无审核意图 | `topology --offline` 离线查询优先选择新鲜完整的邻居表，同等条件下优先 LLDP，兼容 CDP。完整空表保留为空表。双 Spine 区域按两端端口绘图，`--matrix` 附匹配数量，`--all` 附明细，`-v` 展开管理网邻居。整个区域无邻居表时，文本视图用虚线表示两端配置中唯一匹配的 IPv4 /30 或 /31 路由端口，问号表示无法匹配。推断不参与校验。默认汇总过期和缺失提示，使用 `--detail` 逐台查看。未获权邻居隐藏身份，不能据此认定错接或冗余达标 |
 
 ### 迁移和回退
 
-新采集使用私有投影 5 和 `fabric.operational.v6`。原库中投影 4 的已知规则 v4、v5 保持只读。发现 `migration_required` 时，先核对版本和原始证据，再按[风险历史迁移步骤](risk-history.md)停写、备份和校验。仅在隔离副本中，按时间顺序显式选定批次，执行 `fabric risk scan --environment lab --collection-id BATCH --rebuild-index --verify-history --json`。副本保留冻结判定及扫描回执，CLI 与 MCP 重新取得评估 ID、对象引用和游标。原库保留供历史查询。
+新采集使用私有投影 6 和 `fabric.operational.v7`。原库中投影 4 的规则 v4、v5 和投影 5 的规则 v6 保持只读。发现 `migration_required` 时，先核对版本和原始证据，再按[风险历史迁移步骤](risk-history.md)停写、备份和校验。仅在隔离副本中，按时间顺序显式选定批次，执行 `fabric risk scan --environment lab --collection-id BATCH --rebuild-index --verify-history --json`。副本保留冻结判定及扫描回执，CLI 与 MCP 重新取得评估 ID、对象引用和游标。原库保留供历史查询。
 
 如需回退，停采并排空队列，隔离升级后新增库与任务记录，先核对未确认任务，再成套还原升级前备份、密钥、配置、程序和套件锁。保留升级后的原始证据供单独复核。回退前已下发的任务不能因还原旧库再提交。现场试点和长稳门槛见[上线手册](atomic-v3.md)。

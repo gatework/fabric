@@ -30,15 +30,15 @@ func newPeers(e env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "peers",
 		Short:   "邻居检查：OSPF 双端身份、BGP EVPN、NVE 与 vPC",
-		Long:    "按区域验证有向邻接。Underlay 包含端口、CDP 和 OSPF，Overlay 包含 BGP EVPN、NVE 和 vPC。\n未声明底层设计时只报告观测，不假设全互联。--switch 仅读取本机，未采对端时双端结论待核。",
+		Long:    "按区域验证有向邻接。Underlay 包含端口、LLDP（优先）、CDP 和 OSPF，Overlay 包含 BGP EVPN、NVE 和 vPC。\n未声明底层设计时只报告观测，不假设全互联。--switch 仅读取本机，未采对端时双端结论待核。",
 		Example: "  fabric peers --layer underlay --issues\n  fabric peers --fabric dc1 --protocol bgp --detail\n  fabric peers --switch leaf01 --peer 172.16.1.10",
 	}
 	f := cmd.Flags()
 	f.StringVar(&q.layer, "layer", "", "网络层次（underlay、overlay）")
-	f.StringVar(&q.protocol, "protocol", "", "协议（cdp、ospf、bgp、nve、vpc），bgp 仅指 BGP EVPN")
+	f.StringVar(&q.protocol, "protocol", "", "协议（lldp、cdp、ospf、bgp、nve、vpc），bgp 仅指 BGP EVPN")
 	f.StringVar(&q.peer, "peer", "", "对端设备名、Router ID 或 VTEP 地址")
 	ncli.SetChoices(f.Lookup("layer"), "underlay", "overlay")
-	ncli.SetChoices(f.Lookup("protocol"), "cdp", "ospf", "bgp", "nve", "vpc")
+	ncli.SetChoices(f.Lookup("protocol"), "lldp", "cdp", "ospf", "bgp", "nve", "vpc")
 	completeSwitches(e, cmd, "peer")
 	return q.bind(e, cmd)
 }
@@ -222,7 +222,7 @@ func (q *inspectionFlags) render(c *cobra.Command, e env, f *fleet.Fleet) error 
 	}
 	switch report.Status {
 	case "unknown":
-		return exit(ExitIncomplete, "当前范围缺少完整、可关联的证据")
+		return incompleteResult("evidence_incomplete", "当前范围缺少完整、可关联的证据")
 	case "fail":
 		return exit(ExitFindings, "")
 	}
@@ -230,6 +230,7 @@ func (q *inspectionFlags) render(c *cobra.Command, e env, f *fleet.Fleet) error 
 }
 
 var inspectionReasons = map[string]string{
+	"neighbor_conflict": "邻居证据冲突",
 	"reverse_wrong_asn": "反向 ASN 不符", "reverse_no_prefixes": "反向未收到前缀", "reverse_conflicting_rows": "反向记录冲突",
 	"wrong_peer": "对端身份不符", "missing_peer": "缺少预期对端", "not_full": "未达 FULL",
 	"wrong_process_or_vrf": "进程或 VRF 不符", "conflicting_rows": "多条冲突记录", "identity_unknown": "身份待核",
@@ -305,6 +306,7 @@ func (q *inspectionFlags) print(c *cobra.Command, e env, f *fleet.Fleet, r inspe
 // Keep legacy metrics comparable while identifying the inferred denominator.
 func peerAssumptions(c *cobra.Command, e env, f *fleet.Fleet) {
 	region, _ := c.Flags().GetString("region")
+	var inferred []string
 	for _, name := range f.Regions() {
 		if region != "" && name != region {
 			continue
@@ -314,10 +316,17 @@ func peerAssumptions(c *cobra.Command, e env, f *fleet.Fleet) {
 				continue
 			}
 		}
-		args := []string{"--fabric", name, "--layer", "overlay"}
-		if sw, _ := c.Flags().GetString("switch"); sw != "" {
-			args = append(args, "--switch", sw)
-		}
-		_ = term.Printf(e.stdout, "区域 %s 的 RR 与 VTEP 全互联预期来自推断，请核对设计。查看观测  %s\n", name, nextCommand(c, "peers", args...))
+		inferred = append(inferred, name)
 	}
+	if len(inferred) == 0 {
+		return
+	}
+	args := []string{"--layer", "overlay"}
+	if len(inferred) == 1 {
+		args = append([]string{"--fabric", inferred[0]}, args...)
+	}
+	if sw, _ := c.Flags().GetString("switch"); sw != "" {
+		args = append(args, "--switch", sw)
+	}
+	_ = term.Printf(e.stdout, "区域 %s 的 RR 与 VTEP 全互联预期来自推断，请核对设计。\n查看观测  %s\n", strings.Join(inferred, "、"), nextCommand(c, "peers", args...))
 }

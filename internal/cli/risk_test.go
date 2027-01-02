@@ -59,6 +59,22 @@ func TestOfflineRiskCommands(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || len(doc.Result.Objects) != 1 {
 		t.Fatal(doc, err)
 	}
+	for _, args := range [][]string{{"risk", "list"}, {"evidence", "object.resolve"}} {
+		out.Reset()
+		diag.Reset()
+		code := run(t.Context(), append(args, "--collection-id", "only", "--environment", "lab"), e)
+		if code != ExitIncomplete || json.Valid(out.Bytes()) || !bytes.Contains(out.Bytes(), []byte("缺口")) || !bytes.Contains(out.Bytes(), []byte("only")) {
+			t.Fatalf("%v: %d %s %s", args, code, &out, &diag)
+		}
+	}
+	invoke(ExitIncomplete, "status")
+	if !bytes.Contains(out.Bytes(), []byte(`"operation":"fabric.workflow"`)) || !bytes.Contains(out.Bytes(), []byte(`"collection_id":"only"`)) {
+		t.Fatal(&out)
+	}
+	invoke(ExitIncomplete, "workflow")
+	if !bytes.Contains(out.Bytes(), []byte(`"task":"status"`)) {
+		t.Fatal(&out)
+	}
 	if matches, _ := filepath.Glob(filepath.Join(bootstrap.VersionedDir(root), "*.identity-key")); len(matches) != 1 {
 		t.Fatal(matches)
 	}

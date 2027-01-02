@@ -200,3 +200,67 @@ func parseCDP(ctx context.Context, st *device.State, text string) *result {
 	flush()
 	return r
 }
+
+// A count trailer distinguishes a complete LLDP table from a truncated block.
+func parseLLDP(ctx context.Context, st *device.State, text string) *result {
+	r := &result{}
+	st.LLDP = nil
+	var cur *device.LLDPNeighbor
+	flush := func() {
+		if cur == nil {
+			return
+		}
+		if cur.Chassis == "" || cur.LocalPort == "" || cur.RemotePort == "" {
+			r.scan.Issue(parse.IssueUnparsed, 0)
+		} else {
+			st.LLDP = append(st.LLDP, *cur)
+		}
+		cur = nil
+	}
+	inDesc := false
+	for line := range showLines(ctx, text) {
+		key, v, ok := strings.Cut(strings.TrimSpace(line.Text), ":")
+		if !ok {
+			continue
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		v = strings.TrimSpace(v)
+		if inDesc && key != "time remaining" {
+			continue
+		}
+		switch key {
+		case "chassis id":
+			flush()
+			cur = &device.LLDPNeighbor{Chassis: v}
+		case "total entries displayed":
+			flush()
+			count, err := strconv.Atoi(v)
+			if err != nil || count != len(st.LLDP) || r.header {
+				r.scan.Issue(IssueCountMismatch, line.Number)
+			}
+			r.header = true
+		default:
+			if cur == nil {
+				continue
+			}
+			switch key {
+			case "system description":
+				inDesc = true
+			case "time remaining":
+				inDesc = false
+			case "system name":
+				if !strings.EqualFold(v, "not advertised") && !strings.EqualFold(v, "null") {
+					cur.SystemName = v
+				}
+			case "local port id":
+				cur.LocalPort = v
+			case "port id":
+				cur.RemotePort = v
+			}
+		}
+	}
+	if cur != nil {
+		r.scan.Issue(IssueCountMismatch, 0)
+	}
+	return r
+}

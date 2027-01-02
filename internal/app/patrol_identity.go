@@ -14,6 +14,12 @@ import (
 // ReadPatrol gives CLI users local identity without initializing a key on disk.
 // MCP must supply its own scoped identity and field grants.
 func ReadPatrol(ctx context.Context, q patrol.Query) (patrol.Report, error) {
+	return ReadPatrolWithNames(ctx, q, nil)
+}
+
+// ReadPatrolWithNames populates approved display names for a single text
+// rendering. Machine reports retain their original subject and summary.
+func ReadPatrolWithNames(ctx context.Context, q patrol.Query, names map[string]string) (patrol.Report, error) {
 	ephemeral := false
 	if !q.Assistant {
 		file := q.Layout.Environ["GATEWORK_IDENTITY_KEY_FILE"]
@@ -36,5 +42,5 @@ func ReadPatrol(ctx context.Context, q patrol.Query) (patrol.Report, error) {
 		}
 		ctx = op.WithCaller(ctx, caller)
 	}
-	return readPatrol(ctx, q, ephemeral)
+	return readPatrol(ctx, q, ephemeral, names)
 }

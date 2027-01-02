@@ -45,6 +45,7 @@ func TestModelTables(t *testing.T) {
 		{"interfaces", "interfaces", strings.ReplaceAll(fixture("interfaces"), "XCVR not inserted", "PRIVATE_VALUE"), `"up":false`},
 		{"vpc", "vpc", strings.ReplaceAll(fixture("vpc_ready"), "primary", "PRIVATE_VALUE"), `"active_vlans":"100-101,999"`},
 		{"ospf", "ospf", strings.ReplaceAll(fixture("ospf"), "default", "PRIVATE_VALUE"), `"full":false`},
+		{"lldp", "lldp", strings.ReplaceAll(fixture("lldp"), "DC1-SPN01", "PRIVATE_VALUE"), `"remote_port":"Ethernet1/1"`},
 		{"cdp", "cdp", strings.ReplaceAll(fixture("cdp"), "DC1-SPN01", "PRIVATE_VALUE"), `"remote_port":"Ethernet1/1"`},
 		{"mac_ips", "mac_ips", fixture("macip_new"), `"ip":"10.10.100.22"`},
 		{"l2routes", "l2routes", fixture("l2routes"), `"remote_vtep":"10.0.1.200"`},

@@ -31,7 +31,7 @@ func scenarioDimensions(s string) []string {
 	case "connectivity":
 		return []string{"configuration", "interfaces", "port_channels", "vpc", "macs", "mac_ips", "l2routes", "bgp_evpn", "nve_vnis", "nve_peers", "ospf"}
 	case "maintenance":
-		return []string{"configuration", "interfaces", "port_channels", "vpc", "macs", "cdp", "bgp_evpn", "nve_vnis", "nve_peers", "ospf"}
+		return []string{"configuration", "interfaces", "port_channels", "vpc", "macs", "cdp", "lldp", "bgp_evpn", "nve_vnis", "nve_peers", "ospf"}
 	default:
 		return nil
 	}

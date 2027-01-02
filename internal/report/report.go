@@ -53,7 +53,7 @@ type ruleGroup struct {
 // by rules that could not run.
 func Check(w io.Writer, rep check.Report, opt CheckOptions) error {
 	if opt.Limit <= 0 {
-		opt.Limit = 5
+		opt.Limit = 1
 	}
 	groups := map[assess.RuleID]*ruleGroup{}
 	for _, f := range rep.Findings() {
@@ -77,25 +77,25 @@ func Check(w io.Writer, rep check.Report, opt CheckOptions) error {
 		}
 		p.line("运行状态对比：新增 %d，持续 %d，已恢复 %d，无法比较 %d", counts["new"], counts["persistent"], counts["resolved"], counts["incomparable"])
 	}
+	omitted := 0
 	for _, g := range list {
-		p.line("")
+		if opt.Verbose {
+			p.line("")
+		}
 		p.line("[%s] %s（%s）%d 条", SeverityName(g.severity), g.title, g.rule, len(g.findings))
-		for i, f := range g.findings {
-			if !opt.Verbose && i == opt.Limit {
-				p.line("    … 另有 %d 条，使用 -v 查看全部", len(g.findings)-opt.Limit)
-				break
-			}
+		items := g.findings
+		if !opt.Verbose && len(items) > opt.Limit {
+			omitted += len(items) - opt.Limit
+			items = items[:opt.Limit]
+		}
+		for _, f := range items {
 			p.line("  - %s", describe(f))
 		}
 	}
-	skipped := skippedRules(rep)
-	if len(skipped) > 0 {
-		p.line("")
-		p.line("未运行的规则（证据不完整，不能视为健康）：")
-		for _, s := range skipped {
-			p.line("  - %s", s)
-		}
+	if omitted > 0 {
+		p.line("另有 %d 条发现，使用 -v 查看全部", omitted)
 	}
+	printSkipped(p, skippedRules(rep), opt.Verbose)
 	return p.err
 }
 
@@ -170,4 +170,20 @@ func (p *printer) line(format string, args ...any) {
 		return
 	}
 	_, p.err = fmt.Fprintf(p.w, format+"\n", args...)
+}
+
+func printSkipped(p *printer, skipped []string, verbose bool) {
+	if len(skipped) == 0 {
+		return
+	}
+	p.line("")
+	p.line("未运行的规则（证据不完整，不能视为健康）")
+	const limit = 5
+	for i, item := range skipped {
+		if !verbose && i == limit {
+			p.line("  另有 %d 项，使用 -v 查看全部", len(skipped)-limit)
+			break
+		}
+		p.line("  - %s", item)
+	}
 }

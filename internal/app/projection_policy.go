@@ -15,16 +15,35 @@ import (
 // The digest includes the complete serialized catalog, projection and time
 // horizon. These values come from released binaries, not the rule name alone.
 const (
+	rulesV6  = "fabric.operational.v6"
+	digestV6 = "8a8a02d8b6d696af4c36c445df4754d9965bf611f522dab4044f22a4ee07a854"
 	rulesV4  = "fabric.operational.v4"
 	digestV4 = "92dfb105b187bed0a68104c44ad3f830ecbd646ed26269146861fd7a4151f7c0"
 	rulesV5  = "fabric.operational.v5"
 	digestV5 = "e9a8965f392d65b6eb29929feb205dc9c8236493675ad463ae8237e4683672a0"
 )
 
+// A newer object projection can retain outcomes frozen under older policies.
+// The reverse is unsafe because the required observations may not exist.
+func validProjectionPolicy(version int, digest string) bool {
+	switch digest {
+	case digestV4, digestV5:
+		return version >= 4
+	case digestV6:
+		return version >= 5
+	case operationalDigest:
+		return version == projectionVersion
+	default:
+		return false
+	}
+}
+
 func policyVersion(digest string) string {
 	switch digest {
 	case operationalDigest:
 		return rules
+	case digestV6:
+		return rulesV6
 	case digestV5:
 		return rulesV5
 	case digestV4:
@@ -34,7 +53,7 @@ func policyVersion(digest string) string {
 	}
 }
 
-// Reconstruct the frozen projection-4 catalogs. The different evidence
+// Reconstruct the frozen projection-4 and projection-5 catalogs. The different evidence
 // requirements are guarded by a digest test against each released catalog.
 func policyRules(digest string) []RuleDescriptor {
 	version := policyVersion(digest)
@@ -45,10 +64,21 @@ func policyRules(digest string) []RuleDescriptor {
 	for i := range catalog {
 		d := &catalog[i]
 		d.Version = version
+		if version != rules {
+			if d.ID == string(check.RuleLinkMissing) {
+				d.Title = "意图互联在 CDP 中不可见"
+			}
+			legacy := func(dim string) bool { return dim == "lldp" }
+			d.Dimensions = slices.DeleteFunc(d.Dimensions, legacy)
+			for j := range d.Resources {
+				res := &d.Resources[j]
+				res.Dimensions = slices.DeleteFunc(res.Dimensions, legacy)
+			}
+		}
 		switch {
 		case runtimeOnlyMember(d.ID, digest):
 			d.Dimensions = []string{string(device.DimVPC)}
-		case version != rules && d.ID == string(check.RuleDuplicateIP):
+		case version != rules && version != rulesV6 && d.ID == string(check.RuleDuplicateIP):
 			d.Dimensions = []string{string(device.DimMACIPs)}
 		}
 	}

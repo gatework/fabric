@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -52,6 +53,12 @@ func exit(code int, format string, args ...any) error {
 		}
 	}
 	return &exitError{code: code, msg: fmt.Sprintf(format, args...), cause: errors.Join(causes...)}
+}
+
+// incompleteResult preserves the partial result while giving scripts the
+// same reason a person sees on the terminal.
+func incompleteResult(code, message string) error {
+	return term.WithIssue(&exitError{code: ExitIncomplete, msg: message}, term.Issue{Code: code})
 }
 
 // env abstracts process state for tests.
@@ -157,14 +164,14 @@ func run(ctx context.Context, args []string, e env) (exitCode int) {
 		if cmd.Name() == "impact" && dailyKey(cmd, e) != "" { //nolint:contextcheck // cmd.Context() includes the resolved settings.
 			delete(cmd.Flags().Lookup("intent").Annotations, cobra.BashCompOneRequiredFlag)
 		}
-		if err := cmd.ValidateRequiredFlags(); err != nil {
-			return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
+		if err := requiredOptions(cmd); err != nil {
+			return err
 		}
 		return resolveSnapshots(ctx, cmd, layout, cfg.Network, e.sets, e.operatorNetwork)
 
 	}
 
-	configureShell(root, e, args)
+	configureShell(root, e, args) //nolint:contextcheck // Cobra supplies the execution context to completion via cmd.Context().
 	cmd, err := ncli.Execute(ctx, root)
 	ncli.ConfigureFailure(output, cmd, args, issueFor(err))
 	if writeErr := delivery.Err(); writeErr != nil {
@@ -181,6 +188,7 @@ func configureShell(root *cobra.Command, e env, args []string) {
 	root.SetErr(e.stderr)
 	ncli.Configure(root)
 	configureInvocation(root)
+	configureCompletion(root)
 	// The interactive help accepts an ID. Preserve the published operator schema.
 	if cmd, _, err := root.Find([]string{"diff"}); err == nil {
 		cmd.Flags().Lookup("from").Usage = "旧快照 ID（对比基准）"
@@ -258,7 +266,7 @@ func newRoot(e env) *cobra.Command {
 	collector := newCollect(e)
 	collector.AddCommand(newCollectRoute(e))
 	root.AddCommand(
-		patrol.Command("fabric", app.ReadPatrol, layout), patrol.ReviewCommand("fabric", app.ReadPatrol, layout), newPeers(e), newGateway(e), newRoute(e),
+		newPatrol(layout), patrol.ReviewCommand("fabric", app.ReadPatrol, layout), newPeers(e), newGateway(e), newRoute(e),
 		newParse(e), collector, newCache(e, cachecmd.Command), newCache(e, cachecmd.Snapshots), newCheck(e), newBackup(e), newBaseline(e),
 		newAdopt(e), newIntent(e), newChange(e),
 		newNetwork(e), newTenant(e), newSwitch(e), newPort(e), newAssign(e), newTemplate(e),
@@ -292,5 +300,35 @@ func setDefaultArgs(cmd *cobra.Command) {
 	}
 	for _, child := range cmd.Commands() {
 		setDefaultArgs(child)
+	}
+}
+
+// Preserve the native script for shell redirection and return it as a
+// named artifact when the caller requests a machine document.
+func configureCompletion(root *cobra.Command) {
+	cmd, _, err := root.Find([]string{"completion"})
+	if err != nil || cmd.RunE == nil {
+		return
+	}
+	generate := cmd.RunE
+	cmd.RunE = func(c *cobra.Command, args []string) error {
+		if !jsonRequested(c) {
+			return generate(c, args)
+		}
+		var script strings.Builder
+		if args[0] == "bash" {
+			if ncli.Discover(c.Context(), root, []string{"completion", "bash"}, &script, c.ErrOrStderr()) != 0 {
+				return io.ErrShortWrite
+			}
+		} else {
+			out := c.OutOrStdout()
+			c.SetOut(&script)
+			err := generate(c, args)
+			c.SetOut(out)
+			if err != nil {
+				return err
+			}
+		}
+		return writeJSON(c, map[string]string{"shell": args[0], "script": script.String()})
 	}
 }

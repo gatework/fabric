@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"maps"
@@ -51,15 +52,15 @@ func newTopology(e env) *cobra.Command {
 	var asJSON bool
 	c := &cobra.Command{
 		Use:   "topology",
-		Short: "fabric 拓扑：spine–VTEP 连线图与单机邻居树，逐层验证每条互联（物理/CDP/配置/OSPF）与上行冗余",
-		Long: "未提供意图时只展示 CDP 实测邻居和本地端口状态，预期连线与冗余未知。\n" +
+		Short: "fabric 拓扑：spine–VTEP 连线图与单机邻居树，逐层验证每条互联（物理/邻居/配置/OSPF）与上行冗余",
+		Long: "未提供意图时优先展示 LLDP 邻居，兼容 CDP。双 Spine 区域默认绘制互联图，--all 附端口和问题表。无可用邻居表时按配置推断连接，链路状态与冗余未知。\n" +
 			"提供意图时，画出每个区域的 spine–VTEP 拓扑：两台 spine 为左右母线，每台 VTEP 一行，连线标出两端端口、速率与状态，故障处断开并注明最低失败层与原因；vPC 对用括号标出。\n" +
 			"--switch 以一台交换机为根画出全部邻居：fabric 互联、fabric 内其他交换机（如 border 对、vPC peer）、外部设备与管理网。\n" +
-			"每条互联按 端口状态 → CDP 邻居 → 两端配置 → OSPF 邻接 逐层验证；--detail 列出每个故障的两端详情、原因、影响与处置建议，--all 列出全部互联的逐层结果。",
+			"每条互联按 端口状态 → LLDP/CDP 邻居 → 两端配置 → OSPF 邻接 逐层验证；--detail 列出逐台证据问题及故障的两端详情、原因、影响与处置建议，--all 列出全部互联的逐层结果。",
 		Example: "  fabric topology\n  fabric topology --region sha2 --detail\n  fabric topology --switch SHA2-BDR02",
-		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimCDP, device.DimInterfaces, device.DimOSPF, device.DimBGP, device.DimPortChannels, device.DimVPC}, func(cmd *cobra.Command, _ []string, fleet *inventory.Fleet) error {
+		RunE: ff.query(e, []evidence.Dimension{device.DimConfig, device.DimLLDP, device.DimCDP, device.DimInterfaces, device.DimOSPF, device.DimBGP, device.DimPortChannels, device.DimVPC}, func(cmd *cobra.Command, _ []string, fleet *inventory.Fleet) error {
 			if fleet.Intent == nil {
-				return observedTopology(cmd, e, fleet, asJSON)
+				return observedTopology(cmd, e, fleet, asJSON, view)
 			}
 			if view.sw != "" && region == "" {
 				if sw, err := fleet.Switch(view.sw); err == nil {
@@ -87,10 +88,10 @@ func newTopology(e env) *cobra.Command {
 			}
 			problems := printTopology(cmd, out, audits, view, partial)
 			if mixed {
-				return exit(ExitIncomplete, "运行证据时间跨度超过 5 分钟，请同时刷新互联两端")
+				return incompleteResult("evidence_skewed", "运行证据时间跨度超过 5 分钟，请同时刷新互联两端")
 			}
 			if partial {
-				return exit(ExitIncomplete, "拓扑证据不足，部分互联或上行冗余尚未核实")
+				return incompleteResult("evidence_incomplete", "拓扑证据不足，部分互联或上行冗余尚未核实")
 			}
 			if problems > 0 {
 				return exit(ExitFindings, "")
@@ -101,9 +102,9 @@ func newTopology(e env) *cobra.Command {
 	ff.bindRead(c, false)
 	c.Flags().StringVar(&region, "region", "", "只看一个区域")
 	c.Flags().StringVar(&view.sw, "switch", "", "以一台交换机为根画出它的全部邻居")
-	c.Flags().BoolVar(&view.detail, "detail", false, "列出每个故障的两端详情、原因、影响与处置建议")
-	c.Flags().BoolVar(&view.matrix, "matrix", false, "附 leaf × spine 符号矩阵")
-	c.Flags().BoolVar(&view.all, "all", false, "列出全部互联及逐层结果")
+	c.Flags().BoolVar(&view.detail, "detail", false, "列出逐台证据问题及故障的两端详情、原因、影响与处置建议")
+	c.Flags().BoolVar(&view.matrix, "matrix", false, "附 Leaf × Spine 矩阵，无意图时显示邻接或配置推断数量")
+	c.Flags().BoolVar(&view.all, "all", false, "附端口和问题表，提供意图时列出所有互联的逐层结果")
 	c.Flags().BoolVarP(&view.verbose, "verbose", "v", false, "邻居树中列出管理网邻居")
 	c.Flags().BoolVar(&asJSON, "json", false, "输出 JSON")
 	completeSwitches(e, c, "switch")
@@ -111,7 +112,7 @@ func newTopology(e env) *cobra.Command {
 	return c
 }
 
-func observedTopology(cmd *cobra.Command, e env, f *inventory.Fleet, asJSON bool) error {
+func observedTopology(cmd *cobra.Command, e env, f *inventory.Fleet, asJSON bool, view topologyView) error {
 	if len(f.Switches) == 0 {
 		return ncli.ErrNoData
 	}
@@ -122,9 +123,14 @@ func observedTopology(cmd *cobra.Command, e env, f *inventory.Fleet, asJSON bool
 	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
 	restricted := e.linked || layout.Managed() || cmd.Flags().Changed("select") || cmd.Flags().Changed("exclude") ||
 		cmd.Flags().Changed("region") || root != ""
-	var audits []topology.Audit
+	var audits []observedRegion
 	for _, region := range f.Regions() {
-		audits = append(audits, topology.Observe(region, f.Members(region), restricted))
+		members := f.Members(region)
+		a := observedRegion{Audit: topology.Observe(region, members, restricted)}
+		if asJSON && len(a.Observed) == 0 {
+			a.ConfiguredLinks = configuredLinks(members)
+		}
+		audits = append(audits, a)
 	}
 	if asJSON {
 		if err := ncli.WriteCommandResult(cmd, audits, f.Freshness); err != nil {
@@ -132,21 +138,14 @@ func observedTopology(cmd *cobra.Command, e env, f *inventory.Fleet, asJSON bool
 		}
 	} else {
 		for _, a := range audits {
-			_ = term.Printf(e.stdout, "区域 %s  CDP 实测，预期连线与冗余未知\n", a.Region)
-			_ = term.Printf(e.stdout, "  有 CDP 证据 %d 台，邻接记录 %d 条\n", len(a.Observed), len(a.Neighbors))
-			for _, n := range a.Neighbors {
-				remote := n.Device + " " + n.RemotePort
-				if n.Redacted {
-					remote = "远端身份已隐藏"
-				}
-				_ = term.Printf(e.stdout, "  %s %s (%s) → %s\n", n.Switch, n.Port, n.LocalState, remote)
-			}
-			if len(a.Unobserved) > 0 {
-				_ = term.Printf(e.stdout, "  缺少 CDP 证据 %s\n", strings.Join(a.Unobserved, "、"))
+			members := f.Members(a.Region)
+			printObservedDiagram(e.stdout, a.Audit, members, view)
+			if view.all {
+				printObservedTables(e.stdout, a.Audit, members)
 			}
 		}
 	}
-	return exit(ExitIncomplete, "缺少意图，仅展示 CDP 实测邻接，预期连线与冗余未知")
+	return incompleteResult("intent_missing", "未提供意图，预期连线与冗余未知")
 }
 
 // onlySwitch keeps the links and uplinks of one switch.
@@ -173,6 +172,11 @@ func onlySwitch(audits []topology.Audit, name string) []topology.Audit {
 			continue
 		}
 		a.Links, a.Uplinks = links, ups
+		if d, ok := a.Discovery[name]; ok {
+			a.Discovery = map[string]device.Discovery{name: d}
+		} else {
+			a.Discovery = nil
+		}
 		a.VPCPairs = slices.DeleteFunc(slices.Clone(a.VPCPairs), func(p topology.VPCPair) bool {
 			if !slices.Contains(p.Switches[:], name) {
 				return true
@@ -228,6 +232,11 @@ func degradedTopologySource(f cache.Freshness) bool {
 }
 
 func topologyIncomplete(a topology.Audit) bool {
+	for _, d := range a.Discovery {
+		if len(d.Conflicts) > 0 {
+			return true
+		}
+	}
 	if len(a.Unobserved) > 0 || len(a.Links) == 0 {
 		return true
 	}
@@ -243,7 +252,9 @@ func topologyIncomplete(a topology.Audit) bool {
 func printTopology(cmd *cobra.Command, w io.Writer, audits []topology.Audit, view topologyView, partial bool) int {
 	problems := 0
 	var next []string
+	var firstFault string
 	for _, a := range audits {
+		printDiscoveryConflicts(w, a)
 		faults, risk := a.Faults(), a.AtRisk()
 		asym := a.Asymmetric()
 		problems += len(faults) + len(risk) + len(a.Unobserved) + len(asym)
@@ -271,7 +282,9 @@ func printTopology(cmd *cobra.Command, w io.Writer, audits []topology.Audit, vie
 		}
 		_ = term.Printf(w, "\n")
 		for _, c := range faults {
-			next = appendUnique(next, nextCommand(cmd, "switch show", vtepEnd(a, c)))
+			name := vtepEnd(a, c)
+			firstFault = cmp.Or(firstFault, name)
+			next = appendUnique(next, nextCommand(cmd, "switch show", name))
 		}
 	}
 	if w == nil {
@@ -285,12 +298,12 @@ func printTopology(cmd *cobra.Command, w io.Writer, audits []topology.Audit, vie
 		if !view.detail {
 			args := []string{"--detail"}
 			if region, _ := cmd.Flags().GetString("region"); region != "" {
-				args = append(args, "--fabric", region)
+				args = append(args, "--region", region)
 			}
-			next = append(next, nextCommand(cmd, "topology", args...)+"（故障详情与处置建议）")
+			next = append(next, nextCommand(cmd, "topology", args...))
 		}
-		next = append(next, nextCommand(cmd, "topology", "--switch", "SWITCH")+"（单机邻居树）")
-		_ = term.Printf(w, "下一步：%s\n", strings.Join(next, " · "))
+		next = append(next, nextCommand(cmd, "topology", "--switch", firstFault))
+		printNextCommands(w, next...)
 	}
 	return problems
 }
@@ -390,7 +403,7 @@ func appendUnique(list []string, s string) []string {
 }
 
 func printLinks(w io.Writer, a topology.Audit, local string) {
-	t := term.NewTable("本端", "层", "地址", "状态", "速率", "MTU", "对端", "对端地址", "对端状态", "物理", "邻居", "配置", "路由", "说明")
+	t := newTopologyTable("本端", "层", "地址", "状态", "速率", "MTU", "对端", "对端地址", "对端状态", "物理", "邻居", "配置", "路由", "说明")
 	for _, c := range a.Links {
 		x, y := c.Ends[0], c.Ends[1]
 		if local != "" && y.Switch == local {
@@ -406,7 +419,7 @@ func printLinks(w io.Writer, a topology.Audit, local string) {
 			verdictMark(c.Probe(topology.LayerConfig).Verdict), verdictMark(c.Probe(topology.LayerRouting).Verdict), note)
 	}
 	_ = term.Printf(w, "  互联明细：\n")
-	renderIndented(w, t, "    ")
+	t.render(w, "    ")
 }
 
 func endState(x topology.End) string {
@@ -427,9 +440,10 @@ func mtu(n int) string {
 }
 
 func printMatrix(w io.Writer, a topology.Audit) {
+	links := uplinkIndex(a)
 	header := append([]string{"VTEP"}, a.Spines...)
 	header = append(header, "上行", "冗余")
-	t := term.NewTable(header...)
+	t := newTopologyTable(header...)
 	ups := map[string]topology.Uplinks{}
 	for _, u := range a.Uplinks {
 		ups[u.Switch] = u
@@ -438,14 +452,14 @@ func printMatrix(w io.Writer, a topology.Audit) {
 		row := []string{v}
 		for _, sp := range a.Spines {
 			st, ok := a.Cells[v+"|"+sp]
-			row = append(row, cell(st, ok))
+			row = append(row, cell(st, ok, links[uplinkKey{v, sp}]))
 		}
 		u := ups[v]
 		row = append(row, fmt.Sprintf("%d/%d", u.Healthy, u.Declared), u.Redundancy.String())
 		t.Add(row...)
 	}
-	_ = term.Printf(w, "  leaf × spine 矩阵（✓ 正常  ✗ 缺失  ≠ 错接  + 未声明  ? 未知  · 无互联）：\n")
-	renderIndented(w, t, "    ")
+	_ = term.Printf(w, "  leaf × spine 矩阵（✓ 逐层通过  ✗ 缺失或故障  ≠ 错接  + 未声明  ? 未知  · 无互联）：\n")
+	t.render(w, "    ")
 }
 
 func renderIndented(w io.Writer, t *term.Table, indent string) {
@@ -456,11 +470,21 @@ func renderIndented(w io.Writer, t *term.Table, indent string) {
 	}
 }
 
-func cell(s topology.State, ok bool) string {
+func cell(s topology.State, ok bool, links []topology.LinkCheck) string {
 	switch {
 	case !ok:
 		return "·"
-	case s == topology.StateOK:
+	case s == topology.StateOK || s == topology.StateUnknown:
+		unknown := len(links) == 0 || s == topology.StateUnknown
+		for _, link := range links {
+			if link.Diagnosis != nil {
+				return "✗"
+			}
+			unknown = unknown || !link.Healthy()
+		}
+		if unknown {
+			return "?"
+		}
 		return "✓"
 	case s == topology.StateMissing:
 		return "✗"

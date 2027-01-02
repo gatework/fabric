@@ -42,6 +42,9 @@ func TestSwitchShow(t *testing.T) {
 	if code != ExitOK {
 		t.Fatalf("code %d\n%s\n%s", code, out, errb)
 	}
+	if strings.Contains(out, " · fabric ") || strings.Contains(out, "MAC_OR_IP") {
+		t.Errorf("unusable follow-up: %s", out)
+	}
 	for _, want := range []string{"DC1-LEF01", "健康：", "发现", "下一步：fabric topology --switch DC1-LEF01"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("switch show lacks %q:\n%s", want, out)
@@ -87,11 +90,11 @@ func TestStatusReportsMissingInventoryWithinSelector(t *testing.T) {
 	t.Parallel()
 	snap := snapshotDir(t)
 	code, out, errb := runCLI(t, "status", "<capture>", snap, "--intent", testIntent, "--region", "dc1", "-v")
-	if code != ExitOK || !strings.Contains(out, "DC1-BDR01") {
+	if code != ExitIncomplete || !strings.Contains(out, "DC1-BDR01") {
 		t.Fatalf("missing inventory entry: %d %s %s", code, out, errb)
 	}
 	code, out, errb = runCLI(t, "status", "<capture>", snap, "--intent", testIntent, "--select", "role=leaf", "-v")
-	if code != ExitOK || strings.Contains(out, "DC1-BDR01") || !strings.Contains(out, "DC1-LEF01") {
+	if code != ExitIncomplete || strings.Contains(out, "DC1-BDR01") || !strings.Contains(out, "DC1-LEF01") {
 		t.Fatalf("role scope: %d %s %s", code, out, errb)
 	}
 }

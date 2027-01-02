@@ -215,3 +215,11 @@ func showBindingCoverage(w io.Writer, res endpoint.GroupedResult, f *inventory.F
 		_ = term.Printf(w, "\n")
 	}
 }
+
+// Keep each follow-up on its own line so copying it cannot add another
+// command or a description to the last argument.
+func printNextCommands(w io.Writer, commands ...string) {
+	if len(commands) > 0 {
+		_ = term.Printf(w, "下一步：%s\n", strings.Join(commands, "\n        "))
+	}
+}

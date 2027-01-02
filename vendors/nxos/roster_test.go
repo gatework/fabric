@@ -20,7 +20,7 @@ func rosterOutputs(tb testing.TB) map[string]string {
 		device.DimOSPF: "ospf.txt", device.DimVPC: "vpc.txt",
 		device.DimInterfaces: "interfaces.txt", device.DimPortChannels: "port_channels.txt",
 		device.DimMACs: "macs.txt", device.DimL2Routes: "l2routes.txt",
-		device.DimMACIPs: "macip_new.txt", device.DimCDP: "cdp.txt",
+		device.DimMACIPs: "macip_new.txt", device.DimCDP: "cdp.txt", device.DimLLDP: "lldp.txt",
 	}
 	out := make(map[string]string, len(fixtures))
 	for _, probe := range nxos.Probes() {

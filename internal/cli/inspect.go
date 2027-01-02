@@ -27,7 +27,7 @@ func newSwitchShow(e env) *cobra.Command {
 		Use:               "show 交换机名",
 		Short:             "单台交换机全景：健康评分、上行与互联、控制面会话、vPC 与聚合、本机发现",
 		Example:           "  fabric switch show SHA2-BDR02\n  fabric switch show SHA2-BDR02 --json",
-		Args:              cobra.ExactArgs(1),
+		Args:              exactOperands(1),
 		ValidArgsFunction: switchArg(e),
 		RunE: ff.query(e, nil, func(cmd *cobra.Command, args []string, fleet *inventory.Fleet) error {
 			base, err := bootstrap.ReadBaseline(cmd.Context(), basePath)
@@ -77,8 +77,7 @@ func printSwitchDetail(cmd *cobra.Command, w io.Writer, d assure.SwitchDetail, v
 	if len(d.Findings) > 0 {
 		next = append(next, nextCommand(cmd, "check", "--switch", sw.Name, "-v"))
 	}
-	next = append(next, nextCommand(cmd, "locate", "MAC_OR_IP"))
-	_ = term.Printf(w, "\n下一步：%s\n", strings.Join(next, " · "))
+	printNextCommands(w, next...)
 }
 
 func printUplinks(w io.Writer, d assure.SwitchDetail, verbose bool) {

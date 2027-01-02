@@ -111,14 +111,15 @@ type EvidenceRef struct {
 
 // Finding separates rule verdicts from changes relative to earlier evidence.
 type Finding struct {
-	Historical  string    `json:"historical_transition,omitempty"`
-	Rule        string    `json:"rule_id"`
-	Subject     ObjectRef `json:"subject"`
-	Severity    string    `json:"severity"`
-	Verdict     string    `json:"verdict"`
-	EvidenceIDs []string  `json:"evidence_ids"`
-	Transition  string    `json:"transition,omitempty"`
-	Reason      string    `json:"reason,omitempty"`
+	DisplayDevice string    `json:"-"` // Authorized workflow label for terminal output only.
+	Historical    string    `json:"historical_transition,omitempty"`
+	Rule          string    `json:"rule_id"`
+	Subject       ObjectRef `json:"subject"`
+	Severity      string    `json:"severity"`
+	Verdict       string    `json:"verdict"`
+	EvidenceIDs   []string  `json:"evidence_ids"`
+	Transition    string    `json:"transition,omitempty"`
+	Reason        string    `json:"reason,omitempty"`
 }
 
 // Gap describes evidence that is missing or inadequate for a conclusion.
