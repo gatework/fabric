@@ -19,11 +19,12 @@ import (
 func workflowDimensions(task string) []evidence.Dimension {
 	switch task {
 	case "impact":
-		return MaintenanceDimensions()
+		return slices.DeleteFunc(MaintenanceDimensions(), func(d evidence.Dimension) bool { return d == device.DimLLDP })
 	case "locate":
 		return LocateDimensions()
 	case "peers":
-		return assure.SelectedPeerDimensions("", "")
+		// Count one discovery requirement even when both tables were collected.
+		return slices.DeleteFunc(assure.PeerDimensions(), func(d evidence.Dimension) bool { return d == device.DimLLDP })
 	case "gateway":
 		return assure.GatewayDimensions()
 	default:
@@ -34,7 +35,7 @@ func workflowDimensions(task string) []evidence.Dimension {
 // Keep the complete list outside the bounded evidence sample. Only known
 // probes can become a preview. Configuration is always a prerequisite.
 func (r *reader) needProbe(subject, dimension string) {
-	if r.refreshGaps == nil || subject == "" || !slices.Contains(device.Dimensions(), evidence.Dimension(dimension)) {
+	if r.refreshGaps == nil || subject == "" || dimension != "lldp" && !slices.Contains(device.Dimensions(), evidence.Dimension(dimension)) {
 		return
 	}
 	dims := r.refreshGaps[subject]
@@ -57,7 +58,11 @@ func (w *WorkflowResult) checkEvidence(ctx context.Context, db *sql.DB, r *reade
 		}
 	}
 	dims := workflowDimensions(q.Task)
-	raw, _ := json.Marshal(dims)
+	queryDims := dims
+	if slices.Contains(dims, device.DimCDP) {
+		queryDims = append(slices.Clone(dims), device.DimLLDP)
+	}
+	raw, _ := json.Marshal(queryDims)
 	before := ""
 	if canCompare {
 		before = q.Previous
@@ -71,21 +76,62 @@ func (w *WorkflowResult) checkEvidence(ctx context.Context, db *sql.DB, r *reade
 	}
 	defer rows.Close()
 	a := workflowAssessment{canCompare: canCompare, missingPrior: w.Verification.ComparisonReason == "previous_incomplete", oldest: make(map[string]time.Time, len(r.keys))}
+	neighbors := make(map[string]neighborProof)
 	for rows.Next() {
 		var k, d, quality, clock, prior, previous string
 		if err := rows.Scan(&k, &d, &quality, &clock, &prior, &previous); err != nil {
 			return err
+		}
+		if d == "lldp" || d == "cdp" {
+			p := neighborProof{d, quality, clock, prior, previous}
+			if prev, ok := neighbors[k]; !ok || p.prefer(prev, r.now) {
+				neighbors[k] = p
+			}
+			continue
 		}
 		a.observe(r, k, d, quality, clock, prior, previous)
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	for _, k := range slices.Sorted(maps.Keys(neighbors)) {
+		p := neighbors[k]
+		// Projection 4/5 did not index LLDP. Use a verified raw proof for
+		// current state only, without attributing a CDP history to it.
+		if p.dim == "cdp" && !p.fresh(r.now) {
+			for _, t := range r.taskProofs[r.deviceID(k)] {
+				if t.dim == device.DimLLDP && t.proof.quality == "complete" {
+					p = neighborProof{dim: "lldp", quality: t.proof.quality, clock: t.proof.at.Format(time.RFC3339Nano)}
+					break
+				}
+			}
+		}
+		a.observe(r, k, p.dim, p.quality, p.clock, p.prior, p.previous)
+	}
 	if err := a.checkChanges(ctx, q, r, dims); err != nil {
 		return err
 	}
 	w.applyAssessment(r, q, a, len(dims))
 	return nil
+}
+
+type neighborProof struct {
+	dim, quality, clock, prior, previous string
+}
+
+func (p neighborProof) fresh(now time.Time) bool {
+	at, err := time.Parse(time.RFC3339Nano, p.clock)
+	return p.quality == "complete" && err == nil && !at.After(now) && now.Sub(at) <= riskMaxAge
+}
+
+func (p neighborProof) prefer(other neighborProof, now time.Time) bool {
+	if fresh := p.fresh(now); fresh != other.fresh(now) {
+		return fresh
+	}
+	if complete := p.quality == "complete"; complete != (other.quality == "complete") {
+		return complete
+	}
+	return p.dim == "lldp"
 }
 
 type workflowAssessment struct {

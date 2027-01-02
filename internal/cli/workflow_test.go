@@ -70,3 +70,40 @@ func TestDailyFiltersPreserveScope(t *testing.T) {
 		})
 	}
 }
+
+func TestDailyTextAndFollowUp(t *testing.T) {
+	t.Parallel()
+	for _, args := range [][]string{{"--offline"}, {"--offline", "--format", "text"}, {"--json=false"}, {"--json"}, {"--format", "json"}} {
+		cmd, _, err := OperatorCommands().Find([]string{"status"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd.SetContext(t.Context())
+		if err := cmd.ParseFlags(args); err != nil {
+			t.Fatal(err)
+		}
+		if !dailyEligible(cmd, env{}) {
+			t.Fatalf("format changed evidence selection: %v", args)
+		}
+		follow := workflowFollowUp(cmd, app.WorkflowScope{Environment: "lab"}, "fabric.workflow", map[string]any{"context_ref": "pinned", "cursor": "next"})
+		next, _, err := cmd.Root().Find([]string{"workflow"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := next.ParseFlags(strings.Fields(follow)[2:]); err != nil {
+			t.Fatalf("%s: %v", follow, err)
+		}
+		if ref, _ := next.Flags().GetString("context-ref"); ref != "pinned" {
+			t.Fatal(follow)
+		}
+	}
+}
+
+func TestGroupGapsKeepsReasonsAndDetails(t *testing.T) {
+	t.Parallel()
+	gaps := []app.Gap{{Code: "missing", Dimension: "lldp", Subject: "leaf1"}, {Code: "missing", Dimension: "lldp", Subject: "leaf2"}, {Code: "missing", Dimension: "lldp", Subject: "leaf3", Reason: "stale"}}
+	summary := groupGaps(gaps, false)
+	if len(summary) != 2 || !strings.Contains(summary[0].Subject, "2 项") || summary[1].Subject != "leaf3" || groupGaps(gaps, true)[0].Subject != "leaf1" {
+		t.Fatal(summary, gaps)
+	}
+}

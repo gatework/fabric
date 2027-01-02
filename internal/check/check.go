@@ -201,7 +201,15 @@ func (a *Assessor) Fabric(ctx context.Context, f *Fabric) (assess.Assessment, er
 // Switch assesses one switch with the switch catalog. It is safe to call
 // concurrently.
 func (a *Assessor) Switch(ctx context.Context, sw *device.Switch) (assess.Assessment, error) {
-	result, err := a.switches.Run(ctx, sw, sw.Coverage)
+	// The legacy scale requirement represents one complete discovery table.
+	// Only the assessment gate uses this alias. Observations keep their protocol.
+	cov := sw.Coverage
+	if len(sw.Discovery().Conflicts) > 0 {
+		cov = cov.With(device.DimCDP, evidence.StatusPartial)
+	} else if sw.Has(device.DimLLDP) {
+		cov = cov.With(device.DimCDP, evidence.StatusComplete)
+	}
+	result, err := a.switches.Run(ctx, sw, cov)
 	if err == nil && sw.Configured() && sw.Has(device.DimVPC) && (sw.State.VPC != nil || sw.Config.VPC != nil) {
 		// Retain observed faults. An unproven binding cannot support a
 		// positive member verdict, even if every decoded row is up.

@@ -92,7 +92,7 @@ func (r *reader) selectMembers(ctx context.Context, db *sql.DB) error {
 		return errNotIndexed
 	}
 	var version int
-	err := db.QueryRowContext(ctx, `SELECT evaluation_id,member_count,gap_count,digest,version FROM fabric_batches JOIN collections USING(collection_id) JOIN collection_hash USING(collection_id) WHERE module='fabric' AND collection_id=? AND version IN (4,?)`, r.q.Collection, projectionVersion).Scan(&r.page.Evaluation, &r.memberCount, &r.gapCount, &r.digest, &version)
+	err := db.QueryRowContext(ctx, `SELECT evaluation_id,member_count,gap_count,digest,version FROM fabric_batches JOIN collections USING(collection_id) JOIN collection_hash USING(collection_id) WHERE module='fabric' AND collection_id=? AND version IN (4,5,?)`, r.q.Collection, projectionVersion).Scan(&r.page.Evaluation, &r.memberCount, &r.gapCount, &r.digest, &version)
 	if errors.Is(err, sql.ErrNoRows) {
 		return errNotIndexed
 	}
@@ -124,7 +124,7 @@ func (r *reader) selectMembers(ctx context.Context, db *sql.DB) error {
 }
 
 func (r *reader) selectEvaluation(ctx context.Context, db *sql.DB, version int) error {
-	if version == projectionVersion {
+	if version >= 5 {
 		// Select identity, validation state and cursor generation in one
 		// lookup. Older archives have no page generations.
 		var dirty bool
@@ -153,7 +153,7 @@ func (r *reader) selectEvaluation(ctx context.Context, db *sql.DB, version int) 
 			return err
 		}
 	}
-	if policyVersion(r.policy) == "" || version == 4 && r.policy == operationalDigest {
+	if !validProjectionPolicy(version, r.policy) {
 		return environment.ErrReplayUnavailable
 	}
 	r.page.Policy = r.policy
@@ -371,7 +371,7 @@ func (r *reader) selection() any {
 func (r *reader) coverage(ctx context.Context, db *sql.DB) error {
 	dimensions := map[string][]string{
 		"bgp.peer": {"bgp_evpn"}, "ospf.neighbor": {"ospf"}, "interface.inspect": {"interfaces"}, "portchannel.inspect": {"port_channels"},
-		"capacity.inspect": {"configuration", "interfaces", "cdp", "port_channels", "macs", "nve_peers"},
+		"capacity.inspect": {"configuration", "interfaces", "cdp", "lldp", "port_channels", "macs", "nve_peers"},
 		"nve.peer":         {"nve_peers"}, "vpc.inspect": {"configuration", "vpc", "port_channels"},
 		"segment.inspect": {"configuration", "nve_vnis"}, "endpoint.attachments": {"configuration", "macs", "nve_vnis", "vpc"},
 		"evpn.route": {"l2routes", "mac_ips", "configuration", "nve_vnis"}, "change.preview": {"configuration"},

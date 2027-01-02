@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/gatework/netops/v2/cache"
@@ -74,6 +75,17 @@ func ReadObservation(ctx context.Context, d nd.Device, dims []evidence.Dimension
 		return o, errors.Join(err, failure.New(failure.CodeIncomplete, "fabric: configuration"))
 	}
 	runtime := nxos.EffectiveProbes(sw.Config, dims)[1:]
+	// Topology accepts either protocol. Only the selected table contributes
+	// freshness and coverage, so an absent alternative cannot fail the read.
+	if dims == nil || slices.Contains(dims, device.DimLLDP) && slices.Contains(dims, device.DimCDP) {
+		if dims == nil {
+			runtime = nxos.EffectiveProbes(sw.Config, append(device.Dimensions(), device.DimLLDP))[1:]
+		}
+		preferred := neighborProtocol(ctx, req, sw.Config)
+		runtime = slices.DeleteFunc(runtime, func(p nxos.Probe) bool {
+			return (p.Dimension == device.DimLLDP || p.Dimension == device.DimCDP) && preferred != "" && p.Dimension != preferred
+		})
+	}
 	if len(runtime) != 0 {
 		// Only this invocation's successful, identity-bound configuration
 		// can witness an empty bundle table. Never promote a fallback.
@@ -85,6 +97,46 @@ func ReadObservation(ctx context.Context, d nd.Device, dims []evidence.Dimension
 		err = errors.Join(err, o.read(ctx, req, runtime, witness))
 	}
 	return o, errors.Join(err, ctx.Err())
+}
+
+// Offline stores can contain a different protocol than today's feature
+// configuration. Check only the requested neighbor tables via NetOps.
+func neighborProtocol(ctx context.Context, req ops.RefreshRequest, cfg *device.Config) evidence.Dimension {
+	if req.Policy.Mode == cache.ModeOffline {
+		var historical, fresh evidence.Dimension
+		for _, dim := range []evidence.Dimension{device.DimLLDP, device.DimCDP} {
+			command, err := (nxos.Profile{}).Command(dim)
+			if err != nil {
+				continue
+			}
+			var candidate Observation
+			readErr := candidate.read(ctx, req, []nxos.Probe{{Dimension: dim, Command: command}}, nil)
+			answer, ok := candidate.Capture.Answer(command)
+			if !ok || !nxos.UsableOutput(answer) {
+				continue
+			}
+			var sw device.Switch
+			nxos.Observe(ctx, &sw, dim, nxos.Text(ctx, answer))
+			if !sw.Has(dim) {
+				continue
+			}
+			if readErr == nil && len(candidate.Freshness.Stale) == 0 && !FailedReceipt(candidate.Freshness.Receipt) {
+				if fresh != "" {
+					return ""
+				}
+				fresh = dim
+				continue
+			}
+			historical = cmp.Or(historical, dim)
+		}
+		if fresh != "" {
+			return fresh
+		}
+		if historical != "" {
+			return historical
+		}
+	}
+	return nxos.DiscoveryDimension(cfg)
 }
 
 // read appends one phase's chosen command answers and the shared receipt.

@@ -50,3 +50,21 @@ func ExampleConflicts() {
 	// 区域 dc1：
 	//   - networks[100]：VNI 不一致（采用 10100）；涉及 LEF03
 }
+
+func TestCompactCheckKeepsRuleCounts(t *testing.T) {
+	t.Parallel()
+	rep := check.Report{Switches: map[string]assess.Assessment{"example": {Findings: []assess.Finding{
+		{Rule: "fabric.a", Title: "示例", Severity: assess.SeverityHigh, Detail: "实例一"},
+		{Rule: "fabric.a", Title: "示例", Severity: assess.SeverityHigh, Detail: "实例二"},
+	}}}}
+	for i, verbose := range []bool{false, true} {
+		var buf bytes.Buffer
+		if err := report.Check(&buf, rep, report.CheckOptions{Verbose: verbose}); err != nil {
+			t.Fatal(err)
+		}
+		out := buf.String()
+		if !strings.Contains(out, "（fabric.a）2 条") || strings.Count(out, "实例") != 1+i || strings.Contains(out, "使用 -v") == verbose {
+			t.Fatal(out)
+		}
+	}
+}

@@ -1,14 +1,17 @@
 package cli
 
 import (
+	"cmp"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/gatework/netops/v2/term"
 
+	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/topology"
 )
 
@@ -55,20 +58,17 @@ func linkGlyph(c topology.LinkCheck, bgp topology.Session, full string) string {
 		return center("≠ 错接", "╌", lineWidth)
 	case c.Diagnosis != nil && c.State != topology.StateUndeclared:
 		return center("✗ "+c.Diagnosis.Fault.String(), "╌", lineWidth)
-	case c.State == topology.StateUnknown:
+	case c.State == topology.StateUndeclared:
+		return center("+ 未声明", "┄", lineWidth)
+	case !c.Healthy():
 		return center("?", "┄", lineWidth)
 	}
-	speed := bareSpeed(c.Ends[0].Speed)
-	if speed == "" {
-		speed = bareSpeed(c.Ends[1].Speed)
-	}
+	speed := cmp.Or(bareSpeed(c.Ends[0].Speed), bareSpeed(c.Ends[1].Speed))
 	label := speed
 	if bgp.Verdict == topology.VerdictFail {
 		label = "⚠ BGP"
 	}
-	if c.State == topology.StateUndeclared {
-		label = "+ " + speed
-	}
+
 	fill := "━"
 	if speed != "" && full != "" && speed != full {
 		fill = "─"
@@ -93,20 +93,30 @@ func fullSpeed(a topology.Audit) string {
 	return best
 }
 
-// between returns the links of a VTEP to a spine, the VTEP end first.
-func between(a topology.Audit, vtep, spine string) []topology.LinkCheck {
-	var out []topology.LinkCheck
+// Index the parallel uplinks once instead of scanning the entire region
+// for each cell. Orient copies towards the spine without modifying the audit.
+type uplinkKey struct{ leaf, spine string }
+
+func uplinkIndex(a topology.Audit) map[uplinkKey][]topology.LinkCheck {
+	spines := make(map[string]bool, len(a.Spines))
+	for _, sp := range a.Spines {
+		spines[sp] = true
+	}
+	index := make(map[uplinkKey][]topology.LinkCheck, len(a.Links))
 	for _, c := range a.Links {
-		switch {
-		case c.A.Switch == vtep && c.B.Switch == spine:
-			out = append(out, c)
-		case c.B.Switch == vtep && c.A.Switch == spine:
+		if spines[c.A.Switch] {
 			c.A, c.B = c.B, c.A
 			c.Ends[0], c.Ends[1] = c.Ends[1], c.Ends[0]
-			out = append(out, c)
 		}
+		k := uplinkKey{c.A.Switch, c.B.Switch}
+		index[k] = append(index[k], c)
 	}
-	return out
+	for links := range maps.Values(index) {
+		slices.SortFunc(links, func(x, y topology.LinkCheck) int {
+			return cmp.Or(device.ComparePorts(x.A.Interface, y.A.Interface), device.ComparePorts(x.B.Interface, y.B.Interface))
+		})
+	}
+	return index
 }
 
 func sessionTo(u topology.Uplinks, spine string) topology.Session {
@@ -136,10 +146,10 @@ func shortCause(c topology.LinkCheck) string {
 		}
 		return d.Cause
 	case topology.LayerNeighbor:
-		if c.State == topology.StateMiscabled {
+		if c.State == topology.StateMiscabled || c.State == topology.StateUndeclared {
 			return c.Detail
 		}
-		return "端口 up，CDP 不可见"
+		return d.Cause
 	case topology.LayerRouting:
 		return "OSPF 未 FULL"
 	case topology.LayerConfig:
@@ -177,13 +187,24 @@ func printRegionDiagram(w io.Writer, a topology.Audit) {
 	}
 	head := fmt.Sprintf("%s（下联 %d/%d）", d.left, loads[d.left].Healthy, loads[d.left].Declared)
 	tail := fmt.Sprintf("%s（下联 %d/%d）", d.right, loads[d.right].Healthy, loads[d.right].Declared)
-	_ = term.Printf(w, "  %s%s\n", pad(head, bodyW+2-term.Width(tail)), tail)
-	_ = term.Printf(w, "  ┃%s┃\n", strings.Repeat(" ", bodyW))
-	for _, v := range a.VTEPs {
-		_ = term.Printf(w, "%s\n", d.row(v))
-	}
-	_ = term.Printf(w, "  ┃%s┃\n", strings.Repeat(" ", bodyW))
+	links := uplinkIndex(a)
+	printBuses(w, head, tail, bodyW, func() {
+		for _, v := range a.VTEPs {
+			left, right := links[uplinkKey{v, d.left}], links[uplinkKey{v, d.right}]
+			for i := range max(1, len(left), len(right)) {
+				_ = term.Printf(w, "%s\n", d.row(v, i, left, right))
+			}
+		}
+	})
 	printLegend(w, d.full)
+}
+
+func printBuses(w io.Writer, head, tail string, bodyW int, rows func()) {
+	_ = term.Printf(w, "  %s%s\n", pad(head, bodyW+2-term.Width(tail)), tail)
+	rail := strings.Repeat(" ", bodyW)
+	_ = term.Printf(w, "  ┃%s┃\n", rail)
+	rows()
+	_ = term.Printf(w, "  ┃%s┃\n", rail)
 }
 
 type regionDiagram struct {
@@ -196,12 +217,11 @@ type regionDiagram struct {
 
 // side draws a VTEP's link to one spine; mirrored puts the spine on the
 // right. It returns the drawing, the bus glyph and the fault note.
-func (d regionDiagram) side(v, spine string, mirrored bool) (draw, bus, note string) {
-	links := between(d.a, v, spine)
-	if len(links) == 0 {
+func (d regionDiagram) side(v, spine string, links []topology.LinkCheck, i int, mirrored bool) (draw, bus, note string) {
+	if i >= len(links) {
 		return strings.Repeat(" ", sideWidth), "┃", ""
 	}
-	c := links[0]
+	c := links[i]
 	glyph := linkGlyph(c, sessionTo(d.ups[v], spine), d.full)
 	if mirrored {
 		draw = padLeft(shortPort(c.A.Interface), diagramPortW) + " " + glyph + " " + pad(shortPort(c.B.Interface), diagramPortW)
@@ -212,30 +232,36 @@ func (d regionDiagram) side(v, spine string, mirrored bool) (draw, bus, note str
 	}
 	if c.Diagnosis != nil {
 		note = spine + "：" + shortCause(c)
+	} else if !c.Healthy() && c.Detail != "" {
+		note = spine + "：" + c.Detail
 	}
 	return draw, bus, note
 }
 
-func (d regionDiagram) row(v string) string {
+func (d regionDiagram) row(v string, i int, left, right []topology.LinkCheck) string {
 	u := d.ups[v]
-	lc, lbus, lnote := d.side(v, d.left, false)
-	rc, rbus, rnote := d.side(v, d.right, true)
+	lc, lbus, lnote := d.side(v, d.left, left, i, false)
+	rc, rbus, rnote := d.side(v, d.right, right, i, true)
 	var notes []string
 	for _, n := range []string{lnote, rnote} {
 		if n != "" {
 			notes = append(notes, n)
 		}
 	}
-	switch {
-	case u.Redundancy == topology.RedundancyUnknown && slices.Contains(d.a.Unobserved, v):
-		notes = append(notes, "无快照")
-	case u.Redundancy.AtRisk():
-		notes = append(notes, u.Redundancy.String())
+	name, mark := "└─", ""
+	if i == 0 {
+		name, mark = v, vpcMark(d.a, v)
+		switch {
+		case u.Redundancy == topology.RedundancyUnknown && slices.Contains(d.a.Unobserved, v):
+			notes = append(notes, "无快照")
+		case u.Redundancy.AtRisk():
+			notes = append(notes, u.Redundancy.String())
+		}
+		if u.Asymmetric() {
+			notes = append(notes, "速率不对称 "+strings.Join(u.Speeds, "/"))
+		}
 	}
-	if u.Asymmetric() {
-		notes = append(notes, "速率不对称 "+strings.Join(u.Speeds, "/"))
-	}
-	line := strings.TrimRight(fmt.Sprintf("  %s%s  %s  %s%s %s", lbus, lc, pad(v, d.nameW), rc, rbus, vpcMark(d.a, v)), " ")
+	line := strings.TrimRight(fmt.Sprintf("  %s%s  %s  %s%s %s", lbus, lc, pad(name, d.nameW), rc, rbus, mark), " ")
 	if len(notes) > 0 {
 		line += "   ← " + strings.Join(notes, "；")
 	}
@@ -265,6 +291,7 @@ func vpcMark(a topology.Audit, v string) string {
 // printRegionList is the fallback for regions without exactly two
 // spines: one line per VTEP with an entry per spine.
 func printRegionList(w io.Writer, a topology.Audit) {
+	links := uplinkIndex(a)
 	full := fullSpeed(a)
 	ups := map[string]topology.Uplinks{}
 	for _, u := range a.Uplinks {
@@ -273,7 +300,7 @@ func printRegionList(w io.Writer, a topology.Audit) {
 	for _, v := range a.VTEPs {
 		var parts []string
 		for _, sp := range a.Spines {
-			for _, c := range between(a, v, sp) {
+			for _, c := range links[uplinkKey{v, sp}] {
 				parts = append(parts, shortPort(c.A.Interface)+" "+linkGlyph(c, sessionTo(ups[v], sp), full)+" "+sp+" "+shortPort(c.B.Interface))
 			}
 		}
@@ -326,8 +353,8 @@ func okWord(ok bool) string {
 	return "异常"
 }
 
-// printSwitchTree draws one switch and everything CDP and the intent
-// connect it to: fabric links (also those CDP no longer sees), the vPC
+// printSwitchTree draws one switch and everything LLDP/CDP and the intent
+// connect it to: fabric links (also those LLDP/CDP no longer sees), the vPC
 // peer, the other fabric switches, external devices and the management
 // segment.
 func printSwitchTree(w io.Writer, a topology.Audit, sw string, verbose bool) {
@@ -432,7 +459,10 @@ func (t *switchTree) neighbors(verbose bool) {
 			continue
 		}
 		fill, label := "─", bareSpeed(n.Speed)
-		if !n.Up && n.Speed != "" {
+		switch n.LocalState {
+		case "unknown":
+			fill, label = "┄", "?"
+		case "down":
 			fill, label = "╌", "down"
 		}
 		note := n.Platform
@@ -440,10 +470,10 @@ func (t *switchTree) neighbors(verbose bool) {
 			note = strings.TrimSpace(shortPort(n.Bundle) + " 成员 · " + note)
 		}
 		t.branches = append(t.branches, branch{shortPort(n.Port), center(label, fill, lineWidth),
-			n.Device + " " + shortPort(n.RemotePort), n.Kind.String(), note})
+			cmp.Or(n.Device, n.Chassis, "身份未知") + " " + shortPort(n.RemotePort), n.Kind.String(), note})
 	}
 	if mgmt > 0 {
-		t.branches = append(t.branches, branch{"mgmt0", strings.Repeat(" ", lineWidth), fmt.Sprintf("%d 个 CDP 邻居", mgmt), "管理网", "-v 列出"})
+		t.branches = append(t.branches, branch{"mgmt0", strings.Repeat(" ", lineWidth), fmt.Sprintf("%d 个 LLDP/CDP 邻居", mgmt), "管理网", "-v 列出"})
 	}
 }
 
@@ -464,7 +494,7 @@ func (t *switchTree) head() string {
 
 func (t *switchTree) render(w io.Writer) {
 	if len(t.branches) == 0 {
-		_ = term.Printf(w, "  └── 没有 CDP 邻居，也没有声明的 fabric 互联\n")
+		_ = term.Printf(w, "  └── 没有 LLDP/CDP 邻居，也没有声明的 fabric 互联\n")
 		return
 	}
 	portW, farW, kindW, glyphW := 7, 10, 8, lineWidth

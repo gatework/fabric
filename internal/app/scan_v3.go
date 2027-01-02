@@ -54,12 +54,16 @@ func retireProjection(ctx context.Context, tx *sql.Tx, id string, version int) e
 	if version < 1 {
 		return environment.ErrReplayUnavailable
 	}
-	if version == 4 {
+	if version == 4 || version == 5 {
+		latest := digestV5
+		if version == 5 {
+			latest = digestV6
+		}
 		// Never retire a catalog whose evidence requirements we cannot verify.
 		var known bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM fabric_batches b
    JOIN fabric_index_versions v USING(collection_id,evaluation_id) WHERE b.collection_id=?1)
-   AND NOT EXISTS(SELECT 1 FROM fabric_index_versions WHERE collection_id=?1 AND policy NOT IN (?2,?3))`, id, digestV4, digestV5).Scan(&known); err != nil {
+   AND NOT EXISTS(SELECT 1 FROM fabric_index_versions WHERE collection_id=?1 AND policy NOT IN (?2,?3,?4))`, id, digestV4, digestV5, latest).Scan(&known); err != nil {
 			return err
 		}
 		if !known {

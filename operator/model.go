@@ -55,8 +55,8 @@ type modelRow struct {
 }
 
 func modelOperation(s scope) op.Operation {
-	return replay.Model("fabric", "从指定采集批次读取一台交换机的配置统计、接口、vPC、OSPF、CDP、NVE、EVPN、端口聚合和转发表，不返回原始配置。", s.environment, s.bound,
-		[]string{"nve_vnis", "nve_peers", "bgp", "port_channels", "mac", "interfaces", "vpc", "ospf", "cdp", "mac_ips", "l2routes", "config"}, decodeModel)
+	return replay.Model("fabric", "从指定采集批次读取一台交换机的配置统计、接口、vPC、OSPF、LLDP、CDP、NVE、EVPN、端口聚合和转发表，不返回原始配置。", s.environment, s.bound,
+		[]string{"nve_vnis", "nve_peers", "bgp", "port_channels", "mac", "interfaces", "vpc", "ospf", "lldp", "cdp", "mac_ips", "l2routes", "config"}, decodeModel)
 }
 
 func decodeModel(ctx context.Context, req replay.Request) (replay.Page[modelRow], error) {
@@ -72,7 +72,7 @@ func decodeModel(ctx context.Context, req replay.Request) (replay.Page[modelRow]
 	dim := map[string]evidence.Dimension{
 		"nve_vnis": device.DimNVEVNIs, "nve_peers": device.DimNVEPeers,
 		"bgp": device.DimBGP, "port_channels": device.DimPortChannels, "mac": device.DimMACs,
-		"interfaces": device.DimInterfaces, "vpc": device.DimVPC, "ospf": device.DimOSPF, "cdp": device.DimCDP,
+		"interfaces": device.DimInterfaces, "vpc": device.DimVPC, "ospf": device.DimOSPF, "lldp": device.DimLLDP, "cdp": device.DimCDP,
 		"mac_ips": device.DimMACIPs, "l2routes": device.DimL2Routes, "config": device.DimConfig,
 	}[req.Table]
 	command, err := (nxos.Profile{}).Command(dim)

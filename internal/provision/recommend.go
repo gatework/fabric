@@ -252,9 +252,12 @@ func (b assignmentBatch) selectPort(r *fabric.Region, n *fabric.Network, plane, 
 }
 
 func missingAccessDimensions(sw *device.Switch, dual bool) []evidence.Dimension {
-	required := append([]evidence.Dimension{device.DimConfig}, AccessPortDimensions("")...)
+	required := append([]evidence.Dimension{device.DimConfig}, AccessPortDimensions()...)
 	if dual {
 		required = append(required, device.DimVPC)
+	}
+	if sw == nil || sw.NeighborSource() == "" {
+		required = append(required, device.DimLLDP)
 	}
 	return slices.DeleteFunc(required, func(d evidence.Dimension) bool {
 		return sw != nil && sw.Has(d) && (d != device.DimVPC || sw.State.VPC != nil)
@@ -269,6 +272,10 @@ func portExclusion(err error) string {
 		return "not_idle"
 	case errors.Is(err, ErrInUse):
 		return "configured"
+	case errors.Is(err, errMissingDiscovery):
+		return "neighbor_missing"
+	case errors.Is(err, errNeighborConflict):
+		return "neighbor_conflict"
 	case errors.Is(err, ErrConflict):
 		return "no_independent_link"
 	default:

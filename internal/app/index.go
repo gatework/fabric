@@ -28,8 +28,8 @@ import (
 //go:embed index.sql
 var indexDDL string
 
-const projectionVersion = 5
-const rules = "fabric.operational.v6"
+const projectionVersion = 6
+const rules = "fabric.operational.v7"
 
 type proof struct {
 	id, quality, identity, reason string
@@ -145,6 +145,8 @@ func policyDigest(policy string) string {
 		return operationalDigest
 	case rulesV4:
 		return digestV4
+	case rulesV6:
+		return digestV6
 	case rulesV5:
 		return digestV5
 	}
@@ -152,7 +154,7 @@ func policyDigest(policy string) string {
 }
 
 func evaluationID(id, policy string) string {
-	if policy == rules || policy == rulesV4 || policy == rulesV5 {
+	if policy == rules || policy == rulesV4 || policy == rulesV5 || policy == rulesV6 {
 		policy = policyDigest(policy)
 	}
 	return string(evidence.DigestString(id + "\x00" + policy))
@@ -175,7 +177,19 @@ func (w *indexWriter) exec(ctx context.Context, query string, args ...any) {
 
 func (w *indexWriter) proofs(ctx context.Context, m *environment.Member, sw *device.Switch, commands []cache.CommandReceipt) {
 	gaps := 0
-	for _, d := range device.Dimensions() {
+	dims := device.Dimensions()
+	var lldp, cdp bool
+	for _, o := range m.Capture.Outputs {
+		d, _ := nxos.Dimension(o.Command)
+		lldp = lldp || d == device.DimLLDP
+		cdp = cdp || d == device.DimCDP
+	}
+	if !cdp && (lldp || nxos.DiscoveryDimension(sw.Config) == device.DimLLDP) {
+		dims[slices.Index(dims, device.DimCDP)] = device.DimLLDP
+	} else if lldp {
+		dims = append(dims, device.DimLLDP)
+	}
+	for _, d := range dims {
 		ref, i := commandProofForRead(m, sw, commands, d, true)
 		if i >= 0 {
 			ref.id = environment.ObservationID(w.id, w.key, i)
@@ -462,7 +476,7 @@ func (w *indexWriter) evidenceRules(ctx context.Context) {
 	if w.refs[device.DimConfig].quality != "complete" {
 		return
 	}
-	for _, d := range device.Dimensions() {
+	for _, d := range append(device.Dimensions(), device.DimLLDP) {
 		p := w.refs[d]
 		if p.id == "" || p.quality == "not_applicable" {
 			continue

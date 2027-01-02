@@ -106,7 +106,13 @@ func evidenceGaps(sw *device.Switch, sub assess.Subject) []assess.Finding {
 		out = append(out, found(sub.Child("dimension", string(device.DimVPC)),
 			"vPC peer-link 缺少可核验的配置或运行证据", "verified", "unknown"))
 	}
+	for _, port := range sw.Discovery().Conflicts {
+		out = append(out, found(sub.Child("interface", port), "邻居信息冲突，待核实", "consistent", "conflict"))
+	}
 	for _, d := range device.Dimensions() {
+		if d == device.DimCDP && (sw.Has(device.DimLLDP) || !sw.Has(device.DimCDP) && sw.Coverage.Status(device.DimLLDP) != evidence.StatusNotRequested) {
+			d = device.DimLLDP
+		}
 		s := sw.Coverage.Status(d)
 		if s.Complete() || s == evidence.StatusNotRequested {
 			continue

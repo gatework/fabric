@@ -116,7 +116,7 @@ func TestAssignMissingSnapshotNamesRequiredEvidence(t *testing.T) {
 		t.Fatalf("missing guidance: %+v", rec)
 	}
 	for _, p := range rec.Candidates[0].Targets {
-		if len(p.Missing) != 5 || p.Port != "" || p.Switch == "" {
+		if len(p.Missing) != 6 || p.Port != "" || p.Switch == "" {
 			t.Fatalf("incomplete scope %+v", p)
 		}
 	}

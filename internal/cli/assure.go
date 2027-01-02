@@ -53,8 +53,8 @@ func newStatus(e env) *cobra.Command {
 			}
 			// A region entirely absent from the capture has no rule
 			// assessments. Its expected members must still count as missing.
-			if (asJSON || threshold.Valid()) && rep.Incomplete() {
-				return exit(ExitIncomplete, "")
+			if rep.Incomplete() {
+				return incompleteResult("evidence_incomplete", "健康评估缺少完整证据")
 			}
 			if threshold.Valid() {
 				return checkExit(findings, threshold)
@@ -66,7 +66,7 @@ func newStatus(e env) *cobra.Command {
 	c.Flags().TextVar(&threshold, "fail-on", assess.SeverityUnset, "发现达到此级别时返回 3，证据不完整时返回 1")
 	c.Flags().StringVar(&basePath, "baseline", "", "基线文件")
 	c.Flags().StringVar(&region, "region", "", "只看一个区域")
-	c.Flags().BoolVarP(&verbose, "verbose", "v", false, "列出每台交换机")
+	c.Flags().BoolVarP(&verbose, "verbose", "v", false, "列出全部交换机及控制面、聚合和分级发现")
 	c.Flags().BoolVar(&asJSON, "json", false, "输出 JSON")
 	return c
 }
@@ -123,29 +123,16 @@ func printStatus(cmd *cobra.Command, e env, rep status.Report, issues map[string
 	worst, worstScore, area := "", 101, ""
 	unknown := ""
 	for _, r := range rep.Regions {
-		_ = term.Printf(w, "区域 %s：%s（已知评分最低 %d，平均 %d）  正常 %d / 降级 %d / 故障 %d / 未知 %d\n", r.Name, r.Level, r.Worst, r.Mean,
+		score := "评分待核"
+		if len(r.Switches) > r.Levels["未知"] {
+			score = fmt.Sprintf("已知评分最低 %d，平均 %d", r.Worst, r.Mean)
+		}
+		_ = term.Printf(w, "区域 %s：%s（%s）  正常 %d / 降级 %d / 故障 %d / 未知 %d\n", r.Name, r.Level, score,
 			r.Levels["正常"], r.Levels["降级"], r.Levels["故障"], r.Levels["未知"])
 		if len(r.Switches) == 0 {
 			continue
 		}
-		t := term.NewTable("交换机", "角色", "评分", "等级", "NVE对端", "EVPN", "OSPF", "VNI", "vPC", "聚合", "发现(严/高/中/低)", "主要问题")
-		for _, s := range r.Switches {
-			t.Add(s.Name, s.Role.String(), fmt.Sprint(s.Score), s.Level.String(),
-				ratio(s.NVEPeers), ratio(s.Sessions), ratio(s.OSPF), ratio(s.VNIs), ratio(s.VPC), ratio(s.Bundles),
-				fmt.Sprintf("%d/%d/%d/%d", s.Findings["critical"], s.Findings["high"], s.Findings["medium"], s.Findings["low"]), issues[s.Name])
-		}
-		limit := 5
-		if verbose {
-			limit = 0
-		}
-		var b strings.Builder
-		omitted, _ := t.Render(&b, limit)
-		for line := range strings.SplitSeq(strings.TrimRight(b.String(), "\n"), "\n") {
-			_, _ = io.WriteString(w, "  "+line+"\n")
-		}
-		if omitted > 0 {
-			_ = term.Printf(w, "  … 另有 %d 台，使用 -v 查看全部（按评分从低到高）\n", omitted)
-		}
+		printStatusTable(w, r, issues, verbose)
 		for _, s := range r.Switches {
 			if s.Level == status.LevelUnknown {
 				if unknown == "" {
@@ -156,11 +143,14 @@ func printStatus(cmd *cobra.Command, e env, rep status.Report, issues map[string
 			}
 		}
 	}
+	if rep.Incomplete() {
+		_ = term.Printf(w, "证据不完整，未知设备不计入评分。使用 --json 查看逐台缺项。\n")
+	}
 	if worst != "" {
-		_ = term.Printf(w, "\n下一步：%s（最低分）\n", nextCommand(cmd, "switch show", worst))
+		_ = term.Printf(w, "\n下一步：%s\n", nextCommand(cmd, "switch show", worst))
 		_ = term.Printf(w, "  %s\n", nextCommand(cmd, "peers", "--fabric", area, "--switch", worst, "--issues"))
 	} else if unknown != "" {
-		_ = term.Printf(w, "\n下一步：%s（核对缺失观测）\n", nextCommand(cmd, "switch show", unknown))
+		_ = term.Printf(w, "\n下一步：%s\n", nextCommand(cmd, "switch show", unknown))
 	}
 }
 
@@ -178,7 +168,7 @@ func newLocate(e env) *cobra.Command {
 			if detail {
 				ncli.SetResultSchema(cmd, "fabric.locate.detail.v1")
 			}
-			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
+			if err := exactOperands(1)(cmd, args); err != nil {
 				return err
 			}
 			var err error
@@ -256,9 +246,15 @@ func newCapacity(e env) *cobra.Command {
 		RunE: ff.query(e, app.CapacityDimensions(), func(cmd *cobra.Command, _ []string, fleet *inventory.Fleet) error {
 			regions := assure.Capacity(fleet, region, lim)
 			if asJSON {
-				return ncli.WriteCommandResult(cmd, capacity.Top(regions, top), fleet.Freshness)
+				if err := ncli.WriteCommandResult(cmd, capacity.Top(regions, top), fleet.Freshness); err != nil {
+					return err
+				}
+			} else {
+				printCapacity(e, regions, top)
 			}
-			printCapacity(e, regions, top)
+			if slices.ContainsFunc(regions, func(r capacity.Region) bool { return r.SwitchesIncomplete > 0 }) {
+				return incompleteResult("capacity_incomplete", "部分设备容量待核，请检查配置和运行证据")
+			}
 			return nil
 		}),
 	}
@@ -303,13 +299,19 @@ func printCapacity(e env, regions []capacity.Region, top int) {
 		for _, u := range r.Pools {
 			pools.Add(u.Name, pct(u))
 		}
-		renderIndented(w, pools, "  ")
+		if len(r.Pools) > 0 {
+			renderIndented(w, pools, "  ")
+		}
 		sw := ranked[i].Switches
 		t := term.NewTable("交换机", "VLAN", "以太网端口", "其中 up/预留", "MAC 表", "NVE 对端", "port-channel")
 		for _, s := range sw {
 			t.Add(s.Name, pct(s.VLANs), pct(s.Ports), fmt.Sprintf("%d/%d", s.PortsUp, s.PortsReserved), pct(s.MACs), pct(s.NVEPeers), pct(s.PortChannels))
 		}
-		_ = term.Printf(w, "  利用率最高的交换机：\n")
+		if len(sw) == 0 {
+			_ = term.Printf(w, "  当前区域无可用设备记录。\n")
+			continue
+		}
+		_ = term.Printf(w, "  资源用量（按利用率排序）\n")
 		var b strings.Builder
 		_, _ = t.Render(&b, top)
 		omitted := ranked[i].SwitchesOmitted
@@ -334,4 +336,36 @@ func groupedLocation(e env, index *endpoint.Index, target string, scope *endpoin
 	}
 	*scope = selected
 	return index.LookupGrouped(target, selected), nil
+}
+
+func printStatusTable(w io.Writer, r status.Region, issues map[string]string, verbose bool) {
+	t := term.NewTable("交换机", "角色", "评分", "等级", "主要问题")
+	if verbose {
+		t = term.NewTable("交换机", "角色", "评分", "等级", "NVE对端", "EVPN", "OSPF", "VNI", "vPC", "聚合", "发现(严/高/中/低)", "主要问题")
+	}
+	for _, s := range r.Switches {
+		value := fmt.Sprint(s.Score)
+		if s.Level == status.LevelUnknown {
+			value = "?"
+		}
+		if !verbose {
+			t.Add(s.Name, s.Role.String(), value, s.Level.String(), term.Dash(issues[s.Name]))
+			continue
+		}
+		t.Add(s.Name, s.Role.String(), value, s.Level.String(),
+			ratio(s.NVEPeers), ratio(s.Sessions), ratio(s.OSPF), ratio(s.VNIs), ratio(s.VPC), ratio(s.Bundles),
+			fmt.Sprintf("%d/%d/%d/%d", s.Findings["critical"], s.Findings["high"], s.Findings["medium"], s.Findings["low"]), issues[s.Name])
+	}
+	limit := 5
+	if verbose {
+		limit = 0
+	}
+	var b strings.Builder
+	omitted, _ := t.Render(&b, limit)
+	for line := range strings.SplitSeq(strings.TrimRight(b.String(), "\n"), "\n") {
+		_, _ = io.WriteString(w, "  "+line+"\n")
+	}
+	if omitted > 0 {
+		_ = term.Printf(w, "  … 另有 %d 台，使用 -v 查看全部（按评分从低到高）\n", omitted)
+	}
 }

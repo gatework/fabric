@@ -90,7 +90,7 @@ func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOp
 	q.Collection, _ = cmd.Flags().GetString("collection")
 	f, err := app.ReadEnvironment(ctx, layout, profile, q)
 	if errors.Is(err, app.ErrPartial) {
-		return f, exit(ExitIncomplete, "部分设备缺少所需证据")
+		return f, incompleteResult("evidence_incomplete", "部分设备缺少所需证据")
 	}
 	return f, err
 }
@@ -99,14 +99,20 @@ func environmentFleet(cmd *cobra.Command, e env, ff fleetFlags, read ncli.ReadOp
 // another dimension of the same device is older.
 func reportFreshness(w io.Writer, rows []cache.Freshness) {
 	for _, f := range rows {
-		if f.Failure == "" && len(f.Stale) == 0 {
+		if !needsFreshnessWarning(f) {
 			continue
 		}
 		at := "未知"
 		if !f.Oldest.IsZero() {
 			at = f.Oldest.UTC().Format(time.RFC3339Nano)
 		}
-		_ = term.Printf(w, "%s 证据最早时间 %s，过期或缺失维度 %v", f.Device.Label(), at, f.Stale)
+		_ = term.Printf(w, "%s 证据最早时间 %s", f.Device.Label(), at)
+		if len(f.Stale) > 0 {
+			_ = term.Printf(w, "，过期或缺失维度 %v", f.Stale)
+		}
+		if f.Receipt != nil && inventory.DegradedReceipt(f.Receipt) {
+			_ = term.Printf(w, "，来源 %s，身份 %s", f.Receipt.Source, term.Dash(string(f.Receipt.Identity)))
+		}
 		if f.Failure != "" {
 			_ = term.Printf(w, "，失败码 %s", string(f.Failure))
 		}
@@ -262,4 +268,54 @@ func (e env) indexChange(ctx context.Context, plan, attempt, state string) error
 	layout := nboot.Env{App: "fabric", Home: e.home, Environ: e.environ}
 	name := cmp.Or(e.environmentName, layout.EnvironmentName(nil))
 	return environment.IndexChange(ctx, layout.DatabaseTarget(name), name, "fabric", plan, attempt, state)
+}
+
+// Keep diagnostics separate from data. A machine result carries its own
+// per-device receipts, including partial results from fixed snapshots.
+func fleetFreshness(cmd *cobra.Command, w io.Writer, rows []cache.Freshness) {
+	if jsonRequested(cmd) {
+		return
+	}
+	hint := "--json"
+	for _, name := range []string{"detail", "verbose"} {
+		if cmd.Flags().Lookup(name) == nil {
+			continue
+		}
+		if enabled, _ := cmd.Flags().GetBool(name); enabled {
+			reportFreshness(w, rows)
+			return
+		}
+		hint = "--" + name
+		break
+	}
+	var oldest time.Time
+	var affected, fallback int
+	for _, row := range rows {
+		if !needsFreshnessWarning(row) {
+			continue
+		}
+		affected++
+		if row.Receipt != nil && row.Receipt.Source == cache.SourceFallback {
+			fallback++
+		}
+		if !row.Oldest.IsZero() && (oldest.IsZero() || row.Oldest.Before(oldest)) {
+			oldest = row.Oldest
+		}
+	}
+	if affected == 0 {
+		return
+	}
+	at := "未知"
+	if !oldest.IsZero() {
+		at = oldest.UTC().Format(time.RFC3339)
+	}
+	extra := ""
+	if fallback > 0 {
+		extra = fmt.Sprintf("，其中 %d 台使用历史回执", fallback)
+	}
+	_ = term.Printf(w, "⚠ %d/%d 台证据过期、缺失或未核实%s，最早 %s。使用 %s 查看详情。\n", affected, len(rows), extra, at, hint)
+}
+
+func needsFreshnessWarning(f cache.Freshness) bool {
+	return f.Failure != "" || len(f.Stale) > 0 || f.Receipt != nil && inventory.DegradedReceipt(f.Receipt)
 }

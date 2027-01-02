@@ -66,6 +66,8 @@ func clearUnverified(sw *device.Switch, d evidence.Dimension) {
 		sw.State.BGP = device.BGPSummary{}
 	case device.DimOSPF:
 		sw.State.OSPF = nil
+	case device.DimLLDP:
+		sw.State.LLDP = nil
 	case device.DimCDP:
 		sw.State.Neighbors = nil
 	case device.DimInterfaces:
@@ -433,6 +435,8 @@ func (v TaskRow) primaryDimension() evidence.Dimension {
 		return device.DimConfig
 	}
 	switch v.Protocol {
+	case "lldp":
+		return device.DimLLDP
 	case "cdp":
 		return device.DimCDP
 	case "ospf":

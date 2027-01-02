@@ -88,7 +88,7 @@ func TestHelpWithInvalidConfig(t *testing.T) {
 func TestParseCommand(t *testing.T) {
 	t.Parallel()
 	var out, errb bytes.Buffer
-	code := runFixture(t, []string{"parse", "--file", "../../vendors/nxos/testdata/leaf.cfg"}, testEnv(&out, &errb))
+	code := runFixture(t, []string{"parse", "--json", "--file", "../../vendors/nxos/testdata/leaf.cfg"}, testEnv(&out, &errb))
 	var parsed struct{ Result struct{ Hostname string } }
 	if code != ExitOK || json.Unmarshal(out.Bytes(), &parsed) != nil || parsed.Result.Hostname != "DC1-LEF01" {
 		t.Fatalf("code %d out %.200s err %s", code, out.String(), errb.String())
@@ -141,6 +141,7 @@ func snapshotWithMACs(t *testing.T) string {
 			"Eth1/3 1 eth access down Link not connected auto --\n" +
 			"Eth1/20 1 eth access down Link not connected auto --\n",
 		"show mac address-table":    "VLAN MAC Address Type age Secure NTFY Ports\n",
+		"show cdp neighbors detail": "Device ID: mgmt\nInterface: mgmt0, Port ID (outgoing port): eth0\n",
 		"show port-channel summary": "Group Port-channel Type Protocol Member Ports\n",
 		"show vpc brief":            string(vpc),
 	}

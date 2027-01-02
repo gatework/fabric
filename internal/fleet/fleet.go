@@ -84,7 +84,7 @@ func ImpactDimensions() []evidence.Dimension {
 // AssignmentDimensions includes endpoint impact and the evidence for preconditions
 // persisted on server access ports, including an explicitly expected CDP peer.
 func AssignmentDimensions() []evidence.Dimension {
-	return append(ImpactDimensions(), device.DimInterfaces, device.DimCDP, device.DimPortChannels, device.DimVPC)
+	return append(ImpactDimensions(), device.DimInterfaces, device.DimLLDP, device.DimCDP, device.DimPortChannels, device.DimVPC)
 }
 
 // ConfigOnly loads only running configurations.

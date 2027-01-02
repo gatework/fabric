@@ -23,10 +23,10 @@ import (
 // Patrol reads regular Fabric collections only. An unverified observation
 // can show a current finding but can never establish a change or recovery.
 func Patrol(ctx context.Context, q patrol.Query) (patrol.Report, error) {
-	return readPatrol(ctx, q, false)
+	return readPatrol(ctx, q, false, nil)
 }
 
-func readPatrol(ctx context.Context, q patrol.Query, ephemeral bool) (patrol.Report, error) {
+func readPatrol(ctx context.Context, q patrol.Query, ephemeral bool, labels map[string]string) (patrol.Report, error) {
 	caller, ok := op.CallerFrom(ctx)
 	allow := op.DeviceAuthorization(ctx)
 	if !ok || len(caller.Key) != 32 || caller.Environment != q.Environment || caller.Managed && allow == nil {
@@ -70,7 +70,7 @@ func readPatrol(ctx context.Context, q patrol.Query, ephemeral bool) (patrol.Rep
 			return err
 		}
 		if after.caller.Fields["hostname"] {
-			after.patrolNames(&report, ephemeral)
+			after.patrolNames(&report, ephemeral, labels)
 		}
 		return nil
 	})
@@ -253,7 +253,7 @@ func (r *reader) patrolInspection(row TaskRow) patrol.Item {
 
 // A temporary CLI identity cannot reproduce signed links in a subsequent
 // process. Use only authorized hostnames and avoid issuing unusable IDs.
-func (r *reader) patrolNames(out *patrol.Report, ephemeral bool) {
+func (r *reader) patrolNames(out *patrol.Report, ephemeral bool, labels map[string]string) {
 	names := make(map[string]string, len(r.keys))
 	for _, m := range r.members {
 		if _, ok := slices.BinarySearch(r.keys, m.key); !ok {
@@ -268,6 +268,8 @@ func (r *reader) patrolNames(out *patrol.Report, ephemeral bool) {
 		if ephemeral {
 			item.Subject = name
 			item.Evidence = nil
+		} else if labels != nil {
+			labels[item.Subject] = name
 		} else {
 			item.Summary = name + " · " + item.Summary
 		}

@@ -124,7 +124,7 @@ func TestScaleDescriptorsFreezeEvidenceAndLimits(t *testing.T) {
 		}
 		for _, r := range rule.Resources {
 			limit, ok := limits[r.Name]
-			if !ok || r.Limit != limit || r.ThresholdPercent != 80 || len(r.Dimensions) != 1+len(check.ScaleEvidence(r.Name)) || r.Dimensions[0] != string(device.DimConfig) {
+			if !ok || r.Limit != limit || r.ThresholdPercent != 80 || len(r.Dimensions) != 1+len(capacityDimensions(ObjectRef{Kind: "capacity", Name: r.Name})) || r.Dimensions[0] != string(device.DimConfig) {
 				t.Fatalf("wrong scale descriptor %+v", r)
 			}
 			delete(limits, r.Name)
@@ -150,5 +150,53 @@ func TestPortUtilizationSeparatesReservations(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Fatalf("missing port counters %v", want)
+	}
+}
+
+func TestDiscoveryCapacityProofs(t *testing.T) {
+	t.Parallel()
+	at := time.Now().UTC().Add(-time.Minute)
+	lldp := domainTable{device.DimLLDP, domainRead(t, "lldp.txt")}
+	cdp := domainTable{device.DimCDP, domainRead(t, "cdp.txt")}
+	for _, tc := range []struct {
+		name   string
+		tables []domainTable
+	}{
+		{"lldp", []domainTable{lldp}}, {"cdp", []domainTable{cdp}}, {"both", []domainTable{lldp, cdp}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tables := []domainTable{
+				{device.DimConfig, "hostname DC1-LEF01\ninterface Ethernet1/3\ninterface nve1\n"},
+				{device.DimInterfaces, domainRead(t, "interfaces.txt")},
+				{device.DimMACs, domainRead(t, "macs.txt")},
+				{device.DimPortChannels, domainRead(t, "port_channels.txt")},
+				{device.DimNVEPeers, domainRead(t, "nve_peers.txt")},
+			}
+			path := domainPublish(t, t.TempDir(), "leaf", at, domainMember(t, 1, at, append(tables, tc.tables...)...))
+			ctx := testCaller(t, "reader", true)
+			if _, err := ScanRisk(ctx, path, "lab", "leaf", true); err != nil {
+				t.Fatal(err)
+			}
+			p := domainQuery(t, path, "capacity.inspect", InsightRequest{Collection: "leaf", Limit: 100})
+			found := false
+			for _, f := range p.Facts {
+				if f.Subject.Name == "ports" && f.Attribute == "ports_idle" {
+					found = true
+					if len(f.EvidenceIDs) != 4+len(tc.tables) {
+						t.Fatalf("wrong sources %+v", f)
+					}
+				}
+			}
+			if !found || p.GapCount != 0 {
+				t.Fatalf("idle=%v gaps=%+v", found, p.Gaps)
+			}
+			if tc.name == "both" {
+				updateScanDB(t, path, "DELETE FROM private_evaluation_evidence WHERE dimension='lldp'")
+				if err := environment.VerifyHistory(ctx, path, "lab"); err == nil {
+					t.Fatal("lost LLDP proof accepted")
+				}
+			}
+		})
 	}
 }

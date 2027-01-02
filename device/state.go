@@ -19,6 +19,7 @@ type State struct {
 	MACs         []MACEntry        `json:"macs"`
 	L2Routes     []L2Route         `json:"l2routes"`
 	MACIPs       []MACIPRoute      `json:"mac_ips"`
+	LLDP         []LLDPNeighbor    `json:"lldp,omitempty"`
 	Neighbors    []CDPNeighbor     `json:"neighbors"`
 }
 
@@ -194,6 +195,14 @@ type MACIPRoute struct {
 	NextHops []string   `json:"next_hops"`
 }
 
+// LLDPNeighbor identifies a remote port advertised on a local interface.
+type LLDPNeighbor struct {
+	Chassis    string `json:"chassis"`
+	SystemName string `json:"system_name,omitempty"`
+	LocalPort  string `json:"local_port"`
+	RemotePort string `json:"remote_port"`
+}
+
 // CDPNeighbor is one entry of "show cdp neighbors detail".
 type CDPNeighbor struct {
 	DeviceID    string `json:"device_id"`
@@ -257,6 +266,10 @@ func (s State) PortIndex() *PortIndex {
 			name, _ := CanonicalInterface(m.Port)
 			idx.learned[name]++
 		}
+	}
+	for _, n := range s.LLDP {
+		p, _ := CanonicalInterface(n.LocalPort)
+		idx.neighbors[p] = true
 	}
 	for _, n := range s.Neighbors {
 		p, _ := CanonicalInterface(n.LocalPort)

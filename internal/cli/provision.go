@@ -469,9 +469,17 @@ func newPortFree(e env) *cobra.Command {
 				return err
 			}
 			if jsonRequested(cmd) {
-				return ncli.WriteCommandResult(cmd, free, fleet.Freshness)
+				if err := ncli.WriteCommandResult(cmd, free, fleet.Freshness); err != nil {
+					return err
+				}
+			} else {
+				printFreePorts(e.stdout, name, free)
 			}
-			printFreePorts(e.stdout, name, free)
+			for _, p := range free {
+				if pendingPort(p) {
+					return incompleteResult(p.Reason, targetReason(p.Reason))
+				}
+			}
 			return nil
 		}),
 	}
@@ -488,13 +496,20 @@ func orDashCLI(s string) string {
 	return s
 }
 
+func pendingPort(p provision.FreePort) bool {
+	return p.Reason == "neighbor_conflict" || p.Reason == "neighbor_missing" || p.Reason == "incomplete_evidence"
+}
+
 // printFreePorts groups the ports nothing configures: quiet ones can be
 // assigned, connected ones need identity checks, described ones are probably
 // reserved.
 func printFreePorts(w io.Writer, name string, free []provision.FreePort) {
 	var quiet, connected, reserved []string
+	pending := map[string][]string{}
 	for _, p := range free {
 		switch {
+		case pendingPort(p):
+			pending[p.Reason] = append(pending[p.Reason], p.Interface)
 		case p.Status == "up" || p.MACs > 0:
 			s := p.Interface + " " + orDashCLI(p.Status)
 			if p.MACs > 0 {
@@ -511,7 +526,12 @@ func printFreePorts(w io.Writer, name string, free []provision.FreePort) {
 			reserved = append(reserved, p.Interface+" "+p.Status+"（"+targetReason(p.Reason)+"）")
 		}
 	}
-	_, _ = fmt.Fprintf(w, "%s：可直接分配 %d 个，已接入未纳管 %d 个，已预留或证据不足的端口 %d 个\n", name, len(quiet), len(connected), len(reserved))
+	_, _ = fmt.Fprintf(w, "%s：可直接分配 %d 个，已接入未纳管 %d 个，预留或待核 %d 个\n", name, len(quiet), len(connected), len(free)-len(quiet)-len(connected))
+	for _, reason := range []string{"neighbor_missing", "neighbor_conflict", "incomplete_evidence"} {
+		if ports := pending[reason]; len(ports) > 0 {
+			_, _ = fmt.Fprintf(w, "  待核（%s）  %s\n", targetReason(reason), strings.Join(ports, " "))
+		}
+	}
 	if len(quiet) > 0 {
 		_, _ = fmt.Fprintf(w, "  可直接分配：%s\n", strings.Join(quiet, " "))
 	}

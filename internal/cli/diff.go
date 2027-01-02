@@ -135,7 +135,7 @@ func printDiff(cmd *cobra.Command, w io.Writer, r delta.Report, detail bool) int
 		}
 	} else {
 		if ids := cmd.Flags().Lookup("from").Annotations["gatework.dev/snapshot-id"]; len(ids) == 1 {
-			_ = term.Printf(w, "\n下一步  %s  查看明细，追加 -v 列出全部\n", nextCommand(cmd, "diff", "--from", ids[0], "--switch", changed[0].Name))
+			_ = term.Printf(w, "\n下一步  %s\n追加 -v 列出全部\n", nextCommand(cmd, "diff", "--from", ids[0], "--switch", changed[0].Name))
 		}
 	}
 	return len(changed)

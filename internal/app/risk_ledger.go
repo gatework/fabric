@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"time"
 
 	"github.com/gatework/netops/v2/evidence"
@@ -72,6 +73,12 @@ CREATE TRIGGER IF NOT EXISTS fabric_retire_failure_v6 BEFORE DELETE ON private_e
  WHERE (excluded.batch_at,excluded.collection_id)<(batch_at,collection_id);
  END;`
 
+var discoveryRetirement = strings.NewReplacer(
+	"fabric_retire_latest ", "fabric_retire_latest_v7 ",
+	"fabric_retire_failure_v6 ", "fabric_retire_failure_v7 ",
+	"b.version=5", "b.version=6",
+).Replace(riskLedgerDDL[strings.Index(riskLedgerDDL, "CREATE TRIGGER"):])
+
 func installRiskLedger(ctx context.Context, tx *sql.Tx) error {
 	if err := installScan(ctx, tx); err != nil {
 		return err
@@ -80,7 +87,7 @@ func installRiskLedger(ctx context.Context, tx *sql.Tx) error {
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='fabric_latest_retirements')").Scan(&hasLatest); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, riskLedgerDDL); err != nil {
+	if _, err := tx.ExecContext(ctx, riskLedgerDDL+discoveryRetirement); err != nil {
 		return err
 	}
 	if !hasLatest {
@@ -175,7 +182,7 @@ func savedWindows(ctx context.Context, tx *sql.Tx, id string) (map[riskKey]saved
  AND (u.batch_at,u.collection_id)>(coalesce(nullif(n.finished_at,''),n.started_at),n.collection_id))
  OR EXISTS (SELECT 1 FROM members m JOIN collections later USING(collection_id) JOIN fabric_batches fb USING(collection_id)
  LEFT JOIN fabric_index_versions v ON v.collection_id=fb.collection_id AND v.evaluation_id=fb.evaluation_id AND v.policy=w.policy
- WHERE m.device_key=w.device_key AND fb.version=5 AND coalesce(v.dirty,1)<>0
+ WHERE m.device_key=w.device_key AND fb.version IN (5,6) AND coalesce(v.dirty,1)<>0
  AND (coalesce(nullif(later.finished_at,''),later.started_at),later.collection_id)>(coalesce(nullif(n.finished_at,''),n.started_at),n.collection_id))
  OR EXISTS (SELECT 1 FROM private_evaluations x JOIN collections newer USING(collection_id)
  WHERE x.policy=w.policy AND x.device_key=w.device_key AND x.rule=w.rule AND x.subject=w.subject AND x.status='fail'

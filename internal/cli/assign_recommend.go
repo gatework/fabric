@@ -112,11 +112,23 @@ func printRecommendation(s *strings.Builder, rec *provision.Recommendation) {
 				fmt.Fprintf(s, "，%s %d 个", targetReason(k), p.Excluded[k])
 			}
 			if len(p.Missing) > 0 {
-				fmt.Fprintf(s, "，缺失维度 %v", p.Missing)
+				fmt.Fprintf(s, "，需补采 %s", missingPortEvidence(p))
 			}
 			s.WriteByte('\n')
 		}
 	}
+}
+
+func missingPortEvidence(p provision.PortChoice) string {
+	var missing []string
+	for _, dim := range p.Missing {
+		if dim == "lldp" {
+			missing = append(missing, "LLDP 或 CDP")
+		} else {
+			missing = append(missing, string(dim))
+		}
+	}
+	return strings.Join(missing, "、")
 }
 
 func targetReason(code string) string {
@@ -143,6 +155,10 @@ func targetReason(code string) string {
 		return "链路、MAC 或邻居无法证实空闲"
 	case "configured":
 		return "已有配置或预留"
+	case "neighbor_missing":
+		return "缺少 LLDP 或 CDP 邻居表"
+	case "neighbor_conflict":
+		return "邻居信息冲突，待核实"
 	case "no_independent_link":
 		return "聚合成员或缺少独立链路状态"
 	case "incomplete_evidence":

@@ -297,10 +297,11 @@ func TestDraftExportPreviews(t *testing.T) {
 	} {
 		var doc struct {
 			Result struct {
-				Preview, Path, Digest string
-				Bytes                 int
-				DryRun                bool `json:"dry_run"`
-				Saved                 bool
+				Preview, Path, Digest      string
+				Template, Baseline, Intent map[string]any
+				Bytes                      int
+				DryRun                     bool `json:"dry_run"`
+				Saved                      bool
 			}
 		}
 		code, out, diagnostic := runCLI(t, append(args, "--json", "<capture>", snap)...)
@@ -309,6 +310,10 @@ func TestDraftExportPreviews(t *testing.T) {
 		}
 		if err := json.Unmarshal([]byte(out), &doc); err != nil || !doc.Result.DryRun || doc.Result.Saved || doc.Result.Path != "" || doc.Result.Bytes == 0 || len(doc.Result.Preview) != doc.Result.Bytes || string(evidence.DigestOf([]byte(doc.Result.Preview))) != doc.Result.Digest {
 			t.Fatalf("%v preview %v %s", args, err, out)
+		}
+		fields := map[string]map[string]any{"template": doc.Result.Template, "baseline": doc.Result.Baseline, "adopt": doc.Result.Intent}
+		if len(fields[args[0]]) == 0 {
+			t.Fatalf("missing structured %s preview", args[0])
 		}
 	}
 }

@@ -1,5 +1,44 @@
 # Fabric 业务流程
 
+## 先看当前环境
+
+在已有身份密钥和授权批次的环境中，运行 `fabric workflow` 即可查看最近批次的状态，等同于 `fabric workflow status`。加 `--json` 获取结构化结果。要复核同一批次，可执行 `fabric workflow --collection-id ID --json`。工作流默认只读，不需要 `--offline`。
+
+个人终端的 `status`、`locate`、`path`、`impact`、`peers` 和 `gateway` 在有本地身份密钥且没有显式指定其他数据源或专业筛选时，自动读取授权批次。文本、`--json` 和 `--format json` 使用相同选择规则。普通查询默认每页 5 项，`--detail` 默认 20 项。先看设备范围与缺口，最近批次覆盖不足时不会自动换到较早批次。
+
+```sh
+fabric status
+fabric patrol --fabric dc1
+fabric evidence collections --region dc1
+fabric peers --protocol lldp --detail
+```
+
+`evidence collections` 按完成时间倒序显示范围内的批次 ID、设备数和失败数。用 `--before` 续读，或将批次 ID 传给 `workflow --collection-id`。巡检摘要按设备显示问题，`patrol --detail` 从明细首页查看证据和复核命令。巡检摘要和明细的翻页标识不能混用。
+
+**脚本迁移**　需要原有短命令 JSON 结构时，加 `--direct --json`。直接查询保留原命令的参数要求，例如 `fabric impact LEAF01 --direct --intent intent.yaml --json` 仍需提供意图文件。需要固定工作流结构时，用 `workflow ... --json`。自动选批的两次调用之间可能新增批次。需要严格复现时，使用 `--detail` 中的同批次命令。参见[命令执行与交互审查](cli-audit.md)。
+
+## 从拓扑核对到端口分配
+
+下面是 `TestObservedBusesAndNeighborTree` 的合成示例。leaf1 左侧链路双向正常，右侧接口 down。leaf2 两侧都缺少可核验的邻接。vPC 配对只说明配置关系，不能据此判定具备冗余。
+
+```text
+区域 lab ── Spine 2 · Leaf / Border 2 · 冗余未知
+  LLDP 实测 · 邻居表 3/4 台   ━ 双向 up   ┄ 单侧或状态未知   ✗ down
+  sp1（下联 1）                                                  sp2（下联 1）
+  ┃                                                                          ┃
+  ┣  Eth1/2 ━━━ 100G ━━━ Eth1/49   leaf1        Eth1/50 ╌╌ ✗ down ╌╌ Eth1/3  ┫ ┐ vPC 12  ← 速率不对称 100G/40G
+  ┃              ?                 leaf2                     ?               ┃ ┘
+  ┃                                                                          ┃
+  leaf1
+  └── Eth1/7  ┄ unknown ┄┄ 远端身份已隐藏            unknown
+```
+
+1. 先用 `fabric topology --offline` 看实际邻接。JSON 中各设备的 `discovery.source` 表示采用的协议，`conflicts` 标明有矛盾的本地端口。虚线只代表配置推断，不能证明线路已接通。
+2. 核对 `fabric peers --protocol lldp --detail` 和 `fabric peers --protocol cdp --detail`。完整空表与没有采到表含义不同。任一协议发现的邻居都能阻止将端口当成空闲口。
+3. 用同一快照检查 `capacity`、`port free` 和 `assign`。容量统计反映物理使用情况。实际推荐还要排除意图占用、基础设施和设备不匹配。目标口邻居冲突或两种表均缺失时，补证并重新预览。只有 `change --apply` 执行已审阅计划，下发前仍须重新核对端口。
+
+默认采集检查设备配置，已启用 LLDP 时优先读取该表，其余设备使用 CDP。若仅 LLDP 被拒绝或不受支持，且身份已匹配、会话健康，默认采集会尝试 CDP 并保留失败回执。显式 `--dimension` 限定采集范围。批量补采按预览列出的维度执行，混合协议批次可能包含两张表。缺少任一明确要求的证据时保留待核。
+
 ## 从准备检修一台 Leaf 开始
 
 网络团队要知道哪些接入会中断、哪些链路能接管、检查结论能否用于今天的维护窗口。先问“LEAF01 检修影响哪些业务”，或在个人终端执行 `fabric impact LEAF01`。需要跨入口复核时，用下表的工作流命令固定已授权范围。示例对象均为演示值。
@@ -13,7 +52,7 @@
 | 查邻接 | `fabric workflow peers --region dc1` | 协议、链路与异常方向 |
 | 核查网关 | `fabric workflow gateway --vni 10100` | 网段归属和网关差异 |
 
-使用 `--detail` 展开证据。个人终端的常用短命令在存在本地身份密钥且没有指定其他数据源、专业筛选或脚本格式时可进入同一流程。显式快照与原有 JSON 脚本保留各自契约。新脚本用 `fabric workflow ... --json`，或使用 `netops evidence fabric.workflow --task locate --target 192.0.2.8 --allow-field ip --json`。在 AI 工具目录中查找 `fabric.workflow`，对应工具为 `fabric_workflow`。
+新脚本用 `fabric workflow ... --json`，或使用 `netops evidence fabric.workflow --task locate --target 192.0.2.8 --allow-field ip --json`。在 AI 工具目录中查找 `fabric.workflow`，对应工具为 `fabric_workflow`。
 
 工作流使用已部署的私有身份密钥。个人 CLI 读取 `GATEWORK_IDENTITY_KEY_FILE` 或数据库旁的 `.identity-key` 文件。单次指定 `--identity-key-file` 时，跨命令复核需沿用同一密钥。普通查询不会初始化配置、生成密钥或连接设备。仅在已获授权的个人环境使用 `--allow-field`。受管会话由服务端独立核对设备和字段权限。
 

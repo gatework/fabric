@@ -7,6 +7,7 @@ import (
 	"github.com/gatework/fabric/device"
 	"github.com/gatework/fabric/internal/maintenance"
 	"github.com/gatework/fabric/internal/topology"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 func TestCDPConflictIsOrderIndependent(t *testing.T) {
@@ -47,4 +48,33 @@ func TestCDPConflictIsOrderIndependent(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestLLDPIdentityAndCoverage(t *testing.T) {
+	t.Parallel()
+	f := small()
+	switches := assemble(f)
+	i := slices.IndexFunc(switches, func(s *device.Switch) bool { return s.Name == "R00-LEF001" })
+	leaf := switches[i]
+	leaf.Coverage = leaf.Coverage.With(device.DimLLDP, evidence.StatusComplete)
+	leaf.State.LLDP = []device.LLDPNeighbor{{LocalPort: "Eth1/49", RemotePort: "Eth1/1", Chassis: "0011.2233.4455"}}
+	check := func(want topology.State) {
+		t.Helper()
+		a := topology.Run(f.Intent.Regions[0], switches)
+		c, ok := linkOf(a, leafSpine1)
+		if !ok || c.State != want || c.Healthy() != (want == topology.StateOK) {
+			t.Fatalf("got %v healthy %t, want %v", c.State, c.Healthy(), want)
+		}
+	}
+	check(topology.StateUnknown)
+	restricted := topology.Observe("test", []*device.Switch{leaf}, true)
+	if len(restricted.Neighbors) != 1 || !restricted.Neighbors[0].Redacted || restricted.Neighbors[0].Chassis != "" {
+		t.Fatal("chassis identity exposed")
+	}
+	leaf.State.LLDP[0].SystemName = "R00-SPN001.example.net"
+	check(topology.StateOK)
+	leaf.State.LLDP = nil
+	check(topology.StateMissing)
+	leaf.Coverage = leaf.Coverage.With(device.DimLLDP, evidence.StatusPartial)
+	check(topology.StateOK)
 }

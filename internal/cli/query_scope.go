@@ -147,3 +147,47 @@ func bindCommonArea(cmd *cobra.Command, e env) {
 	}
 	bindArea(cmd, e, "region", "fabric")
 }
+
+// Validate after configured defaults have satisfied their required flags.
+// Only declared names may enter a machine diagnostic.
+func requiredOptions(cmd *cobra.Command) error {
+	if err := cmd.ValidateRequiredFlags(); err == nil {
+		return nil
+	}
+	var missing []string
+	cmd.Flags().VisitAll(func(f *pflag.Flag) {
+		required := f.Annotations[cobra.BashCompOneRequiredFlag]
+		if !f.Changed && len(required) > 0 && required[0] == "true" {
+			missing = append(missing, "--"+f.Name)
+		}
+	})
+	if len(missing) == 0 {
+		return ncli.ErrUsage
+	}
+	hint := cmd.CommandPath() + " --help"
+	for _, name := range missing {
+		switch name {
+		case "--snapshot", "--from":
+			hint = invocationName(cmd) + " snapshot list"
+		case "--collection-id":
+			env, _ := cmd.Flags().GetString("environment")
+			region, _ := cmd.Flags().GetString("region")
+			hint = collectionHint(cmd, env, region)
+		}
+	}
+	err := fmt.Errorf("%w，缺少 %s。查看可用选项  %s", ncli.ErrUsage, strings.Join(missing, "、"), hint)
+	return ncli.WithIssue(err, strings.TrimPrefix(missing[0], "--"), "required")
+}
+
+func exactOperands(n int) cobra.PositionalArgs {
+	return func(c *cobra.Command, args []string) error {
+		if len(args) == n {
+			return nil
+		}
+		reason := "required"
+		if len(args) > n {
+			reason = "too_many"
+		}
+		return ncli.WithIssue(fmt.Errorf("%w，需要 %d 个位置参数，收到 %d 个。用法  %s", ncli.ErrUsage, n, len(args), strings.ReplaceAll(c.UseLine(), "[flags]", "[参数]")), "arguments", reason)
+	}
+}

@@ -8,6 +8,9 @@ P0 表示可能越过审阅范围或误写设备，P1 表示可能给出错误�
 
 | 等级 | 原有问题与现场影响 | 修复后的行为 | 回归入口 |
 |---|---|---|---|
+| P0 | 端口缺少邻居表仍可分配，LLDP 占用也可能被漏判 | 查空闲、自动推荐、指定端口与下发前复核共用检查，缺证或冲突禁止分配 | `TestDiscoveryRequiredForAssignment` |
+| P1 | 端口容量依赖固定的 CDP 证明 | 按实际采集协议保存引用，双表都在时核验两份，丢失引用拒绝回放 | `TestDiscoveryCapacityProofs` |
+| P1 | 设备未支持首选协议可能导致整组无邻居信息 | 默认采集仅在会话健康、身份可信且拒绝范围明确时尝试 CDP | `TestAutomaticDiscoveryFallback` |
 | P0 | 两个接线入口对缺失 VLAN 处理不同，一次端口申请可能改变网络承载范围 | 默认拒绝缺失 VLAN，显式扩展逐项绑定到本次计划，双叶分波 | `TestAssignExplicitPlacement` |
 | P0 | 删除操作只覆盖快照中可见的设备，可能留下半组聚合或残缺的网络 | 指定快照时缺任一受影响成员就拒绝整批回收，同时核对原意图与现场对象的归属 | `TestMissingPeerPreventsPartialRetirement`、`TestRetirementRequiresObservedAndPreviousOwnership` |
 | P0 | 旧计划缺少物理口复核信息，即使摘要匹配也可能接管已占用端口 | 新格式绑定接入条件和端点身份。不能通过重算旧摘要获得执行权 | `TestOldPlanWithoutPortEvidenceCannotOpenDevice` |
@@ -58,7 +61,7 @@ P0 表示可能越过审阅范围或误写设备，P1 表示可能给出错误�
 | `internal/assure` | 组装检查、定位、维护和快照对比 | 历史采集不借用当前布线证明过去的冗余 |
 | `internal/check` | 按每条规则所读的角色和维度判定证据 | OOB 缺少 overlay 数据仍可检查 VTEP；相关设备缺证据则记录跳过和缺失维度 |
 | `internal/endpoint` | 在区域、设备及 VLAN 范围内关联 MAC、IP 和接入口 | 相同 MAC 在不同 VLAN 的观察分别保留；跨区域命中可区分 |
-| `internal/topology` | 检查物理链路与 CDP、OSPF、EVPN 的证据和冗余 | 接口长短名一致；缺少一层证据的链路无法证明冗余 |
+| `internal/topology` | 检查物理链路与 LLDP/CDP、OSPF、EVPN 的证据和冗余 | 接口长短名一致；缺少一层证据的链路无法证明冗余 |
 | `internal/maintenance` | 按角色评估维护影响及备用路径 | 维护前所需的上联、会话或端点证据缺失时给出原因 |
 | `internal/reach` | 区分路径不通、多个落点和证据不足 | 未采集转发表时查询能指出缺失维度 |
 | `internal/status` | 计算角色适用的指标并汇总区域健康 | OOB 无需 VXLAN 指标；区域报告保留关键故障和缺失证据 |

@@ -67,7 +67,7 @@ func FabricRules() []assess.Rule[*Fabric] {
 		fabricRule(RuleIntentDrift, "运行配置偏离意图", med, dr, cfg, intentDrift),
 		fabricRule(RuleBaselineDrift, "运行配置偏离基线", med, dr, cfg, baselineDrift),
 		fabricRule(RuleRegression, "相比上次采集出现运行状态退化", high, dr, []evidence.Dimension{device.DimNVEPeers, device.DimBGP, device.DimOSPF}, regression),
-		fabricRule(RuleLinkMissing, "意图互联在 CDP 中不可见", high, rt, cdp, linkState(topology.StateMissing)),
+		fabricRule(RuleLinkMissing, "意图互联在邻居表中不可见", high, rt, cdp, linkState(topology.StateMissing)),
 		fabricRule(RuleLinkMiscabled, "互联错接", high, cons, cdp, linkState(topology.StateMiscabled)),
 		fabricRule(RuleLinkUndeclared, "存在意图未声明的 leaf–spine 互联", low, cons, cdp, linkState(topology.StateUndeclared)),
 		fabricRule(RuleLinkInconsistent, "互联两端配置不一致（MTU/OSPF/子网）", high, cons, cfg, linkMismatch),

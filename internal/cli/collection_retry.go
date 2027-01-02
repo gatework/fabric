@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -26,26 +27,28 @@ import (
 	"github.com/gatework/netops/v2/inventory"
 	"github.com/gatework/netops/v2/store/disk"
 	"github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/term"
 )
 
 // Local jobs are private to the installation. MCP identities use the
 // gateway's independently scoped ticket store and cannot invoke this route.
 type retryTicket struct {
-	ID          string    `json:"job_id"`
-	Owner       int       `json:"owner_uid"`
-	Environment string    `json:"environment"`
-	Source      string    `json:"source_collection_id"`
-	State       string    `json:"state"`
-	Digest      string    `json:"digest"`
-	Expires     time.Time `json:"expires_at"`
-	Targets     int       `json:"targets"`
-	Completed   int       `json:"completed_targets"`
-	Failed      int       `json:"failed_targets"`
-	Unconfirmed int       `json:"unconfirmed_targets"`
-	Parallel    int       `json:"parallel"`
-	Dimensions  []string  `json:"dimensions"`
-	Optional    bool      `json:"optional_vrf"`
-	Collection  string    `json:"collection_id,omitempty"`
+	ID            string    `json:"job_id"`
+	Owner         int       `json:"owner_uid"`
+	Environment   string    `json:"environment"`
+	Source        string    `json:"source_collection_id"`
+	State         string    `json:"state"`
+	Digest        string    `json:"digest"`
+	Expires       time.Time `json:"expires_at"`
+	Targets       int       `json:"targets"`
+	Completed     int       `json:"completed_targets"`
+	Failed        int       `json:"failed_targets"`
+	Unconfirmed   int       `json:"unconfirmed_targets"`
+	Parallel      int       `json:"parallel"`
+	Dimensions    []string  `json:"dimensions"`
+	AutoDiscovery bool      `json:"auto_discovery,omitzero"`
+	Optional      bool      `json:"optional_vrf"`
+	Collection    string    `json:"collection_id,omitempty"`
 }
 
 func addRetryCommands(parent *cobra.Command, e env) {
@@ -107,7 +110,7 @@ func runRetry(cmd *cobra.Command, e env, action, environmentName, source, id, di
 			return err
 		}
 	} else {
-		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "任务 %s  状态 %s  设备 %d  并发 %d  摘要 %s  批次 %s\n", t.ID, t.State, t.Targets, t.Parallel, t.Digest, t.Collection); err != nil {
+		if err := printRetry(cmd, t); err != nil {
 			return err
 		}
 	}
@@ -128,7 +131,7 @@ func (j localRetry) resolve(ctx context.Context, t *retryTicket) ([]device.Devic
 	if err != nil {
 		return nil, err
 	}
-	workers, err := app.RetryParallel(ctx, j.db, j.profile.Name, t.Source)
+	workers, auto, err := app.RetrySettings(ctx, j.db, j.profile.Name, t.Source)
 	if err != nil {
 		return nil, err
 	}
@@ -149,6 +152,7 @@ func (j localRetry) resolve(ctx context.Context, t *retryTicket) ([]device.Devic
 		return nil, err
 	}
 	t.Targets, t.Parallel, t.Optional = len(devices), workers, dims == nil
+	t.AutoDiscovery = auto
 	t.Dimensions = dims
 	if t.Optional {
 		t.Dimensions = dimensionNames()
@@ -213,8 +217,14 @@ func (j localRetry) control(ctx context.Context, e env, action, source, id, dige
 	case "status", "cancel":
 		return inspectRetry(ctx, path, t, action == "cancel")
 	case "submit":
-		if t.State != "preview" || !time.Now().Before(t.Expires) || digest != t.Digest {
-			return t, ncli.ErrUsage
+		if t.State != "preview" || digest != t.Digest {
+			return t, ncli.WithIssue(fmt.Errorf("%w: 请核对任务状态和预览摘要", ncli.ErrUsage), "digest", "invalid_value")
+		}
+		if cancelledRetry(path) {
+			return t, term.WithIssue(&exitError{code: ExitIncomplete, msg: "补采任务已取消，未执行采集", cause: app.ErrRetryUnavailable}, term.Issue{Code: "retry_cancelled"})
+		}
+		if !time.Now().Before(t.Expires) {
+			return t, term.WithIssue(fmt.Errorf("补采预览已过期，请重新预览: %w", ncli.ErrUsage), term.Issue{Code: "retry_expired"})
 		}
 	default:
 		return t, ncli.ErrUsage
@@ -318,7 +328,9 @@ func (j localRetry) dispatch(ctx context.Context, e env, path string, t retryTic
 	guarded, committed := evidence.TrackCollection(app.WithCollectionRetry(guarded, t.Source, t.ID), "fabric")
 	args := []string{"collect", "--environment", t.Environment, "--max-age", "0s", "--parallel", fmt.Sprint(t.Parallel), "--quiet", "--json"}
 	args = append(args, j.settings...)
-	if !t.Optional {
+	if t.AutoDiscovery && !t.Optional {
+		args = append(args, "--kind", "runtime")
+	} else if !t.Optional {
 		for _, d := range t.Dimensions {
 			args = append(args, "--dimension", d)
 		}
@@ -371,7 +383,11 @@ func (j localRetry) confirm(ctx context.Context, t *retryTicket, devices []devic
 			if !sameRetryDevice(m.Device, d) {
 				return app.ErrRetryUnavailable
 			}
-			if app.CollectionComplete(ctx, m, t.Dimensions) {
+			dims := t.Dimensions
+			if t.Optional || t.AutoDiscovery {
+				dims = nil
+			}
+			if app.CollectionComplete(ctx, m, dims) {
 				completed++
 			} else {
 				failed++
@@ -382,5 +398,21 @@ func (j localRetry) confirm(ctx context.Context, t *retryTicket, devices []devic
 	if err == nil {
 		t.Completed, t.Failed, t.Unconfirmed = completed, failed, t.Targets-completed-failed
 	}
+	return err
+}
+
+func printRetry(cmd *cobra.Command, t retryTicket) error {
+	states := map[string]string{"preview": "待确认", "running": "进行中", "completed": "已完成", "cancelled": "已取消", "cancelling": "正在取消", "expired": "已过期", "partial": "部分完成", "unconfirmed": "结果待核"}
+	var b strings.Builder
+	fmt.Fprintf(&b, "补采  %s  ·  设备 %d  并发 %d\n任务  %s\n原批次  %s\n", states[t.State], t.Targets, t.Parallel, t.ID, term.SingleLine(t.Source))
+	if t.State == "preview" {
+		fmt.Fprintf(&b, "范围  %s\n有效期至  %s\n摘要  %s\n", strings.Join(t.Dimensions, "、"), t.Expires.UTC().Format(time.RFC3339), t.Digest)
+	} else if t.Completed+t.Failed+t.Unconfirmed > 0 {
+		fmt.Fprintf(&b, "完成 %d  失败 %d  待核 %d\n", t.Completed, t.Failed, t.Unconfirmed)
+	}
+	if t.Collection != "" {
+		fmt.Fprintf(&b, "补采批次  %s\n", term.SingleLine(t.Collection))
+	}
+	_, err := io.WriteString(cmd.OutOrStdout(), b.String())
 	return err
 }

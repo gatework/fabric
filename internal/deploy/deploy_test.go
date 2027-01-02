@@ -66,6 +66,7 @@ func accessEvidence(tb testing.TB) map[string]string {
 			"Eth1/3 1 eth access down Link not connected auto --\n" +
 			"Eth1/20 1 eth access down Link not connected auto --\n",
 		"show mac address-table":    "VLAN MAC Address Type age Secure NTFY Ports\n",
+		"show cdp neighbors detail": "Device ID: mgmt\nInterface: mgmt0, Port ID (outgoing port): eth0\n",
 		"show port-channel summary": read(tb, "../../vendors/nxos/testdata/port_channels.txt"),
 		"show vpc brief":            read(tb, "../../vendors/nxos/testdata/vpc_ready.txt"),
 	}

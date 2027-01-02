@@ -47,6 +47,7 @@ func newRisk(e env) *cobra.Command {
 
 func newEvidence(e env) *cobra.Command {
 	root := &cobra.Command{Use: "evidence", Short: "查询固定批次的对象、事实、关系与证据"}
+	root.AddCommand(newCollections(e))
 	for _, route := range app.InsightRoutes() {
 		if !strings.HasPrefix(route.Action, "risk.") {
 			root.AddCommand(insightCommand(e, strings.TrimPrefix(route.Action, "evidence."), route.Action))
@@ -65,7 +66,7 @@ func insightMetadata(name, action string) *cobra.Command {
 		c.Long = "先用 fabric evidence route.receipts 检索同一地址和 VRF 的点查回执。使用其 collection_id 查询，须显式授权 --allow-field ip，结果不能证明硬件转发。"
 		c.Example = "  fabric evidence route.lookup --collection-id ID --ip 192.0.2.8 --vrf default --allow-field ip --json"
 	case "risk.list":
-		c.Long = "按固定采集批次查询风险与缺证，不启动扫描。需要 --collection-id。使用 netops evidence fabric.collections --limit 5 查询可选批次。"
+		c.Long = "按固定采集批次查询风险与缺证，不启动扫描。需要 --collection-id。使用 fabric evidence collections 查询可选批次。"
 		c.Example = "  fabric risk list --collection-id BATCH --limit 10 --json"
 	case "risk.recheck":
 		c.Long = "按评估 ID、规则和对象离线复核一条风险，仅读取已归档证据，不连接设备、不核销。只有 risk scan 写入结论。"
@@ -84,6 +85,7 @@ func insightCommand(e env, name, action string) *cobra.Command {
 	f := c.Flags()
 	f.StringVar(&key, "identity-key-file", "", "独立的私有身份密钥文件")
 	f.StringSliceVar(&fields, "allow-field", nil, "允许指定明文字段 ip、mac、hostname 或 interface_description")
+	f.Bool("detail", false, "展开本页证据引用和缺项")
 	bindInsightFlags(c, action, &q)
 	c.RunE = func(c *cobra.Command, _ []string) error {
 		name, path, err := riskStore(c, e)
@@ -120,9 +122,14 @@ func insightCommand(e env, name, action string) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		_, request := e.delivery.Output.Correlation()
-		if err := term.WriteOutcome(c.OutOrStdout(), page.Document("fabric."+action, request)); err != nil {
-			return err
+		if jsonRequested(c) || e.linked {
+			_, request := e.delivery.Output.Correlation()
+			if err := term.WriteOutcome(c.OutOrStdout(), page.Document("fabric."+action, request)); err != nil {
+				return err
+			}
+		} else {
+			e.delivery.Output.ReportStatus(page.Status())
+			printInsight(c, page)
 		}
 		if code := term.ExitStatus(page.Status()); code != term.ExitOK {
 			return exit(code, "")
@@ -172,7 +179,7 @@ func bindInsightFlags(c *cobra.Command, action string, q *app.InsightRequest) {
 			ncli.SetChoices(f.Lookup("layer"), "underlay", "overlay")
 		case "protocol":
 			f.StringVar(&q.Protocol, "protocol", "", "邻接协议，bgp 仅指 BGP EVPN")
-			ncli.SetChoices(f.Lookup("protocol"), "cdp", "ospf", "bgp", "nve", "vpc")
+			ncli.SetChoices(f.Lookup("protocol"), "lldp", "cdp", "ospf", "bgp", "nve", "vpc")
 		case "issues":
 			f.BoolVar(&q.Issues, "issues", false, "明细仅显示异常、差异与缺证，保留总览")
 		case "failures_only":
@@ -304,8 +311,26 @@ func scanOnce(c *cobra.Command, path, name, id string, full, rebuild bool) error
 	if err != nil {
 		return err
 	}
-	if err := writeJSON(c, scan); err != nil {
-		return err
+	if jsonRequested(c) {
+		if err := writeJSON(c, scan); err != nil {
+			return err
+		}
+	} else {
+		w := c.OutOrStdout()
+		_ = term.Printf(w, "风险扫描  异常 %d  待核 %d  缺证 %d  过期 %d\n恢复 %d  复发 %d  延后 %d 批\n", scan.Failures, scan.Unknown, scan.Gaps, scan.StaleEvidence, scan.Recovered, scan.Reopened, scan.Deferred)
+		if scan.Collection != "" {
+			_ = term.Printf(w, "采集  %s\n", scan.Collection)
+		}
+		if scan.Evaluation != "" {
+			label := "新评估"
+			if scan.Reused {
+				label = "复用评估"
+			}
+			_ = term.Printf(w, "%s  %s\n", label, scan.Evaluation)
+		}
+		if scan.NextRetry != "" {
+			_ = term.Printf(w, "下次重试  %s\n", scan.NextRetry)
+		}
 	}
 	if id == "" && scan.Deferred > 0 {
 		return exit(ExitIncomplete, "")

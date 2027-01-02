@@ -124,7 +124,7 @@ func taskInput(action string, fields obj, required []string, bound bool, identif
 	case "peers.inspect":
 		fields = obj{"subject_id": identifier, "collection_id": identifier, "region": identifier, "limit": fields["limit"], "cursor": identifier}
 		fields["layer"] = obj{"type": "string", "enum": []string{"underlay", "overlay"}}
-		fields["protocol"] = obj{"type": "string", "enum": []string{"cdp", "ospf", "bgp", "nve", "vpc"}}
+		fields["protocol"] = obj{"type": "string", "enum": []string{"lldp", "cdp", "ospf", "bgp", "nve", "vpc"}}
 		fallthrough
 	case "gateway.inspect":
 		fields["issues"], fields["failures_only"] = obj{"type": "boolean"}, obj{"type": "boolean"}

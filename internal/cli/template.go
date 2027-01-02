@@ -61,7 +61,7 @@ func newTemplate(e env) *cobra.Command {
 			if err != nil {
 				return exit(ExitError, "%s", err)
 			}
-			return writeOutput(cmd, output, body)
+			return writeOutputReceipt(cmd, output, body, map[string]any{"template": sheet})
 		},
 	}
 	c.Flags().StringVar(&snapshot, "snapshot", "", "所选环境中的配置备份快照 ID")

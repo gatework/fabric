@@ -32,7 +32,7 @@ func newPath(e env) *cobra.Command {
 			"然后逐跳验证：接入端口与 VLAN 放行 → L2VNI/网关 SVI/L3VNI → 入口 VTEP 的 EVPN 路由与下一跳 → NVE 对端 → 两端共同健康上联 → 目的端口，回程同样验证。\n" +
 			"模型内全部检查通过时退出码为 0。实际选路与转发需单独核验。",
 		Example: "  fabric path 10.150.93.71 10.150.99.193 --fabric dc1\n  fabric path e43d.1a1b.d556 10.248.8.10 --src-fabric dc1 --dst-fabric dc2",
-		Args: cobra.MatchAll(cobra.ExactArgs(2), func(_ *cobra.Command, args []string) error {
+		Args: cobra.MatchAll(exactOperands(2), func(_ *cobra.Command, args []string) error {
 			var err error
 			src, err = app.LocationScope(args[0], src.Region, src.VRF, srcVLAN, srcVNI)
 			if err != nil {
@@ -85,7 +85,11 @@ func renderPath(cmd *cobra.Command, e env, args []string, fleet *inventory.Fleet
 			}
 			return exit(code, "")
 		}
-		return exit(code, "%v\n下一步  %s\n        %s", err, locateCommand(cmd, args[0], src), locateCommand(cmd, args[1], dst))
+		message := map[string]string{"endpoint_incomplete": "端点证据不完整，路径待核", "endpoint_ambiguous": "端点匹配多个转发域，请限定区域、VRF 或 VLAN", "endpoint_not_found": "未找到端点记录"}[reason]
+		if err := term.Printf(e.stdout, "%s  %s → %s\n", message, term.SingleLine(args[0]), term.SingleLine(args[1])); err != nil {
+			return err
+		}
+		return exit(code, "下一步  %s\n        %s", locateCommand(cmd, args[0], src), locateCommand(cmd, args[1], dst))
 	case err != nil:
 		return err
 	}

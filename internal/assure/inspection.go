@@ -38,7 +38,7 @@ func (i Inspection) MatchesVRF(vrf string) bool {
 
 // PeerDimensions includes both ends of the underlay and the overlay.
 func PeerDimensions() []evidence.Dimension {
-	return []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimCDP,
+	return []evidence.Dimension{device.DimConfig, device.DimInterfaces, device.DimLLDP, device.DimCDP,
 		device.DimOSPF, device.DimBGP, device.DimNVEPeers, device.DimNVEVNIs, device.DimVPC}
 }
 
@@ -99,7 +99,7 @@ func ValidPeerFilter(layer, protocol string) bool {
 	switch protocol {
 	case "":
 		return layer == "" || layer == "underlay" || layer == "overlay"
-	case "cdp", "ospf":
+	case "lldp", "cdp", "ospf":
 		return layer == "" || layer == "underlay"
 	case "bgp", "nve", "vpc":
 		return layer == "" || layer == "overlay"
@@ -118,13 +118,15 @@ func SelectedPeerDimensions(layer, protocol string) []evidence.Dimension {
 		layer, protocol string
 		dim             evidence.Dimension
 	}{
-		{"underlay", "cdp", device.DimCDP}, {"underlay", "cdp", device.DimInterfaces},
+		{"underlay", "lldp", device.DimLLDP}, {"underlay", "lldp", device.DimInterfaces}, {"underlay", "cdp", device.DimCDP}, {"underlay", "cdp", device.DimInterfaces},
 		{"underlay", "ospf", device.DimOSPF}, {"overlay", "bgp", device.DimBGP},
 		{"overlay", "nve", device.DimNVEPeers}, {"overlay", "nve", device.DimNVEVNIs},
 		{"overlay", "vpc", device.DimVPC},
 	} {
 		if (protocol == "" || entry.protocol == protocol) && (layer == "" || layer == entry.layer) {
-			dims = append(dims, entry.dim)
+			if !slices.Contains(dims, entry.dim) {
+				dims = append(dims, entry.dim)
+			}
 		}
 	}
 	return dims

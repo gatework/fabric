@@ -266,7 +266,7 @@ func diagnose(c *LinkCheck) *Diagnosis {
 	i := slices.IndexFunc(c.Layers, func(p Probe) bool { return p.Verdict == VerdictFail })
 	if i < 0 {
 		if c.State == StateUndeclared {
-			return &Diagnosis{Fault: LayerNeighbor, Cause: "互联可用但意图未声明", Hint: "确认是否为新增上行；是则补入意图 links，否则拆除"}
+			return &Diagnosis{Fault: LayerNeighbor, Cause: "发现邻居但意图未声明", Hint: "确认是否为新增上行；是则补入意图 links，否则拆除"}
 		}
 		return nil
 	}
@@ -279,7 +279,7 @@ func diagnose(c *LinkCheck) *Diagnosis {
 		if c.State == StateMiscabled {
 			d.Cause, d.Hint = "错接："+c.Detail, "按意图调整跳线，或确认现网正确后更新意图中的互联"
 		} else {
-			d.Cause, d.Hint = "端口 up 但 CDP 未发现对端", "检查端口是否关闭了 CDP（no cdp enable），或对端不是意图中的设备"
+			d.Cause, d.Hint = p.Evidence, "检查两端邻居发现协议是否启用，并核对对端身份"
 		}
 	case LayerConfig:
 		d.Cause, d.Hint = "两端配置不一致："+p.Evidence, "用 fabric change --plan 生成修正计划，审阅后用 fabric change --apply 执行"

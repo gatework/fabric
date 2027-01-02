@@ -102,14 +102,25 @@ var projectionChecks = strings.NewReplacer("fabric_scale_errors_v4", "fabric_sca
 	"b.version IN (3,4)", "b.version=5").Replace(scaleChecks) +
 	`CREATE VIEW IF NOT EXISTS fabric_clock_errors_v5 AS ` + clockErrors + `;`
 
+// Keep registered v4 and v5 views immutable. Port usage depends on every
+// recorded discovery table, with at least one required even for a gap.
+var discoveryChecks = strings.NewReplacer(
+	"fabric_scale_errors_v4", "fabric_scale_errors_v6",
+	"b.version IN (3,4)", "b.version=6",
+	"'port_channels','cdp'", "'port_channels','cdp','lldp'",
+	"'ports' THEN 4", `'ports' THEN 3 + max(1,(SELECT count(*) FROM fabric_evidence_refs e
+ WHERE e.collection_id=f.collection_id AND e.device_key=o.device_key AND e.dimension IN ('cdp','lldp')))`,
+).Replace(scaleChecks) + "CREATE VIEW IF NOT EXISTS fabric_projection_clock_errors_v6 AS " +
+	strings.ReplaceAll(clockErrors, "b.version IN (4,5)", "b.version=6") + ";"
+
 func registerIndexChecks(ctx context.Context, tx *sql.Tx, collection, evaluation, policy string) error {
-	if _, err := tx.ExecContext(ctx, evaluationChecks+scaleChecks+projectionChecks+pageDDL); err != nil {
+	if _, err := tx.ExecContext(ctx, evaluationChecks+scaleChecks+projectionChecks+discoveryChecks+pageDDL); err != nil {
 		return fmt.Errorf("fabric: install evaluation checks: %w", err)
 	}
 	if err := environment.RegisterPrivateIndexes(ctx, tx, "fabric_index_versions", "fabric_risk_pages"); err != nil {
 		return err
 	}
-	for _, view := range []string{"fabric_index_errors", "fabric_scale_errors_v4", "fabric_scale_errors_v5", "fabric_clock_errors_v5"} {
+	for _, view := range []string{"fabric_index_errors", "fabric_scale_errors_v4", "fabric_scale_errors_v5", "fabric_clock_errors_v5", "fabric_scale_errors_v6", "fabric_projection_clock_errors_v6"} {
 		if err := environment.RegisterHistoryView(ctx, tx, view); err != nil {
 			return err
 		}
@@ -185,6 +196,8 @@ func checkEvaluationRows(ctx context.Context, q evaluationReader, collection str
 	case 4:
 		checks += ` UNION ALL SELECT 1 FROM (` + clockErrors + `) WHERE collection_id=?1`
 	case projectionVersion:
+		checks += ` UNION ALL SELECT 1 FROM fabric_scale_errors_v6 WHERE collection_id=?1 UNION ALL SELECT 1 FROM fabric_projection_clock_errors_v6 WHERE collection_id=?1`
+	case 5:
 		checks += ` UNION ALL SELECT 1 FROM fabric_scale_errors_v5 WHERE collection_id=?1 UNION ALL SELECT 1 FROM fabric_clock_errors_v5 WHERE collection_id=?1`
 	}
 	return checkIndexErrors(ctx, q, collection, checks)

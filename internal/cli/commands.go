@@ -58,7 +58,7 @@ func newParse(e env) *cobra.Command {
 	var file, show string
 	c := &cobra.Command{
 		Use:   "parse",
-		Short: "解析一份 running-config 或 show 命令输出，输出 JSON",
+		Short: "解析配置或运行状态，使用 --json 查看完整数据",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			sw, err := inventory.ParseFile(cmd.Context(), file, show)
 			if errors.Is(err, inventory.ErrUnknownCommand) {
@@ -66,6 +66,13 @@ func newParse(e env) *cobra.Command {
 			}
 			if err != nil {
 				return err
+			}
+			if !jsonRequested(cmd) {
+				if show == "" {
+					cfg := sw.Config
+					return term.Printf(cmd.OutOrStdout(), "设备 %s  ·  接口 %d  VLAN %d  VRF %d\n", term.Dash(term.SingleLine(cfg.Hostname)), len(cfg.Interfaces), len(cfg.VLANs), len(cfg.VRFs))
+				}
+				return printParseSummary(cmd, sw)
 			}
 			if show == "" {
 				return writeJSON(cmd, sw.Config)
@@ -241,7 +248,7 @@ func lazyCollector(ctx context.Context, e env, ssh bootstrap.SSH) inventory.Coll
 		if err != nil {
 			return nil, err
 		}
-		return ssh.Collector(creds, e.collectionPlan.Dimensions, len(e.collectionPlan.Optional) > 0)
+		return ssh.Collector(creds, e.collectionPlan.probes(), len(e.collectionPlan.Optional) > 0)
 	})
 	return func(ctx context.Context, d nd.Device) (inventory.Observation, error) {
 		fetch, err := open()
@@ -273,6 +280,11 @@ func previewCollection(cmd *cobra.Command, targets []nd.Device, plan collectionP
 			targets = []nd.Device{}
 		}
 		return writeJSON(cmd, map[string]any{"targets": targets, "plan": plan, "concurrency": plan.Concurrency})
+	}
+	if plan.AutoDiscovery {
+		if _, err := fmt.Fprintln(cmd.OutOrStdout(), "邻居采集按设备选择，优先 LLDP，必要时回退 CDP。"); err != nil {
+			return err
+		}
 	}
 	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "设备 %d 台，并发上限 %d（%s），必要维度 %v，自动依赖 %v，按配置采集 %v，可选命令 %d 条\n", len(targets), plan.Parallel, plan.ParallelSource, plan.Required, plan.Dependencies, plan.Conditional, len(plan.Optional)); err != nil {
 		return err
@@ -352,7 +364,7 @@ func collectBatch(cmd *cobra.Command, e env, targets []nd.Device, output string,
 	if root := layout.DatabaseTarget(name); root != "" {
 		ctx, finish := app.TraceIndex(app.WithRiskLogger(cmd.Context(), ncli.OperationLogger(cmd.Context())))
 		defer finish()
-		ctx = app.WithCollectionPlan(ctx, e.collectionPlan.Dimensions, len(e.collectionPlan.Optional) != 0, workers)
+		ctx = app.WithCollectionPlan(ctx, e.collectionPlan.Dimensions, len(e.collectionPlan.Optional) != 0, e.collectionPlan.AutoDiscovery, workers)
 		if saveErr := environment.PublishStream(profiles.WithVersionDialects(ctx), root, name, collection, fabricMembers(ctx, collection.ID, st.Root(), results, workers, refs)); saveErr != nil {
 			return errors.Join(err, saveErr, progressErr, reportCollection(cmd, e, st.Root(), results))
 		}
@@ -601,7 +613,7 @@ func (f *fleetReadFlags) query(e env, dims []evidence.Dimension, render func(*co
 	return func(cmd *cobra.Command, args []string) error {
 		dims := dims
 		if cmd.Name() == "topology" && f.intent == "" {
-			dims = []evidence.Dimension{device.DimConfig, device.DimCDP, device.DimInterfaces}
+			dims = []evidence.Dimension{device.DimConfig, device.DimLLDP, device.DimCDP, device.DimInterfaces}
 		}
 		if f.snapshot != "" && !f.read.Live {
 			fleet, err := f.load(cmd, e, dims, true)
@@ -610,8 +622,8 @@ func (f *fleetReadFlags) query(e env, dims []evidence.Dimension, render func(*co
 			}
 			renderErr := render(cmd, args, fleet)
 			if fleet.ReadFailed {
-				reportFreshness(e.stderr, fleet.Freshness)
-				return errors.Join(exit(ExitIncomplete, "部分设备缺少所需证据"), renderErr)
+				fleetFreshness(cmd, e.stderr, fleet.Freshness)
+				return errors.Join(incompleteResult("evidence_incomplete", "部分设备缺少所需证据"), renderErr)
 			}
 			return renderErr
 		}
@@ -619,9 +631,7 @@ func (f *fleetReadFlags) query(e env, dims []evidence.Dimension, render func(*co
 		if fleet == nil {
 			return readErr
 		}
-		if !jsonRequested(cmd) {
-			reportFreshness(e.stderr, fleet.Freshness)
-		}
+		fleetFreshness(cmd, e.stderr, fleet.Freshness)
 		if readErr != nil && len(fleet.Switches) == 0 && fleet.Intent == nil {
 			if jsonRequested(cmd) {
 				if err := ncli.WriteCommandResult(cmd, nil, fleet.Freshness); err != nil {
@@ -776,7 +786,7 @@ func writeOutputReceipt(cmd *cobra.Command, path string, body []byte, detail map
 		maps.Copy(receipt, detail)
 		return writeJSON(cmd, receipt)
 	}
-	return nil
+	return term.Printf(cmd.OutOrStdout(), "已保存 %s  ·  %d 字节\n", term.SingleLine(path), len(body))
 }
 
 func newBaseline(e env) *cobra.Command {
@@ -791,11 +801,12 @@ func newBaseline(e env) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			body, err := baseline.Encode(assure.DeriveBaseline(fleet))
+			profile := assure.DeriveBaseline(fleet)
+			body, err := baseline.Encode(profile)
 			if err != nil {
 				return err
 			}
-			return writeOutput(cmd, output, body)
+			return writeOutputReceipt(cmd, output, body, map[string]any{"baseline": profile})
 		},
 	}
 	ff.bind(derive, false)
@@ -822,7 +833,7 @@ func newAdopt(e env) *cobra.Command {
 				return err
 			}
 			validation := in.Validate()
-			detail := map[string]any{"conflicts": conflicts, "valid": validation == nil}
+			detail := map[string]any{"intent": in, "conflicts": conflicts, "valid": validation == nil}
 			if validation != nil {
 				detail["validation_error"] = validation.Error()
 			}
@@ -830,11 +841,13 @@ func newAdopt(e env) *cobra.Command {
 				return err
 			}
 			out := e.stdout
-			if jsonRequested(cmd) || output == "" || output == "-" {
+			if output == "" || output == "-" {
 				out = e.stderr
 			}
-			if err := report.Conflicts(out, conflicts); err != nil {
-				return err
+			if !jsonRequested(cmd) {
+				if err := report.Conflicts(out, conflicts); err != nil {
+					return err
+				}
 			}
 			if validation != nil {
 				return exit(ExitFindings, "草稿未通过校验，请先修正：%v", validation)
@@ -927,7 +940,7 @@ func (f *changeOptions) unsavedPlan(cmd *cobra.Command, e env, b *review.Bundle,
 
 func planOutcome(b *review.Bundle) error {
 	if b != nil && len(b.Refused) > 0 {
-		return exit(ExitIncomplete, "%d 台交换机拒绝规划", len(b.Refused))
+		return incompleteResult("plan_refused", fmt.Sprintf("%d 台交换机拒绝规划", len(b.Refused)))
 	}
 	return nil
 }
@@ -1004,4 +1017,34 @@ func collectionDestination(e env, output string) (nboot.Env, string, string) {
 	}
 
 	return layout, name, batchRoot
+}
+
+func printParseSummary(cmd *cobra.Command, sw *device.Switch) error {
+	w := cmd.OutOrStdout()
+	dims := sw.Coverage.Dimensions()
+	if len(dims) == 0 {
+		return term.Printf(w, "未解析出可用证据\n")
+	}
+	s := sw.State
+	counts := map[evidence.Dimension]int{
+		device.DimLLDP: len(s.LLDP), device.DimCDP: len(s.Neighbors),
+		device.DimNVEPeers: len(s.NVEPeers), device.DimNVEVNIs: len(s.NVEVNIs),
+		device.DimBGP: len(s.BGP.Neighbors), device.DimOSPF: len(s.OSPF),
+		device.DimInterfaces: len(s.Interfaces), device.DimPortChannels: len(s.PortChannels),
+		device.DimMACs: len(s.MACs), device.DimMACIPs: len(s.MACIPs), device.DimL2Routes: len(s.L2Routes),
+	}
+	for _, dim := range dims {
+		state := sw.Coverage.Status(dim)
+		detail := ""
+		if n, ok := counts[dim]; ok && state.Usable() {
+			detail = fmt.Sprintf("  ·  解析 %d 条", n)
+		}
+		if dim == device.DimVPC && s.VPC != nil && state.Usable() {
+			detail = fmt.Sprintf("  ·  域 %d  %s", s.VPC.DomainID, term.SingleLine(s.VPC.PeerStatus))
+		}
+		if err := term.Printf(w, "%s  %s%s\n", strings.ToUpper(string(dim)), workflowText(string(state)), detail); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -19,17 +19,18 @@ import (
 // A retry cannot infer scope from the commands that happened to run: a
 // disconnected device may never have reached the last requested probe.
 type collectionScope struct {
-	Dimensions []evidence.Dimension
-	Optional   bool
-	Workers    int
+	Dimensions    []evidence.Dimension
+	AutoDiscovery bool `json:",omitzero"`
+	Optional      bool
+	Workers       int
 }
 type scopeKeyPlan struct{}
 type retryKey struct{}
 type retryOrigin struct{ source, job string }
 
 // WithCollectionPlan pins the selected dimensions before the first session opens.
-func WithCollectionPlan(ctx context.Context, dims []evidence.Dimension, optional bool, workers int) context.Context {
-	return context.WithValue(ctx, scopeKeyPlan{}, collectionScope{slices.Clone(dims), optional, workers})
+func WithCollectionPlan(ctx context.Context, dims []evidence.Dimension, optional, auto bool, workers int) context.Context {
+	return context.WithValue(ctx, scopeKeyPlan{}, collectionScope{Dimensions: slices.Clone(dims), AutoDiscovery: auto, Optional: optional, Workers: workers})
 }
 
 // WithCollectionRetry carries the already claimed parent through publication.
@@ -123,26 +124,31 @@ func (p collectionScope) valid() bool {
 	if p.Workers < 1 || len(p.Dimensions) == 0 || p.Dimensions[0] != device.DimConfig {
 		return false
 	}
+	if p.AutoDiscovery {
+		return slices.Equal(p.Dimensions, append(device.Dimensions(), device.DimLLDP))
+	}
 	if p.Optional {
-		return slices.Equal(p.Dimensions, device.Dimensions())
+		return slices.Equal(p.Dimensions, append(device.Dimensions(), device.DimLLDP)) || slices.Equal(p.Dimensions, device.Dimensions())
 	}
 	for i, d := range p.Dimensions {
-		if !slices.Contains(device.Dimensions(), d) || slices.Contains(p.Dimensions[:i], d) {
+		if (d != device.DimLLDP && !slices.Contains(device.Dimensions(), d)) || slices.Contains(p.Dimensions[:i], d) {
 			return false
 		}
 	}
 	return true
 }
 
-// RetryParallel is an upper bound, never a reason to increase an existing cap.
-func RetryParallel(ctx context.Context, path, name, id string) (int, error) {
+// RetrySettings is an upper bound, never a reason to increase an existing cap.
+func RetrySettings(ctx context.Context, path, name, id string) (int, bool, error) {
+	var auto bool
 	var workers int
 	err := environment.Read(environment.WithPrivateEnvironment(ctx, name), path, func(db *sql.DB) error {
 		p, err := retryScope(ctx, db, id)
 		workers = min(2, p.Workers)
+		auto = p.AutoDiscovery
 		return err
 	})
-	return workers, err
+	return workers, auto, err
 }
 
 // RetryCollectionTargets returns private historical identities, never selectors
@@ -181,7 +187,7 @@ func RetryCollectionTargets(ctx context.Context, path, name, id string) ([]nd.De
 	}
 	slices.SortFunc(targets, nd.Compare)
 	var dims []string
-	if !p.Optional {
+	if !p.Optional || !slices.Contains(p.Dimensions, device.DimLLDP) {
 		for _, d := range p.Dimensions {
 			dims = append(dims, string(d))
 		}

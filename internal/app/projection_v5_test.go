@@ -199,7 +199,7 @@ func TestHistoricalProjectionV4(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if v != 5 {
+				if v != projectionVersion {
 					return fmt.Errorf("projection %d", v)
 				}
 				if os.Getenv("FABRIC_RELEASE_FIXTURES") != "" {
@@ -221,12 +221,15 @@ func TestHistoricalProjectionV4(t *testing.T) {
 
 func TestReleasedRuleCatalogs(t *testing.T) {
 	t.Parallel()
-	for _, digest := range []string{digestV4, digestV5, operationalDigest} {
+	for _, digest := range []string{digestV4, digestV5, digestV6, operationalDigest} {
 		catalog, err := json.Marshal(policyRules(digest))
 		if err != nil {
 			t.Fatal(err)
 		}
 		version := 4
+		if digest == digestV6 {
+			version = 5
+		}
 		if digest == operationalDigest {
 			version = projectionVersion
 		}

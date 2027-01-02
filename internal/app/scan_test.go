@@ -245,7 +245,8 @@ func testRebuildOldPolicy(t *testing.T, oldPolicy string) {
 	} else {
 		// A v2 archive already has a binding but predates the evidence table.
 		updateScanDB(t, path, `UPDATE fabric_batches SET version=2;
-            DELETE FROM private_history_views WHERE name IN ('fabric_scale_errors_v4','fabric_scale_errors_v5');
+            DELETE FROM private_history_views WHERE name IN ('fabric_scale_errors_v4','fabric_scale_errors_v5','fabric_scale_errors_v6');
+            DROP VIEW fabric_scale_errors_v6;
             DROP VIEW fabric_scale_errors_v5;
             DROP VIEW fabric_scale_errors_v4;
             DROP VIEW private_evaluation_rows;

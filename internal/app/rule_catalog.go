@@ -51,6 +51,14 @@ func buildRuleCatalog() map[string]archivedRule {
 	return entries
 }
 
+// RuleTitle resolves a rule for human reports, retaining unknown historical IDs.
+func RuleTitle(id string) string {
+	if title := ruleCatalog[id].meta.Title; title != "" {
+		return title
+	}
+	return id
+}
+
 func validRule(rule string) bool {
 	_, ok := ruleCatalog[rule]
 	return rule == "" || ok
@@ -60,6 +68,9 @@ func ruleDimensions(rule string) []string {
 	var dims []string
 	for _, d := range ruleCatalog[rule].meta.Requires {
 		dims = append(dims, string(d))
+		if d == device.DimCDP {
+			dims = append(dims, "lldp")
+		}
 	}
 	return dims
 }
@@ -175,7 +186,7 @@ func ArchivedRules() []RuleDescriptor {
 		}
 		dims := ruleDimensions(id)
 		if rule.meta.ID == check.RuleEvidence {
-			for _, d := range device.Dimensions() {
+			for _, d := range append(device.Dimensions(), device.DimLLDP) {
 				dims = append(dims, string(d))
 			}
 		}
@@ -223,7 +234,7 @@ func (r *reader) resourceDimensions(ctx context.Context, db *sql.DB) ([]string, 
 
 func scaleDimensions(name string) []string {
 	dims := []string{string(device.DimConfig)}
-	for _, d := range check.ScaleEvidence(name) {
+	for _, d := range capacityDimensions(ObjectRef{Kind: "capacity", Name: name}) {
 		dims = append(dims, string(d))
 	}
 	return dims

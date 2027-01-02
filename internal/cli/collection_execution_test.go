@@ -72,7 +72,7 @@ func TestCollectionExecutionAndRetryProof(t *testing.T) {
 	e := testEnv(&out, &diag)
 	root := t.TempDir()
 	e.environ = map[string]string{"GATEWORK_HOME": root}
-	e.collectionPlan = collectionPlan{Dimensions: fd.Dimensions(), Optional: nxos.RawCaptures()}
+	e.collectionPlan = collectionPlan{AutoDiscovery: true, Dimensions: append(fd.Dimensions(), fd.DimLLDP), Optional: nxos.RawCaptures()}
 	profile := &nboot.Environment{Name: "default"}
 	profile.Paths.Dir = filepath.Join(root, "environments", "default")
 	policy, err := profile.ResolveCollection("fabric", 20)

@@ -12,28 +12,29 @@ import (
 	"github.com/gatework/fabric/device"
 )
 
-// AccessPortDimensions returns the runtime evidence needed to assign a physical interface.
-func AccessPortDimensions(expectedNeighbor string) []evidence.Dimension {
-	dims := []evidence.Dimension{device.DimInterfaces, device.DimMACs, device.DimPortChannels}
-	if expectedNeighbor != "" {
-		dims = append(dims, device.DimCDP)
-	}
-	return dims
+// AccessPortDimensions lists mandatory non-discovery tables. Discovery is
+// an alternative requirement evaluated on the actual observation.
+func AccessPortDimensions() []evidence.Dimension {
+	return []evidence.Dimension{device.DimInterfaces, device.DimMACs, device.DimPortChannels}
 }
+
+var errMissingDiscovery = fmt.Errorf("%w: complete LLDP or CDP evidence required", ErrNotFound)
+var errNeighborConflict = fmt.Errorf("%w: conflicting neighbor evidence", ErrConflict)
 
 // CheckAccessPort verifies one physical target against its current configuration,
 // link and MAC evidence. An idle port needs a known disconnected state and no
 // reservations. Taking over a connected port requires a matching local MAC or
-// CDP neighbor; every supplied identity must match on the requested interface.
+// neighbor; every supplied identity must match on the requested interface.
 func CheckAccessPort(sw *device.Switch, port, expectedMAC, expectedNeighbor string) error {
 	return ObserveAccessPorts(sw).Check(port, expectedMAC, expectedNeighbor)
 }
 
 // AccessPorts indexes one immutable switch observation for a batch of assignments.
 type AccessPorts struct {
-	sw      *device.Switch
-	state   *device.PortIndex
-	parents map[string]bool
+	sw        *device.Switch
+	state     *device.PortIndex
+	discovery device.Discovery
+	parents   map[string]bool
 }
 
 // ObserveAccessPorts takes a read-only view of sw and indexes its port evidence.
@@ -43,6 +44,7 @@ func ObserveAccessPorts(sw *device.Switch) *AccessPorts {
 		return p
 	}
 	p.state = sw.State.PortIndex()
+	p.discovery = sw.Discovery()
 	for name := range sw.Config.Interfaces {
 		base, _, _ := strings.Cut(name, ".")
 		if base != name {
@@ -63,10 +65,16 @@ func (p *AccessPorts) Check(port, expectedMAC, expectedNeighbor string) error {
 	if sw == nil || !sw.Configured() {
 		return fmt.Errorf("%w: %s needs complete configuration", ErrNotFound, name)
 	}
-	for _, dim := range AccessPortDimensions(expectedNeighbor) {
+	for _, dim := range AccessPortDimensions() {
 		if !sw.Has(dim) {
 			return fmt.Errorf("%w: %s needs complete %s evidence", ErrNotFound, name, dim)
 		}
+	}
+	if p.discovery.Source == "" {
+		return fmt.Errorf("%w: %s", errMissingDiscovery, name)
+	}
+	if p.discovery.Conflicted(name) {
+		return fmt.Errorf("%w: %s", errNeighborConflict, name)
 	}
 	i, ok := sw.Config.Interfaces[name]
 	if kind != device.KindEthernet || !physicalPort(name) || !ok || i.Kind != device.KindEthernet {
@@ -131,6 +139,25 @@ func matchEndpoint(sw *device.Switch, port string, st device.InterfaceStatus, ma
 	}
 	if neighbor == "" {
 		return nil
+	}
+	return matchNeighbor(sw, port, neighbor)
+}
+
+func matchNeighbor(sw *device.Switch, port, neighbor string) error {
+	if sw.Has(device.DimLLDP) {
+		matched := false
+		for _, n := range sw.State.LLDP {
+			if local, _ := device.CanonicalInterface(n.LocalPort); local != port {
+				continue
+			}
+			if !strings.EqualFold(n.SystemName, neighbor) {
+				return fmt.Errorf("%w: %s %s has another neighbor", ErrActive, sw.Name, port)
+			}
+			matched = true
+		}
+		if matched {
+			return nil
+		}
 	}
 	if !sw.Has(device.DimCDP) {
 		return fmt.Errorf("%w: %s needs complete neighbor evidence", ErrNotFound, sw.Name)

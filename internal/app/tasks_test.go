@@ -13,6 +13,7 @@ import (
 	"github.com/gatework/fabric/device"
 	nboot "github.com/gatework/netops/v2/bootstrap"
 	nd "github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	op "github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/store/environment"
 )
@@ -302,5 +303,54 @@ func TestRouteReusePolicy(t *testing.T) {
 	explain, err := ReadInsight(ctx, path, "evidence.explain", ref)
 	if err != nil || len(explain.Evidence) != 1 || explain.Evidence[0] != p.Evidence[0] {
 		t.Fatalf("receipt: %+v %v", explain, err)
+	}
+}
+
+func TestPeerDiscoverySelection(t *testing.T) {
+	t.Parallel()
+	at := time.Now().UTC().Add(-time.Minute)
+	lldp := domainTable{device.DimLLDP, domainRead(t, "lldp.txt")}
+	cdp := domainTable{device.DimCDP, domainRead(t, "cdp.txt")}
+	for _, tc := range []struct {
+		name, want string
+		tables     []domainTable
+	}{
+		{"lldp", "lldp", []domainTable{lldp}},
+		{"cdp", "cdp", []domainTable{cdp}},
+		{"both", "lldp", []domainTable{cdp, lldp}},
+		{"stale", "cdp", []domainTable{lldp, cdp}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tables := []domainTable{{device.DimConfig, domainRead(t, "leaf.cfg")}, {device.DimInterfaces, domainRead(t, "interfaces.txt")}}
+			clocks := map[evidence.Dimension]time.Time{}
+			if tc.name == "stale" {
+				clocks[device.DimLLDP] = at.Add(-riskMaxAge - time.Hour)
+			}
+			m := domainMemberClocks(t, 1, at, clocks, append(tables, tc.tables...)...)
+			path := domainPublish(t, t.TempDir(), "batch", at, m)
+			ctx := testCaller(t, "reader", true)
+			w, err := ReadWorkflow(ctx, path, WorkflowRequest{Environment: "lab", Task: "peers", Limit: 100})
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, row := range w.Rows {
+				if row.Protocol == "cdp" || row.Protocol == "lldp" {
+					if row.Protocol != tc.want || row.Item != tc.want {
+						t.Fatal(row)
+					}
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("missing %s: rows=%+v gaps=%+v", tc.want, w.Rows, w.Gaps)
+			}
+			for _, g := range w.Gaps {
+				if g.Dimension == "cdp" || g.Dimension == "lldp" {
+					t.Fatal(g)
+				}
+			}
+		})
 	}
 }
